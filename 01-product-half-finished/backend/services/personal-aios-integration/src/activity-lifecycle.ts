@@ -16,9 +16,9 @@ interface ActivityLifecyclePorts {
 /** Owns activity lifecycle observations; admission, native execution and receipts remain authoritative. */
 export class ActivityLifecycle {
   private readonly ports:ActivityLifecyclePorts;
+  private readonly missed=new WeakSet<ActivityView>();
   private ready:Promise<void>|undefined;
   private recovery:Promise<void>|undefined;
-  private closing=false;
   constructor(ports:ActivityLifecyclePorts){this.ports=ports;}
   private get activityHistory(){return this.ports.history;}
   private get activityReferences(){return this.ports.references;}
@@ -33,18 +33,27 @@ export class ActivityLifecycle {
     console.info(JSON.stringify({event:'ACTIVITY_REFERENCE_RECOVERY_STARTED'}));
     this.recovery=this.activityReferences.recover().then(()=>{console.info(JSON.stringify({event:'ACTIVITY_REFERENCE_RECOVERY_COMPLETED'}));},error=>{
       this.ready=undefined;
-      if(this.closing&&error instanceof ContractError&&error.code==='ADMISSION_CLOSED')
+      if(error instanceof ContractError&&error.code==='ADMISSION_CLOSED')
         console.info(JSON.stringify({event:'ACTIVITY_REFERENCE_RECOVERY_STOPPED',reason:'shutdown'}));
       else console.error('ACTIVITY_REFERENCE_RECOVERY_FAILED',error instanceof ContractError?error.code:'unavailable');
     });
   })().catch(error=>{this.ready=undefined;throw error;});}
-  async close():Promise<void> {this.closing=true;await this.ready;await this.recovery;}
+  async close():Promise<void> {await this.ready;await this.recovery;}
   async nativeEvent(entry:AdmissionEntry,event:NativeRunEvent):Promise<void> {
-    const activity=await this.activityFor(entry);if(activity)await this.projectActivityEvent(activity,event,'native_event');
-    if(['completed','failed','cancelled','expired'].includes(entry.record.state))await this.settleActivity(activity,entry.record,event.run?.updated_at);
+    const activity=await this.activityFor(entry);
+    if(activity)try {await this.projectActivityEvent(activity,event,'native_event');}
+    catch(error){this.missed.add(activity);throw error;}
+    if(['completed','failed','cancelled','expired'].includes(entry.record.state)&&!(activity&&this.missed.has(activity)))await this.settleActivity(activity,entry.record,event.run?.updated_at);
   }
-  async terminal(entry:AdmissionEntry,updatedAt?:number):Promise<void> {
-    await this.settleActivity(await this.activityFor(entry),entry.record,updatedAt);
+  async terminal(entry:AdmissionEntry,native?:NativeRun):Promise<void> {
+    const activity=await this.activityFor(entry);
+    await this.ports.refreshErrands();
+    if(entry.record.run_id)await this.admission.pendingEvents?.(entry.record.run_id);
+    if(activity&&this.missed.has(activity)&&native?.activity_events?.length){
+      for(const fact of native.activity_events)await this.projectActivityEvent(activity,fact,'native_snapshot');
+      this.missed.delete(activity);
+    }
+    await this.settleActivity(activity,entry.record,native?.updated_at,true);
   }
   async eligible(entry:AdmissionEntry):Promise<boolean> {
     return runScope(entry.d,this.admission.ownerConfirmation)==='owner'&&!!entry.record.run_id&&
@@ -184,8 +193,8 @@ export class ActivityLifecycle {
     return this.activityHistory.mutate(view,source,action,args,atMs);
   }
   /** Every terminal observer loads pending errands before deciding whether the activity ended. */
-  async settleActivity(activity:ActivityView|undefined,record:Admission,updatedAt?:number):Promise<void> {
-    await this.ports.refreshErrands();
+  async settleActivity(activity:ActivityView|undefined,record:Admission,updatedAt?:number,errandsRefreshed=false):Promise<void> {
+    if(!errandsRefreshed)await this.ports.refreshErrands();
     if(!activity)return;
     const at=updatedAt===undefined?activity.snapshot()?.final_at_ms??Date.now():updatedAt*1000;
     await this.activityMutation(activity,'admission','settle',[record.state,at],at);

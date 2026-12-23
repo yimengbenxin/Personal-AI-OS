@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
-import {copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
+import {copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
 import {createRequire} from 'node:module';
 import {delimiter, dirname, join, relative, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {measures} from './graph.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const graph = join(root, 'tools/dependencies/graph.mjs');
@@ -14,6 +15,43 @@ const client = '01-product-half-finished/apple/current-mac-source-20260930/clien
 test('repository ownership, citations and dependency boundaries are current', () => {
   const run = spawnSync(process.execPath, [graph, '--check'], {cwd: root, encoding: 'utf8'});
   assert.equal(run.status, 0, run.stdout + run.stderr);
+});
+
+function ratchetViolations(limits, current) {
+  assert.deepEqual(Object.keys(limits).sort(), Object.keys(current).sort());
+  const violations = [];
+  for (const [key, value] of Object.entries(current)) {
+    const limit = limits[key];
+    if (key === 'adapter_legacy_cap_groups') {
+      assert.ok(limit && typeof limit === 'object' && !Array.isArray(limit), `Invalid ratchet limit map for ${key}`);
+      for (const [group, groupLimit] of Object.entries(limit)) {
+        assert.ok(Number.isInteger(groupLimit) && groupLimit > 200,
+          `Invalid legacy adapter cap limit for ${group}: must be an integer > 200`);
+      }
+      const groups = new Set([...Object.keys(limit), ...Object.keys(value)]);
+      for (const group of [...groups].sort()) {
+        const hasLimit = Object.prototype.hasOwnProperty.call(limit, group);
+        const hasValue = Object.prototype.hasOwnProperty.call(value, group);
+        if (!hasLimit) violations.push(`RATCHET_EXCEEDED ${key}.${group} ${value[group]} > 200`);
+        else if (!hasValue) violations.push(`RATCHET_LOWER ${key}.${group} ${limit[group]} -> <=200 (remove from ${key})`);
+        else if (value[group] > limit[group]) violations.push(`RATCHET_EXCEEDED ${key}.${group} ${value[group]} > ${limit[group]}`);
+        else if (value[group] < limit[group]) violations.push(`RATCHET_LOWER ${key}.${group} ${limit[group]} -> ${value[group]}`);
+      }
+      continue;
+    }
+    assert.ok(Number.isInteger(limit), `Invalid ratchet limit for ${key}`);
+    if (value > limit) violations.push(`RATCHET_EXCEEDED ${key} ${value} > ${limit}`);
+    if (value < limit) violations.push(`RATCHET_LOWER ${key} ${limit} -> ${value}`);
+  }
+  return violations;
+}
+
+test('structure ratchet matches current measures', () => {
+  const limits = JSON.parse(readFileSync(new URL('./ratchet.json', import.meta.url), 'utf8'));
+  const current = measures(root);
+  assert.equal(current.kernel_python_lines, 5877);
+  const violations = ratchetViolations(limits, current);
+  if (violations.length) assert.fail(violations.join('\n'));
 });
 
 test('an iPhone source shared with the Mac selects the Mac tests', () => {
@@ -26,7 +64,9 @@ test('an iPhone source shared with the Mac selects the Mac tests', () => {
     assert.equal(run.status, 0, run.stderr);
     const result = JSON.parse(run.stdout);
     assert.ok(result.direct_dependents.includes('client-mac'));
-    assert.equal(result.tests.filter(file => file.includes('/YimiDesktop/Tests/')).length, 18);
+    const tests = join(dirname(client), 'Tests');
+    const expected = readdirSync(join(root, tests)).filter(name => /\.(swift|py)$/.test(name)).map(name => join(tests, name));
+    assert.deepEqual(result.tests.filter(file => file.startsWith(tests + '/')).sort(), expected.sort());
   } finally {
     rmSync(fixture, {recursive: true, force: true});
   }
@@ -53,18 +93,27 @@ test('graph commands preserve source evidence, impact, history and boundary fail
   try {
     mkdirSync(join(fixture, 'tools/dependencies'), {recursive: true});
     for (const file of ['graph.mjs', 'python-imports.py']) copyFileSync(join(root, 'tools/dependencies', file), join(fixture, 'tools/dependencies', file));
+    const loader = 'capability/packages/load.py';
+    write(loader, readFileSync(join(root, loader), 'utf8'));
     const modules = [
-      {id: 'alpha', paths: ['deploy/cloud/alpha/']},
-      {id: 'beta', paths: ['deploy/cloud/beta/']},
-      {id: 'gamma', paths: ['deploy/cloud/gamma/*.txt']},
-      {id: 'delta', paths: ['deploy/cloud/delta/']},
-      {id: 'module-graph', paths: ['tools/dependencies/']},
-      {id: 'server', paths: [service + '/src/server.ts', service + '/src/dynamic.py']},
-      {id: 'kernel', paths: [service + '/src/kernel/']},
-      {id: 'client-mac', paths: [client + '/']},
-      {id: 'package-demo', paths: ['capability/packages/demo/']},
-      {id: 'hermes-plugin', paths: ['integrations/hermes/personal_aios/']}
+      {id: 'alpha', role: 'core', paths: ['deploy/cloud/alpha/']},
+      {id: 'beta', role: 'core', paths: ['deploy/cloud/beta/']},
+      {id: 'gamma', role: 'core', paths: ['deploy/cloud/gamma/*.txt']},
+      {id: 'delta', role: 'core', paths: ['deploy/cloud/delta/']},
+      {id: 'module-graph', role: 'test', paths: ['tools/dependencies/']},
+      {id: 'server', role: 'core', paths: [service + '/src/server.ts', service + '/src/dynamic.py']},
+      {id: 'kernel', role: 'core', paths: [service + '/src/kernel/']},
+      {id: 'client-mac', role: 'core', paths: [client + '/']},
+      {id: 'package-demo', role: 'adapter', cap_group: 'package-demo', paths: ['capability/packages/demo/']},
+      {id: 'hermes-plugin', role: 'adapter', cap_group: 'hermes-plugin', paths: ['integrations/hermes/personal_aios/']},
+      {id: 'capability-packages', role: 'infra', paths: [loader],
+        interface: {entries: [loader], contracts: [], tests: ['tools/dependencies/dependency-boundaries.test.mjs']}}
     ];
+    write('tools/dependencies/dependency-boundaries.test.mjs', [
+      `spawnSync('python3', ['${loader}']);`,
+      `execFileSync('git', ['archive', 'HEAD', '${loader}']);`
+    ].join('\n'));
+    const specHeader = '// role: core\n// responsibility: fixture entry\n// invariants: none\n// forbidden: none\n// entry_usage: import\n';
     const dependencies = [
       {from: 'gamma', to: 'alpha', how: 'HTTP', ref: 'deploy/cloud/gamma/service.txt:1|alpha'},
       {from: 'delta', to: 'gamma', how: 'MCP', ref: 'deploy/cloud/delta/service.txt:1|gamma'}
@@ -76,7 +125,7 @@ test('graph commands preserve source evidence, impact, history and boundary fail
       JSON.stringify(['cycle-pair|alpha|beta', ...[...pending].map(id => `pending_interface|${id}`), ...extra]));
     save();
     exceptions();
-    write('deploy/cloud/alpha/a.ts', "import '../beta/b.ts'; export const a = 1;\n");
+    write('deploy/cloud/alpha/a.ts', "import '../beta/b.ts'; export const a = 1;\n" + specHeader);
     write('deploy/cloud/beta/b.ts', "import '../alpha/a.ts'; export const b = 1;\n");
     write('deploy/cloud/alpha/client.py', 'from deploy.cloud.beta import provider\n');
     write('deploy/cloud/beta/provider.py', 'value = 1\n');
@@ -104,7 +153,7 @@ test('graph commands preserve source evidence, impact, history and boundary fail
       'commit', '-q', '-m', 'fixture\n\nPlan-Id: PLAN-0045');
     commit();
     const first = git('rev-parse', 'HEAD');
-    write('deploy/cloud/alpha/a.ts', "import '../beta/b.ts'; export const a = 2;\n");
+    write('deploy/cloud/alpha/a.ts', "import '../beta/b.ts'; export const a = 2;\n" + specHeader);
     git('add', 'deploy/cloud/alpha/a.ts');
     commit();
     const last = git('rev-parse', 'HEAD');
@@ -115,6 +164,11 @@ test('graph commands preserve source evidence, impact, history and boundary fail
       assert.ok(output.data.edges.some(edge => edge.from === 'alpha' && edge.to === 'beta' && edge.how === how), how);
     }
     assert.ok(output.data.edges.some(edge => edge.from === 'delta' && edge.to === 'gamma' && edge.ref === dependencies[1].ref));
+    const scripts = output.data.edges.filter(edge => edge.from === 'module-graph' && edge.to === 'capability-packages' &&
+      edge.how === 'cli-subprocess' && edge.ref.endsWith('|' + loader));
+    assert.deepEqual(scripts.map(edge => edge.ref.split(':')[0]).sort(),
+      ['tools/dependencies/dependency-boundaries.test.mjs', 'tools/dependencies/graph.mjs']);
+    assert.ok(invoke('impact', loader).data.direct_dependents.includes('module-graph'));
     const affected = invoke('impact', './deploy/cloud/alpha/a.ts').data;
     assert.deepEqual(affected.modules, ['alpha']);
     assert.deepEqual(affected.direct_dependents, ['beta', 'gamma']);
@@ -181,8 +235,8 @@ test('graph commands preserve source evidence, impact, history and boundary fail
     });
 
     await t.test('new referenced modules require interfaces and pending exceptions expire', () => {
-      modules.push({id: 'new-module', paths: ['deploy/cloud/new-module/']});
-      write('deploy/cloud/new-module/entry.ts', 'export const value = 1;\n');
+      modules.push({id: 'new-module', role: 'core', paths: ['deploy/cloud/new-module/']});
+      write('deploy/cloud/new-module/entry.ts', 'export const value = 1;\n' + specHeader);
       write('deploy/cloud/alpha/a.test.mjs', "import '../new-module/entry.ts';\n");
       const testSources = ['alpha_test.py', 'alpha.spec.ts', 'alpha.spec.js', 'AlphaTests.swift', 'AlphaTest.kt']
         .map(file => `deploy/cloud/alpha/${file}`);
@@ -345,7 +399,7 @@ test('graph commands preserve source evidence, impact, history and boundary fail
       for (const file of [firstContract, secondContract, 'deploy/cloud/alpha/barrel.ts', 'deploy/cloud/alpha/plain.ts', 'deploy/cloud/gamma/consumer.ts',
         'deploy/cloud/delta/consumer.ts', 'deploy/cloud/gamma/contract.test.ts', 'deploy/cloud/delta/d.test.ts', client + '/client.test.ts', client + '/consumer.ts',
         plugin + '/first.py', plugin + '/second.py', plugin + '/__init__.py', 'deploy/cloud/beta/consumer.py', 'deploy/cloud/gamma/consumer.py']) rmSync(join(fixture, file));
-      write('deploy/cloud/alpha/a.ts', "import '../beta/b.ts'; export const a = 1;\n");
+      write('deploy/cloud/alpha/a.ts', "import '../beta/b.ts'; export const a = 1;\n" + specHeader);
       write('deploy/cloud/beta/b.ts', "import '../alpha/a.ts'; export const b = 1;\n");
 
       rmSync(join(fixture, 'deploy/cloud/alpha/internal.ts'));
@@ -439,6 +493,162 @@ test('graph commands preserve source evidence, impact, history and boundary fail
       rmSync(join(fixture, internal));
     });
 
+    await t.test('adapter role/cap_group 200-line cap and legacy over-200 ratchet', () => {
+      const codeLines = n => Array.from({length: n}, (_, i) => `export const v${i} = ${i};`).join('\n') + '\n';
+
+      // Invalid role and missing cap_group on adapter are rejected
+      modules.push({id: 'bad-role', role: 'invalid', paths: ['deploy/cloud/bad-role/']});
+      modules.push({id: 'bad-adapter', role: 'adapter', paths: ['deploy/cloud/bad-adapter/']});
+      save();
+      let res = invoke('--check');
+      assert.equal(res.status, 1);
+      assert.deepEqual(res.data.invalid_roles, [
+        {id: 'bad-role', role: 'invalid', code: 'INVALID_MODULE_ROLE'},
+        {id: 'bad-adapter', role: 'adapter', cap_group: null, code: 'ADAPTER_CAP_GROUP_MISSING'}
+      ]);
+      modules.splice(-2);
+      save();
+
+      // Case 1: new adapter cap_group > 200 non-empty production code lines blocked (ADAPTER_CAP_EXCEEDED)
+      modules.push(
+        {id: 'fresh-adapter-a', role: 'adapter', cap_group: 'fresh-adapter', paths: ['deploy/cloud/fresh-adapter-a/']},
+        {id: 'fresh-adapter-b', role: 'adapter', cap_group: 'fresh-adapter', paths: ['deploy/cloud/fresh-adapter-b/']}
+      );
+      save();
+      write('deploy/cloud/fresh-adapter-a/a.ts', '\n// comment\n/* block\n   comment */\n' + codeLines(120) + '\n   \n');
+      write('deploy/cloud/fresh-adapter-a/a.test.ts', codeLines(50));
+      write('deploy/cloud/fresh-adapter-b/b.ts', codeLines(80));
+      assert.equal(invoke('--check').status, 0);
+      write('deploy/cloud/fresh-adapter-b/b.ts', codeLines(81));
+      res = invoke('--check');
+      assert.equal(res.status, 1);
+      assert.deepEqual(res.data.unapproved_adapter_caps, [{
+        cap_group: 'fresh-adapter', lines: 201, limit: 200,
+        modules: ['fresh-adapter-a', 'fresh-adapter-b'], code: 'ADAPTER_CAP_EXCEEDED'
+      }]);
+      write('deploy/cloud/fresh-adapter-a/a.ts', 'export const ok = 1;\n');
+      write('deploy/cloud/fresh-adapter-b/b.ts', 'export const ok = 1;\n');
+
+      const demo = 'capability/packages/demo/';
+      const server = {command: 'python3', args: ['server.py']};
+      const extension = {runtime: {server: 'demo'}, provenance: {adapter_modules: []},
+        staging: {fake: {command: 'python3', args: ['offline.py']}}};
+      const manifest = () => write(demo + 'plugin.json', JSON.stringify({'extensions': {'ai.yimi.capability': extension}}));
+      write(demo + 'mcp.json', JSON.stringify({mcpServers: {demo: server}}));
+      write(demo + 'server.py', '# adapter\n' + 'work()\n'.repeat(200));
+      write(demo + 'offline.py', 'fake()\n');
+      manifest();
+      assert.equal(invoke('--check').status, 0);
+      extension.staging.fake = server;
+      manifest();
+      res = invoke('--check');
+      assert.equal(res.status, 1);
+      assert.equal(res.data.error.code, 'STAGING_FAKE_OVERLAPS_PRODUCTION');
+      for (const key of ['field', 'cause', 'next_action']) assert.ok(res.data.error[key]);
+      extension.staging.fake = {command: 'python3', args: ['offline.py']};
+      manifest();
+
+      // Case 2 & 3: legacy over-200 adapter cap_group growth blocked, shrink triggers RATCHET_LOWER, drop <=200 forces removal
+      modules.push({id: 'legacy-adapter', role: 'adapter', cap_group: 'legacy-adapter', paths: ['deploy/cloud/legacy-adapter/']});
+      save();
+      const legacyLimit = {adapter_legacy_cap_groups: {'legacy-adapter': 205}};
+      write('deploy/cloud/legacy-adapter/a.ts', codeLines(205));
+      write('tools/dependencies/ratchet.json', JSON.stringify(legacyLimit));
+      res = invoke('--check');
+      assert.equal(res.status, 0);
+      assert.deepEqual(res.data.adapter_legacy_cap_groups, {'legacy-adapter': 205});
+      assert.deepEqual(ratchetViolations(legacyLimit, {adapter_legacy_cap_groups: res.data.adapter_legacy_cap_groups}), []);
+
+      // +1 line growth -> ADAPTER_LEGACY_INCREASED and RATCHET_EXCEEDED
+      write('deploy/cloud/legacy-adapter/a.ts', codeLines(206));
+      res = invoke('--check');
+      assert.equal(res.status, 1);
+      assert.deepEqual(res.data.unapproved_adapter_caps, [{
+        cap_group: 'legacy-adapter', lines: 206, limit: 205,
+        modules: ['legacy-adapter'], code: 'ADAPTER_LEGACY_INCREASED'
+      }]);
+      assert.deepEqual(ratchetViolations(legacyLimit, {adapter_legacy_cap_groups: res.data.adapter_legacy_cap_groups}),
+        ['RATCHET_EXCEEDED adapter_legacy_cap_groups.legacy-adapter 206 > 205']);
+
+      // Shrink to 203 -> triggers RATCHET_LOWER
+      write('deploy/cloud/legacy-adapter/a.ts', codeLines(203));
+      res = invoke('--check');
+      assert.equal(res.status, 0);
+      assert.deepEqual(ratchetViolations(legacyLimit, {adapter_legacy_cap_groups: res.data.adapter_legacy_cap_groups}),
+        ['RATCHET_LOWER adapter_legacy_cap_groups.legacy-adapter 205 -> 203']);
+
+      // Drop to 200 -> omitted from legacy map, forces removal, and <=200 limit in ratchet is rejected
+      write('deploy/cloud/legacy-adapter/a.ts', codeLines(200));
+      res = invoke('--check');
+      assert.equal(res.status, 0);
+      assert.deepEqual(res.data.adapter_legacy_cap_groups, {});
+      assert.deepEqual(ratchetViolations(legacyLimit, {adapter_legacy_cap_groups: res.data.adapter_legacy_cap_groups}),
+        ['RATCHET_LOWER adapter_legacy_cap_groups.legacy-adapter 205 -> <=200 (remove from adapter_legacy_cap_groups)']);
+      assert.throws(() => ratchetViolations(
+        {adapter_legacy_cap_groups: {'legacy-adapter': 200}},
+        {adapter_legacy_cap_groups: {}}
+      ), /must be an integer > 200/);
+      write('tools/dependencies/ratchet.json', JSON.stringify({adapter_legacy_cap_groups: {'legacy-adapter': 200}}));
+      res = invoke('--check');
+      assert.equal(res.status, 1);
+      assert.deepEqual(res.data.unapproved_adapter_caps, [{
+        cap_group: 'legacy-adapter', lines: 200, limit: 200,
+        modules: ['legacy-adapter'], code: 'ADAPTER_LEGACY_INVALID'
+      }]);
+
+      write('deploy/cloud/legacy-adapter/a.ts', 'export const ok = 1;\n');
+      write('tools/dependencies/ratchet.json', '{}');
+      assert.equal(invoke('--check').status, 0);
+    });
+
+    await t.test('entry-level AI_NATIVE_SPEC header check blocks missing and stale pending_ai_spec entries', () => {
+      // Case 4: new source entry without 5-field AI spec header blocked; non-source (.md) entry skipped
+      modules.push({
+        id: 'spec-demo', role: 'core', paths: ['deploy/cloud/spec-demo/'],
+        interface: {
+          entries: ['deploy/cloud/spec-demo/entry.ts', 'deploy/cloud/spec-demo/README.md'],
+          contracts: [], tests: ['deploy/cloud/spec-demo/entry.test.ts'],
+          inputs: 'input', outputs: 'output', errors: 'error'
+        }
+      });
+      save();
+      write('deploy/cloud/spec-demo/entry.ts', 'export const run = () => 1;\n');
+      write('deploy/cloud/spec-demo/README.md', '# Docs without spec header\n');
+      write('deploy/cloud/spec-demo/entry.test.ts', '// test\n');
+      let res = invoke('--check');
+      assert.equal(res.status, 1);
+      assert.deepEqual(res.data.missing_ai_specs, [{
+        id: 'pending_ai_spec|deploy/cloud/spec-demo/entry.ts',
+        module: 'spec-demo',
+        file: 'deploy/cloud/spec-demo/entry.ts',
+        missing_keys: ['role', 'responsibility', 'invariants', 'forbidden', 'entry_usage'],
+        code: 'AI_SPEC_MISSING'
+      }]);
+      exceptions('pending_ai_spec|deploy/cloud/spec-demo/entry.ts');
+      assert.equal(invoke('--check').status, 0);
+
+      // Empty labels or single-line string literal must NOT satisfy the 5-field AI_NATIVE_SPEC header (audit P1-4)
+      exceptions();
+      write('deploy/cloud/spec-demo/entry.ts', '// role:\n// responsibility:\n// invariants:\n// forbidden:\n// entry_usage:\nexport const run = () => 1;\n');
+      assert.equal(invoke('--check').status, 1);
+      write('deploy/cloud/spec-demo/entry.ts', "export const s = 'role: responsibility: invariants: forbidden: entry_usage:';\n");
+      assert.equal(invoke('--check').status, 1);
+      exceptions('pending_ai_spec|deploy/cloud/spec-demo/entry.ts');
+
+      // Case 5: stale pending_ai_spec|<file> blocked once 5-field header is added
+      write('deploy/cloud/spec-demo/entry.ts', specHeader + 'export const run = () => 1;\n');
+      res = invoke('--check');
+      assert.equal(res.status, 1);
+      assert.deepEqual(res.data.missing_ai_specs, []);
+      assert.deepEqual(res.data.stale_ai_specs, [{
+        id: 'pending_ai_spec|deploy/cloud/spec-demo/entry.ts',
+        file: 'deploy/cloud/spec-demo/entry.ts',
+        action: 'Delete from exceptions.json'
+      }]);
+      exceptions();
+      assert.equal(invoke('--check').status, 0);
+    });
+
     write('deploy/cloud/gamma/service.txt', 'changed\n');
     let failed = invoke('--check');
     assert.equal(failed.status, 1);
@@ -450,7 +660,7 @@ test('graph commands preserve source evidence, impact, history and boundary fail
     assert.deepEqual(failed.data.unowned, ['deploy/cloud/unowned.txt']);
     rmSync(join(fixture, 'deploy/cloud/unowned.txt'));
     modules[0].paths.push('deploy/cloud/alpha/a.ts');
-    modules.push({id: 'other', paths: ['deploy/cloud/alpha/a.ts']});
+    modules.push({id: 'other', role: 'core', paths: ['deploy/cloud/alpha/a.ts']});
     save();
     failed = invoke('--check');
     assert.equal(failed.status, 1);

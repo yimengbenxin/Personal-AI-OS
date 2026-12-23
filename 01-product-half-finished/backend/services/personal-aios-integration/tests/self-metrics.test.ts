@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
@@ -28,8 +29,8 @@ test('retained fixtures aggregate calls, verdicts by channel, failures, latency 
 });
 
 test('windowed channel voiceprint counts separate verdict rates from score coverage',async t=>{
-  const directory=await mkdtemp(join(tmpdir(),'self-voiceprint-'));t.after(()=>rm(directory,{recursive:true,force:true}));
-  const store=new RuntimeEventStore({directory,now:()=>1000});t.after(()=>store.close());
+  const directory=await mkdtemp(join(tmpdir(),'self-voiceprint-'));scope(t).defer(()=>rm(directory,{recursive:true,force:true}));
+  const store=new RuntimeEventStore({directory,now:()=>1000});scope(t).defer(()=>store.close());
   for(const event of [
     {voice_call_stage:'turn_speaker',channel:'phone',at:900,verdict:'owner',score:.1},
     {voice_call_stage:'turn_speaker',channel:'phone',at:950,verdict:'owner',score:.9},
@@ -56,7 +57,7 @@ test('windowed channel voiceprint counts separate verdict rates from score cover
 });
 
 test('memory counts reuse paged L3 authority, hot object metadata and public voiceprint owner status',async t=>{
-  const directory=await mkdtemp(join(tmpdir(),'self-layers-'));t.after(()=>rm(directory,{recursive:true,force:true}));
+  const directory=await mkdtemp(join(tmpdir(),'self-layers-'));scope(t).defer(()=>rm(directory,{recursive:true,force:true}));
   const storage=new PosixStorage(directory);await storage.putObject(Buffer.from('private original'));
   let page=0;const l3={query:async(ctx:any,_id:any,_status:any,options:any)=>{
     assert.equal(ctx.principal_id,'owner');assert.equal(options.cursor,page?'next':undefined);
@@ -69,7 +70,7 @@ test('memory counts reuse paged L3 authority, hot object metadata and public voi
 });
 
 test('central provision owns and releases the process event sink across restarts',async t=>{
-  const root=await mkdtemp(join(tmpdir(),'self-provision-'));t.after(()=>rm(root,{recursive:true,force:true}));
+  const root=await mkdtemp(join(tmpdir(),'self-provision-'));scope(t).defer(()=>rm(root,{recursive:true,force:true}));
   const {writeFile}=await import('node:fs/promises');await writeFile(join(root,'key'),'self-provision-synthetic-token-123456',{mode:0o600});await writeFile(join(root,'skill'),'synthetic skill');
   const config:CentralProvisionConfiguration={storage_root:join(root,'data'),lock_file:join(root,'lock'),port:18898,hermes_base_url:'http://127.0.0.1:1',hermes_key_file:join(root,'key'),internal_key_file:join(root,'key'),skill_file:join(root,'skill'),native_request_timeout_ms:1000,http_request_timeout_ms:1000,max_request_bytes:8192,max_event_bytes:8192,max_read_bytes:8192,admission:{max_pending_events:4,max_pending_bytes:65536,max_event_age_ms:10000,poll_interval_ms:10,native_idempotency_retention_ms:86400000,policy_version:'self-provision'}};
   for(const score of [.8,.9]){

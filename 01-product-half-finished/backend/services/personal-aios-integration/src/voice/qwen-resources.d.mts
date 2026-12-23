@@ -1,5 +1,5 @@
 import type {createGptLiveSession} from './gpt-live-session.mjs';
-import type {VoiceResources,ThinkingModeConfiguration,VoiceCallFrontend} from './contracts.ts';
+import type {VoiceResources,ThinkingModeConfiguration,VoiceCallFrontend,CallFront,CallFrontInit} from './contracts.ts';
 import type {CallTurnConfiguration} from './turn-model.mjs';
 import type {HermesClient} from '../hermes-client.ts';
 export interface CallTurnResources {
@@ -29,7 +29,7 @@ export interface QwenTtsSocket {
 }
 export function createQwenTtsTransport(configuration: QwenVoiceConfiguration, endpoint?: string): () => QwenTtsSocket;
 export interface QwenVoiceResources extends VoiceResources {
-  createFront(callbacks:{instructions:string;instructionsFor?:(vision:boolean)=>string;conversation_mode?:'chat'|'thinking';
+  createFront(callbacks:{instructions:string;instructionsFor?:(vision:boolean,duplex?:boolean)=>string;conversation_mode?:'chat'|'thinking';
     delegationEnabled?:boolean;tools?:unknown[];onTool?:(name:string,args:unknown)=>unknown;
     onEvent:(event:Record<string,unknown>)=>void;onError?:(error:unknown)=>void;onClose?:()=>void}):VoiceCallFrontend;
   readonly frontVision:boolean;frontExpressive:boolean;ambientSilenceMs:number;frontGreeting?:{enabled?:boolean;text?:string};
@@ -50,3 +50,7 @@ export function createQwenVoiceResources(options: {
 /** Provider protocol dialects are independent of the selected model. */
 export type DashScopeDialect = 'nested-audio' | 'flat-smart-turn' | 'flat-smart-turn-internal-asr' | 'flat-semantic-vad';
 export const DASHSCOPE_DIALECTS: Readonly<Record<DashScopeDialect, object>>;
+
+export function createQwenCallFront(configuration:object,callbacks:CallFrontInit):CallFront;
+export function createCallFront(selected:object|undefined,callbacks:CallFrontInit,qwen?:(()=>CallFront)|undefined):CallFront;
+export function frontSees(dialect:DashScopeDialect|undefined):boolean;

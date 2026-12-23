@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { terminalCapabilities, MAC_CAPABILITIES, PHONE_CAPABILITIES, GLASSES_CAPABILITIES, WATCH_CAPABILITIES, hasTerminalCapability } from '../../../services/personal-aios-integration/src/source-authority.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createPairedTerminalAuthorities, createPairedDeviceAuthority } from '../src/paired-device-authority.ts';
+import { createPairedTerminalAuthorities, createPairedDeviceAuthority, readActivePairedDevices } from '../src/paired-device-authority.ts';
 import { FormalSourceAuthority, FormalTerminalSources, createAppleCyclingTypedSourceResolver } from '../src/personal-aios-formal-source.ts';
 import { canonical } from '../../../services/personal-aios-integration/src/contracts.ts';
 import type { RealtimeBootstrapConnectedInput } from '../src/realtime-public-control-runtime.ts';
@@ -293,6 +293,20 @@ test('I14 enrollment tokens are single-use, five-minute, class-bound and active-
   await devices.close();
 });
 
+test('invalid client commits never query and record failures resolve with a structured diagnostic',async t=>{
+  const listenerPool={connect:async()=>({query:pool.query,release(){},on(){},removeListener(){}})};
+  const devices=await createPairedTerminalAuthorities({pool:pool as never,listenerPool:listenerPool as never});
+  t.after(()=>devices.close());
+  let queries=0;const logs:unknown[]=[];
+  t.mock.method(pool,'query',async()=>{queries++;throw new Error('unavailable');});
+  t.mock.method(console,'error',(line:string)=>logs.push(JSON.parse(line)));
+  for(const commit of [undefined,'','invalid','A'.repeat(40),'a'.repeat(40)+'\n'])await devices.recordClientBuild(DEVICE,'app',commit);
+  assert.equal(queries,0);
+  await devices.recordClientBuild(DEVICE,'app','a'.repeat(40));
+  assert.equal(queries,1);
+  assert.deepEqual(logs,[{event:'CLIENT_BUILD_RECORD_FAILED',device_id:DEVICE,kind:'app'}]);
+});
+
 const pgUrl=process.env.PAIOS_FORMAL_SOURCE_TEST_DATABASE_URL;
 test('actual PG concurrent phone enrollment keeps one owner and phone; revocation notifications are commit-coupled', {skip:pgUrl===undefined}, async t=>{
   const {randomUUID}=await import('node:crypto'),{readFile,readdir}=await import('node:fs/promises');
@@ -305,6 +319,12 @@ test('actual PG concurrent phone enrollment keeps one owner and phone; revocatio
   try {
     const migrations=new URL('../../../migrations/',import.meta.url);
     for(const file of (await readdir(migrations)).filter(file=>file.endsWith('.up.sql')).sort())await pool.query(await readFile(new URL(file,migrations),'utf8'));
+    const verify=await readFile(new URL('0023_paired_device_client_builds.verify.sql',migrations),'utf8');
+    assert.deepEqual((await pool.query(verify)).rows,[{complete:true,touched:true}]);
+    await pool.query(await readFile(new URL('0023_paired_device_client_builds.down.sql',migrations),'utf8'));
+    assert.deepEqual((await pool.query(verify)).rows,[{complete:false,touched:false}]);
+    await pool.query(await readFile(new URL('0023_paired_device_client_builds.up.sql',migrations),'utf8'));
+    assert.deepEqual((await pool.query(verify)).rows,[{complete:true,touched:true}]);
     const identity=createProductionRealtimeIdentityPort({clock:{now:()=>new Date().toISOString() as never}});
     const registration=(fill:number,device_type='phone')=>{const raw=Buffer.alloc(32,fill);return Buffer.from(JSON.stringify({device_type,public_raw32_base64url:raw.toString('base64url'),public_sha256:createHash('sha256').update(raw).digest('hex')}));};
     const concurrent=await Promise.all([4,5,6].map(fill=>pairDevice({origin:'https://api.example:9443',pool,identity,registration:registration(fill)})));
@@ -314,6 +334,19 @@ test('actual PG concurrent phone enrollment keeps one owner and phone; revocatio
     assert.ok(concurrent.some(device=>device.device_id===activePhones.rows[0]!.device_id));
     const phone=await pairDevice({origin:'https://api.example:9443',pool,identity,registration:registration(1)}),glasses=await pairDevice({origin:'https://api.example:9443',pool,identity,registration:registration(2,'glasses')});
     devices=await createPairedTerminalAuthorities({pool,listenerPool:pool});
+    const appCommit='a'.repeat(40),watchCommit='b'.repeat(40);
+    await Promise.all([devices.recordClientBuild(phone.device_id,'app',appCommit),devices.recordClientBuild(phone.device_id,'watch',watchCommit)]);
+    const readBuild=async()=>(await pool.query('SELECT client_builds,xmin::text AS version FROM paired_devices WHERE device_id=$1',[phone.device_id])).rows[0]!;
+    const recorded=await readBuild();
+    assert.equal(recorded.client_builds.app.commit,appCommit);assert.equal(recorded.client_builds.watch.commit,watchCommit);
+    for(const build of Object.values(recorded.client_builds) as {seen_at:string}[])assert.ok(Number.isFinite(Date.parse(build.seen_at)));
+    await devices.recordClientBuild(phone.device_id,'app',appCommit);
+    await devices.recordClientBuild(phone.device_id,'app','invalid');
+    assert.deepEqual(await readBuild(),recorded,'same or invalid builds must not write the row or refresh seen_at');
+    await devices.recordClientBuild(phone.device_id,'app','c'.repeat(40));
+    const changed=await readBuild();assert.equal(changed.client_builds.app.commit,'c'.repeat(40));
+    assert.deepEqual(changed.client_builds.watch,recorded.client_builds.watch);
+    assert.deepEqual((await readActivePairedDevices(pool)).find(device=>device.deviceId===phone.device_id)!.clientBuilds,changed.client_builds);
     const issued=await devices.place.credential(phone.token,{device_id:phone.device_id,action:'issue'});
     const digest=(token:unknown)=>createHash('sha256').update(token as string).digest('hex');
     assert.equal((await pool.query('SELECT place_token_sha256 FROM paired_devices WHERE device_id=$1',[phone.device_id])).rows[0]!.place_token_sha256,digest(issued.token));

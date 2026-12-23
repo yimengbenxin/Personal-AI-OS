@@ -1,0 +1,12 @@
+{
+  "schema": "yimi.package.contract.v1",
+  "cases": [
+    {"id":"status","tool":"paios_sky_harness","args":{"action":"status"},"raw":{"active":false,"session":null,"recent_events":[]},"expected":{"state":"succeeded"}},
+    {"id":"start","tool":"paios_sky_harness","args":{"action":"start","goal":"Review slides"},"raw":{"status":"started","harness_session_id":"sky"},"expected":{"state":"accepted"}},
+    {"id":"steer","tool":"paios_sky_harness","args":{"action":"steer","harness_session_id":"sky","instruction":"Next slide"},"raw":{"status":"steered","harness_session_id":"sky"},"expected":{"state":"accepted"}},
+    {"id":"send-start","tool":"paios_sky_harness","args":{"action":"send","channel":"wechat","recipient":"李四","instruction":"发你好"},"raw":{"status":"started","harness_session_id":"sky"},"expected":{"state":"accepted"}},
+    {"id":"send-steer","tool":"paios_sky_harness","args":{"action":"send","channel":"wechat","recipient":"李四","instruction":"发文件","harness_session_id":"sky"},"raw":{"status":"steered","harness_session_id":"sky"},"expected":{"state":"accepted"}},
+    {"id":"stop","tool":"paios_sky_harness","args":{"action":"stop","harness_session_id":"sky"},"raw":{"status":"stopped","harness_session_id":"sky","l5_event_refs":[],"l5_video_refs":[],"l5_audio_refs":[]},"expected":{"state":"succeeded"}},
+    {"id":"unsupported","tool":"paios_sky_harness","args":{"action":"start","goal":"Review files"},"raw":{"status":"failed","error_code":"SKY_HARNESS_UNSUPPORTED_CLIENT"},"expected":{"state":"failed"}}
+  ]
+}

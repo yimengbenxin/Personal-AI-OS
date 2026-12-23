@@ -1,8 +1,10 @@
+import {createHarnessMcpGateway,type HarnessDesktopMcpPort} from './capability/harness-mcp.ts';
 import {handlePaymentExecutor} from './payment/executor-api.ts';
+import {handleModelProxyHttp} from './model-settings-proxy.ts';
 import {handleModelSettingsHttp} from './model-settings-http.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import {HttpBodyBudget,readBody} from './http-body.ts';
-import { check, ContractError, EVENT_SCHEMA, type RawEvent, type Json } from './contracts.ts';
+import { check, ContractError, EVENT_SCHEMA, digest, validateRange, id, type RawEvent, type Json } from './contracts.ts';
 import { PersonalAIOSRuntime, type RegisteredDevice, type ToolCall } from './runtime.ts';
 import type { Scope } from './memory/l3-entry.ts';
 import type {TrackChunk} from './memory/stream-entry.ts';
@@ -14,7 +16,6 @@ import {speechResourcesSnapshot} from './voiceprint/engine.ts';
 import {emitRuntimeEvent} from './self-events.ts';
 import {createTSMcpHost, type CapabilityToolCatalog} from './capability/ts/host.ts';
 import {unavailableSafeCall} from './capability/gateway.ts';
-import {decideExecutionBoundary} from './capability/consent/decision.ts';
 import {deriveNativeProfileKey} from './hermes-client.ts';
 import type {NativeProfile} from './owner-authority.ts';
 import {watchdogKey,watchdogText,watchdogSuggestion,type WatchdogAlert,type WatchdogKind} from './watchdog.ts';
@@ -23,14 +24,15 @@ function send(response: ServerResponse, status: number, body: unknown): void {
   response.writeHead(status, {'Content-Type': 'application/json;charset=utf-8', 'Cache-Control': 'no-store'});
   response.end(JSON.stringify(body));
 }
-async function json(request: IncomingMessage, maximum: number, expanded?:'registry'|'observe'): Promise<Record<string, unknown>> {
+async function json(request: IncomingMessage, maximum: number, expanded?:'registry'|'observe'|'mcp'): Promise<Record<string, unknown>> {
   let wire:Buffer|undefined=await readBody(request,expanded?Math.max(maximum,4<<20):maximum),text:string;
   const bytes=wire.length;
   try{text=new TextDecoder('utf-8',{fatal:true}).decode(wire);}catch{throw new ContractError('INVALID_REQUEST_JSON');}
   wire=undefined;let body:unknown;
   try {body=JSON.parse(text);}catch{throw new ContractError('INVALID_REQUEST_JSON');}
   check(body && typeof body === 'object' && !Array.isArray(body), 'REQUEST_OBJECT_REQUIRED');
-  const tool=String((body as Record<string,unknown>).tool_name);
+  const call=body as {method?:string;params?:{name?:string};tool_name?:string};
+  const tool=String(expanded==='mcp'?call.method==='tools/call'&&call.params?.name:call.tool_name);
   check(bytes<=maximum||expanded&&(['paios_capability_registry','mcp__platform_ts__paios_capability_registry'].includes(tool)||
     expanded==='observe'&&tool==='delegate_task'),'REQUEST_TOO_LARGE',413);
   return body as Record<string, unknown>;
@@ -104,12 +106,28 @@ function mediaRaw(body: Record<string, unknown>, device: RegisteredDevice): RawE
     media_type: body.media_type as RawEvent['media_type'], mime: body.mime,
     representation: body.representation as RawEvent['representation'], payload};
 }
+export async function archiveSkyMedia(runtime:PersonalAIOSRuntime,device:RegisteredDevice,body:Record<string,unknown>,
+  capture?:(raw:RawEvent,chunk:TrackChunk)=>Promise<void>){
+  check(runtime.skyHarness,'SKY_HARNESS_NOT_CONFIGURED',503);
+  id(body.harness_session_id);runtime.skyHarness.authorizeMedia(device.principal_id,device.device_id,body.harness_session_id);
+  const chunk=body.track as TrackChunk;
+  check(chunk?.source_range&&chunk.source_video===undefined&&chunk.clock_basis_ref===undefined,'TRACK_REQUIRED');
+  validateRange(chunk.source_range);id(chunk.stream_epoch);id(chunk.track_id);
+  check(chunk.modality==='visual'&&body.media_type==='visual'&&body.mime==='video/h264'&&chunk.format==='h264'||
+    chunk.modality==='audio'&&body.media_type==='audio'&&body.mime==='audio/pcm'&&chunk.format==='pcm_s16le:16000:1','MEDIA_FORMAT_UNSUPPORTED',422);
+  check(chunk.source_range.stream_epoch===chunk.stream_epoch,'INVALID_TIME_RANGE');
+  chunk.stream_epoch=chunk.source_range.stream_epoch=digest(['sky',body.harness_session_id,chunk.modality,chunk.stream_epoch]);
+  const raw=mediaRaw(body,device);
+  if(capture)await capture(raw,chunk);
+  return {event:await runtime.archiveMedia(raw,device,chunk)};
+}
 // Only HTTP framing and authenticated route selection. Business ownership lives in runtime/ING/MEM/HBR/OUT.
 export function createPersonalAIOSServer(runtime: PersonalAIOSRuntime, options: {
   internal_token: string; payment_key?:string; model_settings_key?:string; max_request_bytes: number; request_timeout_ms: number;
   model_route?: {provider: string; model: string; base_url: string};
   capability_catalog?: CapabilityToolCatalog;
   capability_ready?:Promise<void>;
+  desktop_mcp?:HarnessDesktopMcpPort;
   desktop?:(request:IncomingMessage,response:ServerResponse)=>Promise<void>;
   ownerMac?:(runtime:PersonalAIOSRuntime,input:Record<string,unknown>)=>Promise<unknown>;
   self?:{handle:(runtime:PersonalAIOSRuntime,request:IncomingMessage,response:ServerResponse)=>Promise<void>;close:()=>Promise<void>};
@@ -122,13 +140,16 @@ export function createPersonalAIOSServer(runtime: PersonalAIOSRuntime, options: 
   const active = new Set<Promise<void>>();
   const tsPackages = createTSMcpHost(runtime, options.capability_catalog ?? (() => runtime.capabilityGateway.tools as ReturnType<CapabilityToolCatalog>), options.max_request_bytes);
   let originalUpload=false;
+  const harnessMcp=createHarnessMcpGateway(runtime,tsPackages,()=>options.desktop_mcp);
   const bodyBudget=new HttpBodyBudget(Math.max(options.max_request_bytes,64*1024*1024));
   const loopDelay=monitorEventLoopDelay({resolution:20});loopDelay.enable();
   let closing: Promise<void> | undefined;
   const handle = async (request: IncomingMessage, response: ServerResponse) => {
     let releaseBody:(()=>void)|undefined;
+    const releaseRequestBody=()=>{const fn=releaseBody;releaseBody=undefined;fn?.();};
     try {
       const url = new URL(request.url ?? '/', 'http://127.0.0.1');
+      if(url.pathname!=='/internal/harness/mcp')check(!request.headers.authorization?.startsWith('Bearer paios_hmcp_'),'INTERNAL_AUTHENTICATION_REQUIRED',401);
       // Bootstrap health is the listening contract; neither wiring nor recovery gates it.
       if (request.method === 'GET' && url.pathname === '/health') {
         send(response, 200, {service: 'personal-aios-integration', schema_version: EVENT_SCHEMA,
@@ -137,10 +158,29 @@ export function createPersonalAIOSServer(runtime: PersonalAIOSRuntime, options: 
           verification_note: 'Configuration is not runtime acceptance; consult run evidence.'}); return;
       }
       await options.capability_ready;
-      if(['POST','PUT','PATCH'].includes(request.method??''))releaseBody=bodyBudget.acquire(request,
+      const proxy=url.pathname.startsWith('/internal/model-proxy/'),proxyBytes=Math.max(options.max_request_bytes,16*1024*1024);
+      if(['POST','PUT','PATCH'].includes(request.method??''))releaseBody=bodyBudget.acquire(request,proxy?proxyBytes:
         (request.method==='PUT'&&url.pathname.startsWith('/v1/archive/backups/')||url.pathname==='/internal/model-settings/vision')?64*1024*1024:
-          url.pathname==='/internal/capability/mcp'||/^\/internal\/hermes\/gateway\/(?:[^/]+\/)?(?:decide|receipt|observe|lifecycle)$/u.test(url.pathname)?Math.max(options.max_request_bytes,4<<20):
+          url.pathname==='/internal/harness/mcp'||url.pathname==='/internal/capability/mcp'||/^\/internal\/hermes\/gateway\/(?:[^/]+\/)?(?:decide|receipt|observe|lifecycle)$/u.test(url.pathname)?Math.max(options.max_request_bytes,4<<20):
           url.pathname==='/internal/self/mcp'?262144:options.max_request_bytes);
+      if(url.pathname==='/internal/harness/mcp'){
+        check(request.method==='POST','METHOD_NOT_ALLOWED',405);
+        const controller=new AbortController();
+        const onClose=()=>{if(!response.writableFinished)controller.abort();};
+        response.once('close',onClose);
+        try{
+          const reply=await harnessMcp.handle(request.headers.authorization,async()=>{
+            try{return await json(request,options.max_request_bytes,'mcp');}
+            finally{releaseRequestBody();}
+          },controller.signal);
+          if(reply)send(response,200,reply);
+          else response.writeHead(202).end();
+        }finally{response.off('close',onClose);}
+        return;
+      }
+      if(proxy){
+        await handleModelProxyHttp(request,response,runtime,options.model_settings_key??'',proxyBytes,releaseRequestBody);return;
+      }
       if(url.pathname.startsWith('/internal/model-settings/')){
         await handleModelSettingsHttp(request,response,runtime,options.model_settings_key??'',
           url.pathname==='/internal/model-settings/vision'?64*1024*1024:options.max_request_bytes);return;
@@ -149,19 +189,6 @@ export function createPersonalAIOSServer(runtime: PersonalAIOSRuntime, options: 
       if(url.pathname==='/internal/capability/mcp'){
         check(bearer(request)===options.internal_token,'INTERNAL_AUTHENTICATION_REQUIRED',401);
         await tsPackages.handle(request,response);return;
-      }
-      if(url.pathname==='/internal/capability/effect-boundary'){
-        check(request.method==='POST','METHOD_NOT_ALLOWED',405);
-        check(bearer(request)===options.internal_token,'INTERNAL_AUTHENTICATION_REQUIRED',401);
-        const body=await json(request,options.max_request_bytes),context=body.context as ToolCall['context'];
-        check(context&&typeof context.run_id==='string'&&typeof context.session_id==='string'&&typeof context.tool_call_id==='string'&&
-          typeof body.package==='string'&&((typeof body.host==='string'&&body.host.length>0&&body.application===undefined)||
-            (typeof body.application==='string'&&body.application.length>0&&body.host===undefined))&&
-          Object.keys(body).every(key=>['context','package','host','application'].includes(key)),'CAPABILITY_BOUNDARY_INVALID');
-        const entry=runtime.capabilityConsent?.executing(context)?.admission??runtime.admission.find(context.run_id,context.session_id);
-        check(entry,'RUN_BINDING_REQUIRED',403);
-        send(response,200,decideExecutionBoundary(runtime.capabilityGateway.tools,entry.d.principal_id,
-          {package:body.package,...(typeof body.host==='string'?{host:body.host}:{application:body.application as string})}));return;
       }
       if(url.pathname==='/internal/desktop/mcp'&&options.desktop){check(request.headers.authorization===`Bearer ${options.internal_token}`,'INTERNAL_AUTHENTICATION_REQUIRED',401);await options.desktop(request,response);return;}
       if(url.pathname==='/internal/self/mcp'&&options.self){check(request.headers.authorization===`Bearer ${options.internal_token}`,'INTERNAL_AUTHENTICATION_REQUIRED',401);await options.self.handle(runtime,request,response);return;}
@@ -269,10 +296,9 @@ export function createPersonalAIOSServer(runtime: PersonalAIOSRuntime, options: 
         check(request.method==='POST','METHOD_NOT_ALLOWED',405);const profile=hermesProfile(request,options.internal_token);
         const body=await json(request,options.max_request_bytes);
         check(body.context&&body.effect&&typeof body.context==='object'&&typeof body.effect==='object','EFFECT_CLASSIFICATION_REQUIRED');
-        check(body.action===undefined||body.action==='revoke','EFFECT_ACTION_INVALID');
+        check(body.action==='revoke','EFFECT_ACTION_INVALID');
         await runtime.assertNativeToolProfile(body.context as ToolCall['context'],profile,true);
-        send(response,200,await (body.action==='revoke'?runtime.revokeEffect(body.context as ToolCall['context'],body.effect as Record<string,unknown>):
-          runtime.effectCheck(body.context as ToolCall['context'],body.effect as Record<string,unknown>,body.ride_ok===true)));return;
+        send(response,200,await runtime.revokeEffect(body.context as ToolCall['context'],body.effect as Record<string,unknown>));return;
       }
       if(url.pathname==='/internal/hermes/payment-source'){
         check(request.method==='POST','METHOD_NOT_ALLOWED',405);check(bearer(request)===options.internal_token,'INTERNAL_AUTHENTICATION_REQUIRED',401);
@@ -341,10 +367,14 @@ export function createPersonalAIOSServer(runtime: PersonalAIOSRuntime, options: 
           send(response,201,await runtime.archiveUpload(mediaRaw(body,device),device));return;}
         finally{originalUpload=false;}
       }
+      if(request.method==='POST'&&url.pathname==='/v1/sky-harness/events'){
+        send(response,202,await runtime.ingestSkyHarnessEvent(await json(request,options.max_request_bytes),device));return;
+      }
       if (request.method === 'POST' && url.pathname === '/v1/media/chunks') {
         const body = await json(request, options.max_request_bytes);
         check(body.track && typeof body.track === 'object', 'TRACK_REQUIRED');
-        send(response, 202, await runtime.appendMedia(mediaRaw(body, device), device, body.track as TrackChunk)); return;
+        send(response,202,body.harness_session_id!==undefined?await archiveSkyMedia(runtime,device,body):
+          await runtime.appendMedia(mediaRaw(body,device),device,body.track as TrackChunk));return;
       }
       if (request.method === 'POST' && url.pathname === '/v1/media/process') {
         const body = await json(request, options.max_request_bytes);
@@ -408,7 +438,7 @@ export function createPersonalAIOSServer(runtime: PersonalAIOSRuntime, options: 
       send(response, error instanceof ContractError ? error.status : missing ? 404 : 500,
         {error_code: error instanceof ContractError ? error.code : missing ? 'OBJECT_NOT_FOUND' : 'INTERNAL_ERROR',
           ...(error instanceof VoiceprintEnrollmentError ? {sample_consistency: error.sample_consistency} : {})});
-    }finally{releaseBody?.();}
+    }finally{releaseRequestBody();}
   };
   const server = createServer((request, response) => {
     if (closing) {send(response, 503, {error_code: 'RUNTIME_CLOSED'}); return;}
@@ -418,8 +448,9 @@ export function createPersonalAIOSServer(runtime: PersonalAIOSRuntime, options: 
   });
   server.once('close',()=>loopDelay.disable());
   server.requestTimeout = options.request_timeout_ms;
-  return Object.assign(server, {bodyBudgetSnapshot:()=>bodyBudget.snapshot(),closeAndDrain(): Promise<void> {
+  return Object.assign(server, {harnessMcp,bodyBudgetSnapshot:()=>bodyBudget.snapshot(),closeAndDrain(): Promise<void> {
     if (closing) return closing;
+    harnessMcp.close();
     // Socket closure alone does not join an async route's database/storage work.
     closing = Promise.resolve().then(async () => {
       const errors: unknown[] = [];

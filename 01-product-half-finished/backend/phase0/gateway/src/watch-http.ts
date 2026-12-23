@@ -1,10 +1,10 @@
+import type {ClientBuildRecorder} from './paired-device-authority.ts';
 import {Ajv} from 'ajv';
 import addFormats from 'ajv-formats';
 import {readFileSync} from 'node:fs';
 import type {IncomingMessage,ServerResponse} from 'node:http';
 import {ContractError,check} from '../../../services/personal-aios-integration/src/contracts.ts';
 import type {RegisteredDevice} from '../../../services/personal-aios-integration/src/source-authority.ts';
-
 export interface WatchHttpContext {source:RegisteredDevice;session:string;pairVersion:string}
 export interface WatchAudioMetadata {codec:string;sample_rate_hz:number;channels:number;duration_ms:number;mime:string}
 export interface WatchHttpOwner {
@@ -50,7 +50,7 @@ async function body(request:IncomingMessage,max:number,tooLarge='audio_too_large
 }
 /** HTTP framing only. Identity, archive, media, admission and result lifetime stay with their owners. */
 export async function handleWatchHttp(request:IncomingMessage,response:ServerResponse,owner:WatchHttpOwner,
-  authorize:()=>Promise<void>,onError:(error:unknown)=>void):Promise<void> {
+  authorize:()=>Promise<void>,onError:(error:unknown)=>void,builds?:ClientBuildRecorder):Promise<void> {
   let turn:string|undefined;
   const cancel=new AbortController(),disconnect=()=>cancel.abort();
   response.once('close',disconnect);
@@ -67,6 +67,8 @@ export async function handleWatchHttp(request:IncomingMessage,response:ServerRes
       result=await owner.credential(token,input as Record<string,unknown>);valid=credentialResponseValid;
     }else {
       const context=await owner.authenticate(token);
+      const commit=request.headers['x-client-commit'];
+      await builds?.recordClientBuild(context.source.relay_device_id!,'watch',typeof commit==='string'?commit:undefined);
       if(request.method==='POST'){
         check(url.search==='','invalid_request',400);
         const metadata=Object.fromEntries(headers.map(name=>[name,header(request,name)]));

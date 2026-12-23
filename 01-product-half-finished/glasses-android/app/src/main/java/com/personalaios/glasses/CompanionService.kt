@@ -1,11 +1,15 @@
 package com.personalaios.glasses
 
+import android.Manifest
 import android.app.*
 import android.content.Intent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
@@ -21,16 +25,22 @@ import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import java.util.UUID
 
+internal fun foregroundServiceTypes(micGranted: Boolean, cameraGranted: Boolean): Int {
+    var types = 0
+    if (micGranted) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+    if (cameraGranted) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+    return if (types != 0) types else ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+}
+
 class CompanionService : Service() {
     companion object {
         val state = MutableStateFlow(HudState())
         internal val avatarStream = AvatarStream()
         internal val avatarHosts = MutableStateFlow<List<android.widget.FrameLayout>?>(null)
-        /** MainActivity's Paying screen: Alipay's glasses scan is in front. */
-        @Volatile var paying = false
         // Preserve the cycle across Service recreation within this app process.
         private val unlock = UnlockLease()
     }
+    private val serviceStartedNs = android.os.SystemClock.elapsedRealtimeNanos()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val link = ConnectionLoop()
     private lateinit var enrollment: Enrollment
@@ -39,11 +49,11 @@ class CompanionService : Service() {
     private lateinit var capture: FirstPersonCapture
     private val appearance by lazy { AppearanceState(this, scope) { state.value = state.value.copy(avatar = it) } }
     private val ambientSwitch by lazy { AmbientSwitch(enrollment, state, ::setAmbient) }
-    private val avatar by lazy { GlassesAvatar(this, scope, avatarStream, avatarHosts, ::queue) }
-    private val playback by lazy { VoicePlayback(this, scope, { inbox?.replies }, ::queue, ::failedRequest) { packet, playing ->
+    private val avatar by lazy { GlassesAvatar(this, scope, avatarStream, avatarHosts, ::queue) { active -> session?.externalCallPlayback(active) } }
+    private val playback by lazy { VoicePlayback(this, scope, { inbox?.replies }, ::queue, ::failedRequest) { packet, playing, completed ->
         val chunk = packet.getJSONObject("chunk")
         inbox?.companionReply?.playback(packet.getString("processed_event_id"), chunk.getLong("reply_epoch"), playing,
-            !playing && chunk.getBoolean("final"), monotonicMillis()); snapshot()
+            completed && chunk.getBoolean("final"), monotonicMillis()); snapshot()
     } }
     private var session: LiveSession? = null
     private var inbox: HudCards? = null
@@ -57,7 +67,9 @@ class CompanionService : Service() {
     private var wakeSelectionInitialized = false
     private val phoneAudio by lazy { PhoneAudio(this) { active ->
         Log.i("Yimi", "phone_audio active=$active")
-        state.value = state.value.copy(phoneAudio = active)
+        val next = state.value.copy(phoneAudio = active)
+        state.value = next
+        playback.update(playbackBlocked(next))
     } }
     private val wakeAudioSignal = Channel<Unit>(Channel.CONFLATED)
     private var wakeSender: Job? = null
@@ -85,14 +97,19 @@ class CompanionService : Service() {
     }, onEnd = {
         operation?.cancel(); operation = null
         pendingCall = null; wakeCallId = null; pendingWakeId = null; wakeSender?.cancel(); wakeSender = null; wakeAudio.end()
-        playback.update(false); avatarStream.end()
+        playback.update(playbackBlocked()); avatarStream.end()
         queue()
     }, diagnose = { Log.w("Yimi", it) }, onFailure = { message ->
         enrollment.pairing()?.getString("device_id")?.let { ensureInbox(it).callFailure(message) }
         snapshot()
     }) }
     private var stopping: Job? = null
+    private var lastStartId = 0
     private var resetEnrollment = false
+    private var networkCallbackRegistered = false
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) { link.wake() }
+    }
     private var privatePaused = false
     private val voiceEnrollment = VoiceEnrollment()
     private val voiceSupplement = VoiceSupplement()
@@ -134,6 +151,10 @@ class CompanionService : Service() {
             }, { error -> photoFailed("CAMERA_CAPTURE_FAILED"); Log.w("Yimi", "camera_unavailable ${error.message}") })
         unlock.screen(getSystemService(PowerManager::class.java).isInteractive)
         registerReceiver(screenChanges, IntentFilter().apply { addAction(Intent.ACTION_SCREEN_OFF); addAction(Intent.ACTION_SCREEN_ON) })
+        getSystemService(ConnectivityManager::class.java)?.let {
+            it.registerDefaultNetworkCallback(networkCallback)
+            networkCallbackRegistered = true
+        }
         capture.setPrivacyPending(enrollment.captureRequest() != null)
         scope.launch { capture.state.collect {
             state.value = state.value.copy(capture = it)
@@ -142,23 +163,35 @@ class CompanionService : Service() {
             val enabled = enrollment.companionEnabled
             wakeAudio.standby(enabled && taps)
             wake?.listen(enabled && taps)
-            microphoneSync.withLock { session?.localWake(enabled && captureArmed) }
+            request { syncLocalWake(enabled && captureArmed) }
         } }
         scope.launch { state.map { Triple(microphone(it, wakeCallId = wakeCallId), it.ambientRequestedAt, it.recording) }.distinctUntilChanged().collect { request { syncMicrophone() } } }
         scope.launch { capture.state.map { cameraReport(it).toString() }.distinctUntilChanged().collect {
             if (state.value.listening) queue(JSONObject(it).put("control_id", UUID.randomUUID().toString()))
         } }
-        getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel("yimi", "依米随身模式", NotificationManager.IMPORTANCE_LOW))
+        val notifications = getSystemService(NotificationManager::class.java)
+        notifications.createNotificationChannel(NotificationChannel("yimi", "依米随身模式", NotificationManager.IMPORTANCE_LOW))
+        notifications.createNotificationChannel(NotificationChannel("yimi-pay", "依米付款", NotificationManager.IMPORTANCE_HIGH))
         val ambient = enrollment.ambientMode
         capture.setAmbient(ambient)
         val pair = enrollment.pairing()
         state.value = HudState(paired = pair != null, gateway = pair?.getString("origin").orEmpty(), capture = capture.state.value, paymentLock = unlock.state,
             ambient = ambient, localWakeEnabled = enrollment.localWakeEnabled, phoneAudio = state.value.phoneAudio).let { it.copy(status = if (pair == null) "配置连接" else idleStatus(it)) }
         appearance.bind(pair)
-        startForeground(1, notification(ambientDisplay(state.value).text), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
+        promoteForeground(ambientDisplay(state.value).text)
         scope.launch { state.map { ambientDisplay(it).text }.distinctUntilChanged().collect {
             getSystemService(NotificationManager::class.java).notify(1, notification(it))
         } }
+    }
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w("Yimi", "companion_fgs_timeout start_id=$startId fgs_type=$fgsType")
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+    private fun promoteForeground(text: String) {
+        val mic = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val cam = checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        startForeground(1, notification(text), foregroundServiceTypes(mic, cam))
     }
     private fun notification(text: String): Notification {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
@@ -172,6 +205,13 @@ class CompanionService : Service() {
         if (!on) photoFailed("CAMERA_CAPTURE_CANCELLED")
         capture.setAmbient(on)
         Log.i("Yimi", "ambient_mode on=$on")
+    }
+    private suspend fun syncLocalWake(armed: Boolean) = microphoneSync.withLock {
+        try { session?.localWake(armed) }
+        catch (error: SecurityException) {
+            state.value = state.value.copy(ambientError = "麦克风权限未开启")
+            throw error
+        }
     }
     /** The one place the published microphone follows [microphone]. Idempotent: the connect and every change converge. */
     private suspend fun syncMicrophone() = microphoneSync.withLock {
@@ -193,12 +233,16 @@ class CompanionService : Service() {
             } finally { expirePaymentMicrophone = null }
         }
     }
+    internal fun playbackBlocked(hud: HudState = state.value): Boolean = hud.callId != null || hud.phoneAudio
     override fun onStartCommand(intent: Intent?, flags: Int, id: Int): Int {
         Log.w("Yimi", "companion_start restart=${intent == null}")
+        lastStartId = id
+        promoteForeground(ambientDisplay(state.value).text)
         val targetCall = intent?.getStringExtra("call_id")
         if (targetCall != null && targetCall != state.value.callId) return START_NOT_STICKY
         when (intent?.action ?: if (enrollment.companionEnabled) "CONNECT" else "DISCONNECT") {
             "DISCONNECT" -> {
+                enrollment.companionEnabled = false
                 resetEnrollment = resetEnrollment || intent?.getBooleanExtra("clear_enrollment", false) == true
                 if (resetEnrollment) state.value = state.value.copy(status = "正在断开连接", busy = true)
                 if (stopping?.isActive != true) stopping = scope.launch { disconnect() }
@@ -219,7 +263,9 @@ class CompanionService : Service() {
                 }
             }
             "PRIVATE" -> { startCompanion(); scope.launch { request { setPrivatePause() } } }
-            "AVATAR" -> if (state.value.conversation?.mode != "thinking") state.value.callId?.let { queue(avatarStream.request(it, intent!!.getBooleanExtra("on", false))) }
+            "AVATAR" -> if (state.value.conversation?.mode != "thinking") state.value.callId?.let {
+                queue(avatarStream.request(it, intent!!.getBooleanExtra("on", false), state.value.avatarQuote))
+            }
             "MODE_CHAT", "THINK_CHAT" -> queue(calls.setConversationMode("chat"))
             "MODE_THINKING" -> queue(calls.setConversationMode("thinking"))
             "THINK_RETRY" -> queue(calls.retryThinking())
@@ -229,7 +275,7 @@ class CompanionService : Service() {
                 startCompanion()
             }
             "AMBIENT_RETRY" -> {
-                ambientSwitch.retry(); capture.retry(); startCompanion()
+                ambientSwitch.retry(); capture.retry(); startCompanion(wake = true)
                 enrollment.captureRequest()?.let { pending -> scope.launch { request { sendPrivacy(pending) } } }
             }
             "MUTE" -> calls.toggleMute()
@@ -243,7 +289,7 @@ class CompanionService : Service() {
             "AMBIENT_CANCEL" -> ambientSwitch.cancel()
             "DISMISS" -> { inbox?.consume(intent!!.getStringExtra("card_id")!!); snapshot() }
             "APPROVE" -> {
-                startCompanion()
+                startCompanion(wake = true)
                 val card = intent!!.getStringExtra("card_id")!!
                 inbox?.action(card, intent.getStringExtra("action_id")!!)?.takeIf { !unlock.state.locked }?.let { command ->
                     inbox!!.consume(card); snapshot()
@@ -253,12 +299,20 @@ class CompanionService : Service() {
                     } else queue(command)
                 }
             }
-            "TAP" -> { startCompanion(); talk() }
-            "CONNECT" -> startCompanion()
+            "TAP" -> { startCompanion(wake = true); talk() }
+            "CONNECT" -> startCompanion(wake = true)
             "RIDE_START", "RIDE_STOP" -> queue(JSONObject().put("operation", "ride_control").put("action", if (intent!!.action == "RIDE_START") "start" else "stop"))
             "NAV_SWITCH" -> queue(JSONObject().put("operation", "nav_control").put("action", "switch"))
             "NAV_STOP" -> queue(JSONObject().put("operation", "nav_control").put("action", "stop"))
-            "PAY_CLOSED" -> queue(JSONObject().put("operation", "pay_closed").put("at", GatewayClient.timestamp()).put("outcome", "returned"))
+            "PAY_OPEN" -> {
+                getSystemService(NotificationManager::class.java)?.cancel(2)
+                state.value = state.value.copy(paying = true)
+            }
+            "PAY_CLOSED" -> {
+                getSystemService(NotificationManager::class.java)?.cancel(2)
+                state.value = state.value.copy(paying = false)
+                queue(JSONObject().put("operation", "pay_closed").put("at", GatewayClient.timestamp()).put("outcome", "returned"))
+            }
             "UNLOCK" -> { sendCurrent(listOfNotNull(unlock.retry())); snapshot() }
             "LOCK" -> { sendCurrent(listOf(unlock.lock()) + voiceEnrollment.cancel()); inbox?.clearPayment(); snapshot() }
             "VOICE_ENROL" -> {
@@ -277,11 +331,18 @@ class CompanionService : Service() {
                 sendCurrent(commands); snapshot()
             }
         }
-        if (!enrollment.companionEnabled && !state.value.ambientConfirmation && stopping?.isActive != true) { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf() }
+        if (!enrollment.companionEnabled && !state.value.ambientConfirmation && stopping?.isActive != true) { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(id) }
         return if (enrollment.companionEnabled) START_STICKY else START_NOT_STICKY
     }
-    private fun startCompanion() {
-        if (driver?.isActive == true || stopping?.isActive == true) return
+    private fun startCompanion(wake: Boolean = false) {
+        if (driver?.isActive == true) {
+            if (wake) link.wake()
+            return
+        }
+        if (stopping?.isActive == true) {
+            if (!resetEnrollment && enrollment.isPaired) enrollment.companionEnabled = true
+            return
+        }
         val pair = enrollment.pairing() ?: return
         appearance.bind(pair)
         enrollment.companionEnabled = true
@@ -296,8 +357,9 @@ class CompanionService : Service() {
             wakeDesiredModelID = enrollment.clientWakeSnapshot()?.let(::clientWakeModel)
             applyWakeModelIfIdle()
             session!!.hear(localAudioTap)
-            wakeAudio.standby(wakeTaps(state.value, paying))
-            wake?.listen(wakeTaps(state.value, paying)); session!!.localWake(localCaptureArmed(state.value))
+            wakeAudio.standby(wakeTaps(state.value))
+            this.wake?.listen(wakeTaps(state.value))
+            scope.launch { request { syncLocalWake(localCaptureArmed(state.value)) } }
         }
         driver = scope.launch {
             try {
@@ -320,6 +382,7 @@ class CompanionService : Service() {
                         state.value = state.value.copy(ambientRequestedAt = monotonicMillis())
                         calls.ready()
                         live.send(JSONObject().put("operation", "turns_sync").put("request_id", UUID.randomUUID().toString()))
+                        live.send(avatarOptions())
                         // The room is connected only now; microphone() skips a room still connecting.
                         syncMicrophone()
                         capture.attach(live.participant); capture.setAvailable(true)
@@ -343,12 +406,17 @@ class CompanionService : Service() {
                         if (!waiting) pendingCall = null
                         state.value = state.value.copy(listening = false, microphoneApplied = null, camera = false, foregroundCalls = emptySet(), backgroundWorkCount = null,
                             busy = waiting, status = if (waiting) "请稍候" else state.value.status)
-                        calls.linkLost(); avatarStream.linkLost()
+                        calls.linkLost(); avatarStream.linkLost(); inbox?.linkLost()
                         recovery?.cancelAndJoin()
                         if (recovery == null) inbox?.replies?.detached()
                         playback.cancel()
                         session?.detach(); gateway.clear()
-                        if (!enrollment.companionEnabled) try { GatewayClient(enrollment).stop() } catch (error: Exception) { Log.w("Yimi", "media_stop failed ${error.message}") }
+                        if (!enrollment.companionEnabled && !resetEnrollment) {
+                            val stop = scope.launch(Dispatchers.IO) {
+                                try { GatewayClient(enrollment).stop() } catch (error: Exception) { Log.w("Yimi", "media_stop failed ${error.message}") }
+                            }
+                            withTimeoutOrNull(3000) { stop.join() }
+                        }
                     } }
                 }, { error, backoff ->
                     if (error is GatewayReadinessTimeout) failedRequest(error)
@@ -358,8 +426,8 @@ class CompanionService : Service() {
                 calls.end()
                 enrollment.clearPairing(); inbox?.clear()
                 appearance.bind(null)
-                state.value = state.value.copy(status = "眼镜配对已失效，请重新配对", paired = false, busy = false, cards = emptyList())
-                stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
+                state.value = state.value.clearMovement().copy(status = "眼镜配对已失效，请重新配对", paired = false, busy = false, cards = emptyList(), paying = false)
+                stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(lastStartId)
             }
         }
     }
@@ -398,7 +466,7 @@ class CompanionService : Service() {
                 val history = getSharedPreferences("server-history", Context.MODE_PRIVATE)
                 if (epoch.isNotEmpty() && epoch != history.getString("epoch", null)) {
                     playback.retireHistory(); inbox?.clear()
-                    state.value = state.value.copy(backgroundWorkCount = 0, foregroundCalls = emptySet(), companionReply = null)
+                    state.value = state.value.clearMovement().copy(backgroundWorkCount = 0, foregroundCalls = emptySet(), companionReply = null, paying = false)
                     snapshot()
                     check(history.edit().putString("epoch", epoch).commit())
                 }
@@ -441,9 +509,10 @@ class CompanionService : Service() {
                         request { syncMicrophone() }
                     }
                 }
-                playback.update(state.value.callId != null)
+                playback.update(playbackBlocked())
             }
             "call_avatar_state" -> avatar.receive(message, state.value.callId)
+            "avatar_options_state" -> state.value = state.value.copy(avatarQuote = AvatarQuote.from(message.optJSONObject("call_quote")))
             "call_playback_reset" -> if (message.getString("call_id") == state.value.callId) {
                 if (message.optString("target") == "avatar") avatar.flushPlayback()
                 else session!!.resetCallPlayback(message.getString("track_sid"))
@@ -472,6 +541,7 @@ class CompanionService : Service() {
             "rejected" -> {
                 val rejectedOperation = message.getString("request_operation")
                 if (calls.conversationRejected(message)) return
+                if (calls.closeRejected(message)) { playback.update(playbackBlocked()); return }
                 Log.w("Yimi", "request_rejected operation=$rejectedOperation code=${message.getString("error_code")}")
                 movementRejectionHint(message)?.let { hint ->
                     inbox!!.notice(text = hint, priority = 2); snapshot(); return
@@ -482,7 +552,11 @@ class CompanionService : Service() {
                 }
                 if (rejectedOperation == "turns_sync") return
                 if (inbox!!.replies.rejected(message)) return
-                playback.update(state.value.callId != null)
+                if (rejectedOperation == "call_avatar") {
+                    avatarStream.rejected()
+                    if (message.getString("error_code") == "CALL_AVATAR_QUOTE_CHANGED") queue(avatarOptions())
+                }
+                playback.update(playbackBlocked())
                 if (rejectedOperation == pendingCall) {
                     if (pendingCall == "call_open" || pendingCall == "call_offer_answer") {
                         calls.end()
@@ -495,15 +569,31 @@ class CompanionService : Service() {
             "ambient_reply", "accepted", "display_card", "activity_update", "result_header", "ack_receipt" -> {
                 inbox!!.accept(message, companionMode = state.value.ambient && state.value.callId == null)
                 if (capture.state.value.worn != true) inbox!!.clearInteractions()
-                snapshot(); inbox!!.accepted?.let(::queue); playback.update(state.value.callId != null)
+                snapshot(); inbox!!.accepted?.let(::queue); playback.update(playbackBlocked())
                 if (message.getString("operation") == "result_header") inbox!!.replies.pendingReceipts(message.getString("processed_event_id")).forEach(::queue)
             }
             "nav_route", "move_hud", "move_say", "ride_summary" -> state.value = state.value.move(message, monotonicMillis(), ServerClock.shared.nowMillis())
             // Alipay is launched from 依米's activity (its own task), so the owner lands back in 依米 when Alipay finishes.
-            "pay_open" -> startActivity(packageManager.getLaunchIntentForPackage(packageName)!!.putExtra("pay", true)
-                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+            "pay_open" -> launchPayOpen()
             else -> Log.w("Yimi", "dropped_message operation=${message.getString("operation")}")
         }
+    }
+    private fun launchPayOpen() {
+        val intent = (packageManager.getLaunchIntentForPackage(packageName) ?: Intent(this, MainActivity::class.java))
+            .putExtra("pay", true)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        val pending = PendingIntent.getActivity(this, 2, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val alert = Notification.Builder(this, "yimi-pay")
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentTitle("依米付款")
+            .setContentText("正在打开支付宝扫码")
+            .setCategory(Notification.CATEGORY_CALL)
+            .setAutoCancel(true)
+            .setContentIntent(pending)
+            .setFullScreenIntent(pending, true)
+            .build()
+        getSystemService(NotificationManager::class.java)?.notify(2, alert)
+        try { startActivity(intent) } catch (error: Exception) { Log.w("Yimi", "pay_open direct_launch_blocked ${error.javaClass.simpleName}") }
     }
     private fun talk(wakeId: String? = null) {
         if (operation?.isActive != true) operation = scope.launch { request { openCall(wakeId) } }
@@ -512,11 +602,15 @@ class CompanionService : Service() {
     private fun heard() {
         val id = UUID.randomUUID().toString()
         pendingWakeId = id
-        if (!wakeAudio.begin(id)) { pendingWakeId = null; return }
+        if (!wakeAudio.begin(id)) {
+            pendingWakeId = null
+            scope.launch { wake?.listen(enrollment.companionEnabled && wakeTaps(state.value)) }
+            return
+        }
         scope.launch {
             val retained = wakeAudio.owns(id)
             val taps = pendingWakeId == id && retained && enrollment.companionEnabled &&
-                wakeTaps(state.value, paying) && operation?.isActive != true
+                wakeTaps(state.value) && operation?.isActive != true
             // Overflow has already queued its failure callback; keep that pending identity until it reports.
             if (pendingWakeId == id && retained) pendingWakeId = null
             Log.i("Yimi", "wake_word heard tap=$taps")
@@ -620,17 +714,34 @@ class CompanionService : Service() {
         enrollment.companionEnabled = false; capture.setAvailable(false); capture.attach(null)
         calls.end()
         photoFailed("CAMERA_CAPTURE_CANCELLED")
-        val retired = session; val released = retired?.close(); operation?.cancel(); driver?.cancel()
-        bounded("companion stop") { driver?.join(); retired?.microphoneDisabled?.await() }
-        if (resetEnrollment) {
-            driver?.join(); retired?.microphoneDisabled?.await(); released?.await(); enrollment.clearPairing()
+        val retired = session; session = null
+        val released = runCatching { retired?.close() }
+            .onFailure { Log.w("Yimi", "session_close_failed ${it.javaClass.simpleName}: ${it.message}") }.getOrNull()
+        operation?.cancel(); driver?.cancel()
+        bounded("companion stop") {
+            driver?.join()
+            try { retired?.microphoneDisabled?.await() }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: Exception) { Log.w("Yimi", "mic_disable_failed ${error.javaClass.simpleName}: ${error.message}") }
+            if (resetEnrollment) try { released?.await() }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: Exception) { Log.w("Yimi", "session_release_failed ${error.javaClass.simpleName}: ${error.message}") }
+        }
+        val clear = resetEnrollment
+        if (clear) {
+            enrollment.clearPairing()
             appearance.bind(null)
         }
+        resetEnrollment = false
         playback.cancel(); inbox?.clearActivities(); inbox = null; gateway.clear()
-        state.value = state.value.copy(status = "已停止", paired = !resetEnrollment && state.value.paired,
+        val reconnect = enrollment.companionEnabled && enrollment.isPaired
+        state.value = state.value.clearMovement().copy(status = if (reconnect) idleStatus(state.value) else "已停止",
+            paired = !clear && state.value.paired,
             listening = false, callId = null, localWake = LocalWakeState.Off, camera = false, busy = false, micMuted = false, cards = emptyList(),
-            recording = false, microphoneApplied = null, activities = emptyList(), legacyProgressCovered = false)
-        stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
+            recording = false, microphoneApplied = null, activities = emptyList(), legacyProgressCovered = false, paying = false)
+        stopping = null
+        if (reconnect) startCompanion(wake = true)
+        else if (!state.value.ambientConfirmation) { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(lastStartId) }
     }
     private suspend fun bounded(label: String, work: suspend () -> Unit) {
         if (withTimeoutOrNull(3000) { work(); true } == null) Log.w("Yimi", "$label timed out; abandoned old room")
@@ -645,7 +756,7 @@ class CompanionService : Service() {
             scope.launch { if (wakeModelEpoch == epoch) state.value = state.value.copy(localWake = availability) }
         } }
         if (wake == null) state.value = state.value.copy(localWake = LocalWakeState.Unavailable)
-        wake?.listen(wakeTaps(state.value, paying))
+        wake?.listen(enrollment.companionEnabled && wakeTaps(state.value))
     }
     private fun acceptWakeSnapshot(snapshot: JSONObject) {
         val modelID = clientWakeModel(snapshot)
@@ -667,7 +778,7 @@ class CompanionService : Service() {
                     paymentExpiry = null; snapshot()
                     val wanted = microphone(state.value, wakeCallId = wakeCallId)
                     if (wanted == Microphone.Off) expirePaymentMicrophone?.invoke()
-                    if (state.value.microphoneApplied != wanted) syncMicrophone()
+                    if (state.value.microphoneApplied != wanted) request { syncMicrophone() }
                 }
             } }
         }
@@ -681,6 +792,8 @@ class CompanionService : Service() {
         }
     }
     private fun notice() { inbox?.notice(); snapshot() }
+    // The call price lives in the appearance wire, the same source the iPhone reads.
+    private fun avatarOptions() = JSONObject().put("operation", "avatar_options").put("request_id", UUID.randomUUID().toString())
     private fun ensureInbox(deviceId: String): HudCards = inbox ?: HudCards(deviceId,
         FormalReplies(deviceId, enrollment.replyJournal(), enrollment::saveReplyJournal), activityChanged = ::snapshot).also { inbox = it }
     private fun failedRequest(error: Exception) {
@@ -700,12 +813,52 @@ class CompanionService : Service() {
             failedRequest(error)
         }
     }
+    internal fun captureEvidenceJson(): String {
+        val hud = state.value
+        val mic = session?.microphoneCaptureEvidence() ?: JSONObject()
+            .put("session_started_ns", serviceStartedNs)
+            .put("sequence", 0L).put("samples", 0L).put("last_callback_ns", 0L)
+            .put("tracks", 0).put("stop_generation", 0L).put("stop_sequence", 0L)
+            .put("stopped_at_ns", 0L).put("released", true)
+        val cam = if (::capture.isInitialized) capture.captureEvidence() else JSONObject()
+            .put("camera_session_started_ns", serviceStartedNs)
+            .put("camera_sequence", 0L).put("camera_exposures", 0L)
+            .put("camera_stop_generation", 0L).put("camera_stop_sequence", 0L)
+            .put("camera_stop_exposures", 0L).put("camera_stopped_at_ns", 0L)
+            .put("camera_interval_ms", 0L)
+            .put("camera_paused", true).put("camera_closing", false).put("camera_released", true)
+            .put("camera_ambient", hud.ambient).put("camera_allowed", false).put("camera_permission", false)
+            .put("camera_policy_current", false).put("camera_enabled", false)
+            .put("camera_private_paused", true).put("camera_interval_enabled", false)
+        val exclusive = hud.callId == null && !hud.recording && !hud.phoneAudio &&
+            hud.voiceEnrollment.phase !in enrolmentWindow && hud.payment?.capturesVoice(monotonicMillis()) != true
+        val out = JSONObject()
+            .put("schema", "paios.ambient-capture-evidence.v1")
+            .put("ambient", hud.ambient)
+            .put("listening", hud.listening)
+            .put("exclusive", exclusive)
+            .put("microphone_applied", hud.microphoneApplied?.name ?: "unknown")
+        mic.keys().forEach { key -> out.put(key, mic.get(key)) }
+        cam.keys().forEach { key -> out.put(key, cam.get(key)) }
+        out.put("observed_at_ns", android.os.SystemClock.elapsedRealtimeNanos())
+        return out.toString()
+    }
+    override fun dump(fd: java.io.FileDescriptor, writer: java.io.PrintWriter, args: Array<out String>?) {
+        writer.println("PAIOS_CAPTURE_EVIDENCE ${captureEvidenceJson()}")
+    }
     override fun onDestroy() {
         Log.w("Yimi", "companion_destroy")
+        getSystemService(NotificationManager::class.java)?.cancel(2)
+        if (networkCallbackRegistered) {
+            networkCallbackRegistered = false
+            try { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(networkCallback) } catch (_: Exception) {}
+        }
         unregisterReceiver(screenChanges); phoneAudio.close(); invalidatePayment()
         inbox?.clearActivities()
         state.value = state.value.copy(localWake = LocalWakeState.Off, microphoneApplied = null, callPcmPublished = false, callPlayback = false,
             activities = emptyList(), legacyProgressCovered = false)
-        avatarStream.end(); wakeAudio.end(); scope.cancel(); wake?.close(); capture.close(); session?.close(); gateway.clear(); super.onDestroy()
+        avatarStream.end(); wakeAudio.end(); scope.cancel(); wake?.close(); capture.close()
+        runCatching { session?.close() }.onFailure { Log.w("Yimi", "session_close_failed ${it.javaClass.simpleName}: ${it.message}") }
+        gateway.clear(); super.onDestroy()
     }
 }

@@ -20,6 +20,8 @@ def production(tmp_path, monkeypatch, repo):
     root, state = tmp_path / 'paios', tmp_path / 'watchdog'
     source = {'schema': 'paios.release-source.v1', 'commit': repo.base,
               'tree': 'f' * 40, 'adopted_at': '2026-10-24T03:00:00Z'}
+    contract = json.dumps({'service_roles': json.loads(
+        (Path(__file__).resolve().parents[2] / 'deploy/cloud/release-contract.json').read_text())['service_roles']})
     for name in ('old', 'candidate'):
         folder = root / 'releases' / name / '.release'
         folder.mkdir(parents=True)
@@ -28,6 +30,7 @@ def production(tmp_path, monkeypatch, repo):
         build = folder.parent / 'deploy/cloud/.build'
         build.mkdir(parents=True)
         (build / 'production.json').write_text('{}')  # legacy lifecycle fixture, without records activation
+        (folder.parent / 'deploy/cloud/release-contract.json').write_text(contract)
     candidate = root / 'releases/candidate'
     release.release_build.write(candidate / '.release/accepted.json', {'commit': repo.base, 'images': IMAGE})
     point(root, 'current', root / 'releases/old')
@@ -39,9 +42,12 @@ def production(tmp_path, monkeypatch, repo):
     host = release.Host(config)
     cloud = tmp_path / 'cloud.json'
     cloud.write_text('{"product_resources": {}, "payment": {"enabled": true}}')
-    services = {name: {} for name in ('gateway', 'hermes', 'front', 'workshop', 'workshop-link',
-                                     'release-watchdog', 'postgres', 'livekit', 'frpc',
-                                     'owner-mac-relay', 'owner-mac-visitor', 'cold-webdav')}
+    images = {**IMAGE, 'release-watchdog': IMAGE['watchdog'], 'workshop-link': IMAGE['workshop'],
+              **{name: 'sha256:' + str(index) * 64 for index, name in enumerate(
+                  ('postgres', 'livekit', 'frpc', 'owner-mac-relay', 'owner-mac-visitor', 'cold-webdav'), 1)}}
+    services = {name: {'image': images[name]} for name in ('gateway', 'hermes', 'front', 'workshop', 'workshop-link',
+                                                           'release-watchdog', 'postgres', 'livekit', 'frpc',
+                                                           'owner-mac-relay', 'owner-mac-visitor', 'cold-webdav')}
     services['gateway']['volumes'] = [{'source': str(cloud), 'target': '/etc/paios/cloud.json'}]
     services['hermes']['depends_on'] = {'gateway': {'condition': 'service_healthy'}}
     services['release-watchdog']['volumes'] = [{'source': str(state), 'target': '/watchdog'}]
@@ -54,9 +60,6 @@ def production(tmp_path, monkeypatch, repo):
             return SimpleNamespace(stdout=json.dumps({'services': services}) if args[0] == 'config' else '')
         return run
     monkeypatch.setattr(host, 'runner', runner)
-    images = {**IMAGE, 'release-watchdog': IMAGE['watchdog'], 'workshop-link': IMAGE['workshop'],
-              **{name: 'sha256:' + str(index) * 64 for index, name in enumerate(
-                  ('postgres', 'livekit', 'frpc', 'owner-mac-relay', 'owner-mac-visitor', 'cold-webdav'), 1)}}
     rows = [{'Config': {'Labels': {'com.docker.compose.service': name}}, 'Image': images[name],
              'State': {'Running': True, 'Status': 'running'}} for name in services]
     monkeypatch.setattr(release.release_checks, 'containers', lambda run: rows)
@@ -68,6 +71,7 @@ def production(tmp_path, monkeypatch, repo):
     monkeypatch.setattr(release.release_checks, 'native_ready', lambda *args: {'official_native_ready': True})
     monkeypatch.setattr(release.release_checks, 'postcheck', lambda *args, **kwargs: {'passed': True})
     monkeypatch.setattr(release.release_build, 'image_id', lambda image: image)
+    monkeypatch.setattr(release.release_compose, 'image_id', lambda image: image)
     monkeypatch.setattr(release, 'render', lambda *args: None)
     monkeypatch.setattr(release, 'front', lambda *args: {'changed': False})
     system_calls = []
@@ -109,9 +113,10 @@ def test_manual_identity_records_production_without_a_watchdog(production_no_wat
     assert value['images'] == {role: image for role, image in IMAGE.items() if role != 'watchdog'}
     assert value['inactive_roles'] == {'watchdog': {'running': False, 'reason': 'not_started_timing_null'}}
     expected = {name: image for name, image in p.images.items() if name in p.services and name != 'release-watchdog'}
-    assert value['service_images'] == {name: image for name, image in expected.items() if name in release_identity.SERVICES}
+    tracked = {'gateway', 'hermes', 'front', 'workshop', 'workshop-link', 'postgres', 'livekit'}
+    assert value['service_images'] == {name: image for name, image in expected.items() if name in tracked}
     assert value['auxiliary_service_images'] == {name: image for name, image in expected.items()
-                                                if name not in release_identity.SERVICES}
+                                                if name not in tracked}
     assert value['commit'] == p.source['commit'] and value['source'] == p.source
     assert value['snapshot_at'] is None and value['snapshot']['status'] == 'unavailable'
     assert 'sync' not in value and 'closed_requests' not in value

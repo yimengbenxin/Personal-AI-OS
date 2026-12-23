@@ -1,5 +1,4 @@
 {
-  "send_consents_after_native": true,
   "rollback_projection": {
     "service": "gateway",
     "source_service": "hermes",

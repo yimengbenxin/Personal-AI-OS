@@ -3,7 +3,7 @@
  * E2EE key envelope with its own X25519 key, and prints statuses only — never tokens or key material.
  * Usage: see USAGE below, or run with --help.
  */
-import { generateKeyPairSync, randomUUID, randomBytes, createHash } from 'node:crypto';
+import { generateKeyPairSync, randomUUID, createHash } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { AudioStream, DataPacketKind, RoomEvent, TrackKind, dispose, AudioSource, AudioFrame, LocalAudioTrack, TrackSource, TrackPublishOptions } from '@livekit/rtc-node';
 import { Ajv, type AnySchema } from 'ajv';
@@ -20,7 +20,6 @@ import {fileURLToPath} from 'node:url';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import { canonical, digest, validateAttachments, type FileAttachment } from '../../../services/personal-aios-integration/src/contracts.ts';
-import {createNonProductionUuidV7Generator} from '../../../services/memory-os/src/canonical-issuer.ts';
 import { createProductionRealtimeIdentityPort } from '../../../services/platform-data/src/realtime-identity-entry.ts';
 import { assertCanonicalTimestamp } from '../../../services/realtime-core/src/types.ts';
 import { realtimeE2eeRecipientBinding } from '../src/realtime-e2ee-ciphertext-resolver.ts';
@@ -95,7 +94,7 @@ export async function playRecordedCallSpeech(wav:Uint8Array,mic:Pick<AudioSource
 export async function createDesktopSimulator(scratch:string,room:ReturnType<typeof createGatewayRoom>,gateway:string,report:(event:Json)=>void=event=>process.stdout.write(JSON.stringify({...event,at_ms:Date.now()})+'\n'),options:{folders?:string[];now?:()=>number}={}){
   const {Server}=await import('@modelcontextprotocol/sdk/server/index.js');
   const {CallToolRequestSchema,ListToolsRequestSchema}=await import('@modelcontextprotocol/sdk/types.js');
-  const uuids=createNonProductionUuidV7Generator({nowMs:Date.now,randomBytes});
+  const uuids=createProductionRealtimeIdentityPort({clock:{now:()=>assertCanonicalTimestamp(new Date().toISOString())}});
   const root=await fs.realpath(scratch);if(root==='/'||root===process.env.HOME)throw new Error('GUARD_PATH_NOT_AUTHORIZED');
   const now=options.now??Date.now,folders=[...(options.folders??[join(root,'文稿','依米')])],grants=new Map<string,{attachment:FileAttachment;expires:number;dev:number;ino:number}>(),initialized=Promise.withResolvers<void>();
   const manifest=JSON.parse(readFileSync(new URL('../../../../../integrations/contracts/desktop-tools.v1.json',import.meta.url),'utf8')) as Json;
@@ -118,7 +117,7 @@ export async function createDesktopSimulator(scratch:string,room:ReturnType<type
   const grant=async(value:string,via:'drag'|'paste',ttlSeconds=86400)=>{
     if(!['drag','paste'].includes(via)||!Number.isFinite(ttlSeconds)||ttlSeconds<=0)fail('SIM_GRANT_INVALID');
     const path=await scoped(value),info=await fs.stat(path);if(!info.isFile()||info.nlink!==1)fail('GUARD_PATH_NOT_AUTHORIZED');
-    const id=uuids.issue(),attachment:FileAttachment={grant_id:id,path,name:basename(path),size:info.size,kind:kind(path) as FileAttachment['kind']};validateAttachments([attachment]);
+    const id=uuids.createConnectionId({deviceId:'desktop-simulator',requestId:'grant'}),attachment:FileAttachment={grant_id:id,path,name:basename(path),size:info.size,kind:kind(path) as FileAttachment['kind']};validateAttachments([attachment]);
     const at=now(),expires=at+ttlSeconds*1000;grants.set(id,{attachment,expires,dev:info.dev,ino:info.ino});report({step:'desktop_grant',status:'granted',grant_id:id,via});
     // GuardPolicy uses JSONEncoder's default Date encoding: seconds since 2001-01-01 UTC.
     return {attachment,record:{id,path,name:attachment.name,size:info.size,kind:attachment.kind,via,dev:info.dev,ino:info.ino,granted_at:(at-Date.UTC(2001,0,1))/1000,expires_at:(expires-Date.UTC(2001,0,1))/1000}};
@@ -191,7 +190,7 @@ export async function createDesktopSimulator(scratch:string,room:ReturnType<type
         const paths=await Promise.all(a.paths.map((path:string)=>scoped(path,name)));if(!consent){const answer=await server.elicitInput({mode:'form',message:'允许把测试文件移到测试废纸篓吗？',requestedSchema:{type:'object',properties:{}},_meta:{'paios/relatedRequestId':extra.requestId}},{signal:abort.signal,relatedRequestId:extra.requestId});report({step:'desktop_elicitation',action:answer.action});if(answer.action!=='accept')fail('GUARD_CONSENT_DENIED');consent=true;}
         const folder=join(root,'.trash');await fs.mkdir(folder,{recursive:true});result=[];for(const source of paths){abort.signal.throwIfAborted();const destination=join(folder,randomUUID()+'-'+basename(source));await fs.rename(source,destination);(result as unknown[]).push({trash_path:destination});}
       }else if(name==='upload_to_workshop'){
-        const info=await fs.stat(path!);if(!info.isFile()||info.nlink!==1)fail('GUARD_TYPE_UNSUPPORTED');if(info.size>26214400)fail('TRANSFER_TOO_LARGE');const transfer_id='dt-'+uuids.issue(),sha256=await hashFile(path!,abort.signal);
+        const info=await fs.stat(path!);if(!info.isFile()||info.nlink!==1)fail('GUARD_TYPE_UNSUPPORTED');if(info.size>26214400)fail('TRANSFER_TOO_LARGE');const transfer_id='dt-'+uuids.createConnectionId({deviceId:'desktop-simulator',requestId:'transfer'}),sha256=await hashFile(path!,abort.signal);
         await send('paios.desktop.file.v1','application/octet-stream',{v:'1',transfer:transfer_id,dir:'up',name:basename(path!),size:String(info.size),sha256,request:requestId},info.size,(async function*(){for await(const chunk of createReadStream(path!)){abort.signal.throwIfAborted();yield chunk;}})());result={transfer_id,size:info.size,sha256};
       }else if(name==='save_from_workshop'){
         const transfer=a._transfer;if(!transfer||!/^dt-[a-f0-9-]+$/.test(transfer.transfer_id))fail('TRANSFER_INTEGRITY');const incoming=downloads.get(transfer.transfer_id)!;if(!incoming)fail('TRANSFER_INTEGRITY');
@@ -329,12 +328,19 @@ if(errandToken)requireFact(regressionEvidence&&/^regression-[a-f0-9]{32}$/.test(
 const errandStore=errandToken?await (async()=>{
   const {loadHostConfiguration}=await import('../../../services/personal-aios-integration/src/host-configuration.ts');
   const {PosixStorage}=await import('../../../services/personal-aios-integration/src/memory/storage-entry.ts');
-  return new PosixStorage((await loadHostConfiguration('/etc/paios/cloud.json')).storage_root,{read_only:true});
+  const {WorkRecords}=await import('../../../services/personal-aios-integration/src/activity-journal-entry.ts');
+  const root=(await loadHostConfiguration('/etc/paios/cloud.json')).storage_root;
+  const storage=new PosixStorage(root,{read_only:true});
+  return {root,storage,WorkRecords,close:()=>storage.close()};
 })():undefined;
 const readErrand=async(id:string):Promise<{d:Json;session_id:string}>=>{
   const decode=(bytes:Uint8Array)=>JSON.parse(Buffer.from(bytes).toString());
   const key=digest({principal_id:pairing.user_id,processed_event_id:id});
-  return {d:decode(await errandStore!.read('processed-events',key)),session_id:decode(await errandStore!.read('d-session-bindings',key)).session_id};
+  const work=errandStore!.WorkRecords.openReadOnly(join(errandStore!.root,'activity-journal'));
+  let recorded:string|undefined;
+  try{recorded=work?.work.requestSession(pairing.user_id,id);}finally{work?.close();}
+  const session_id:string=recorded??decode(await errandStore!.storage.read('d-session-bindings',key)).session_id;
+  return {d:decode(await errandStore!.storage.read('processed-events',key)),session_id};
 };
 const attachmentPath=argument('--desktop-attachment'),promptText=argument('--prompt')??(attachmentPath?'这是合成验收附件。请仅用文字登记文件，等待手机发起读取和上传请求。':undefined);
 let playbackFailed = false;

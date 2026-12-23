@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import {waitForCondition} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -33,7 +34,7 @@ test('persisted parent run proof permits configured auxiliary routes without own
     poll_interval_ms:5,native_idempotency_retention_ms:86400000,policy_version:'auxiliary-source'});
   const runtime=new PersonalAIOSRuntime({storage,archive,admission,native,output:new OutputAuthority(storage),skill:'test',max_read_bytes:8192,
     payment:PaymentAuthority.open(join(root,'payments')),payment_devices:async()=>[]});
-  t.after(async()=>{await runtime.close();authority.close();await rm(root,{recursive:true,force:true});});
+  scope(t).defer(()=>rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{await runtime.close();authority.close();});
   const usage=new ModelUsage(authority.db,{notify:async()=>{}});runtime.installModelSettings(authority);runtime.installModelUsage(usage,'test');
   const d=await new UnifiedIngress(archive).accept({schema_version:EVENT_SCHEMA,event_id:'parent-event',device_id:'phone',device_type:'phone',captured_at:new Date().toISOString(),
     source:{channel:'fixture'},media_type:'text',mime:'text/plain;charset=utf-8',representation:'uploaded_original',payload:Buffer.from('hello')},
@@ -87,7 +88,7 @@ test('budget event reaches timeline and phone text with broken brain; offline re
     skill:'test',max_read_bytes:8192,devices:[{principal_id:'owner',device_id:'phone',device_type:'phone',
       capabilities:PHONE_CAPABILITIES,channel:'fixture',consent_ref:'fixture',route_version:'r1',
       output_modes:['text','voice'],token_sha256:sha256('fake-phone-token')}]});
-  t.after(async()=>{await runtime.close();db.close();await rm(root,{recursive:true,force:true});});
+  scope(t).defer(()=>rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{await runtime.close();db.close();});
   await runtime.configureTimeline({directory:join(root,'timeline')});
   const phone=await runtime.authenticate('fake-phone-token');
   const idle=await runtime.watchdogSnapshot();
@@ -106,7 +107,7 @@ test('budget event reaches timeline and phone text with broken brain; offline re
   const item=runtime.timeline!.page('owner').items[0];assert.ok(item);assert.equal(item.kind,'notice');
   inventory[0]={...inventory[0]!,device_id:'replacement-phone'};
   const delivered:{id:string;text:string}[]=[];
-  t.after(await runtime.watchCare(phone,async(id,text)=>{delivered.push({id,text});return true;}));
+  scope(t).defer(await runtime.watchCare(phone,async(id,text)=>{delivered.push({id,text});return true;}));
   await usage.checkBudget('staging','owner');await usage.checkBudget('staging','owner');
   assert.equal(delivered.length,1);const delivery=delivered[0];assert.ok(delivery);assert.match(delivery.text,/已知消费 10.10 元/);
   assert.equal((await storage.list('system-events')).length,1);
@@ -192,7 +193,7 @@ test('the terminal run snapshot replays journaled usage after admission retired 
   const runtime=new PersonalAIOSRuntime({storage,archive,admission,native,output:new OutputAuthority(storage),skill:'test',max_read_bytes:8192,
     payment:PaymentAuthority.open(join(root,'payments')),payment_devices:async()=>[],
     automatic_output:{onError:error=>{errors.push(error instanceof Error?error.message:String(error));}}});
-  t.after(async()=>{await runtime.close();authority.close();await rm(root,{recursive:true,force:true});});
+  scope(t).defer(()=>rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{await runtime.close();authority.close();});
   const usage=new ModelUsage(authority.db,{notify:async()=>{}});runtime.installModelSettings(authority);runtime.installModelUsage(usage,'test');
   const d=await new UnifiedIngress(archive).accept({schema_version:EVENT_SCHEMA,event_id:'cron-event',device_id:'phone',device_type:'phone',captured_at:new Date().toISOString(),
     source:{channel:'fixture'},media_type:'text',mime:'text/plain;charset=utf-8',representation:'uploaded_original',payload:Buffer.from('self check')},

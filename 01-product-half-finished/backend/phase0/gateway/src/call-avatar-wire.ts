@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: core
+ * responsibility: Apply in-call avatar commands and publish revisioned state.
+ * invariants: Quoted activation checks confirmation against the current offer and duplicate in-flight work is shared.
+ * forbidden: Do not publish through a stale call attachment.
+ * entry_usage: Register createCallAvatarWire(runtime, call, onError, quote) with formal ingress.
+ */
 import {readFileSync} from 'node:fs';
 import {check} from '../../../services/personal-aios-integration/src/contracts.ts';
 import {hasOwnerConfirmationSurface} from '../../../services/personal-aios-integration/src/source-authority.ts';

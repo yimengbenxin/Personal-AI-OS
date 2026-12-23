@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import {waitForCondition} from './native-run-stream-fixture.ts';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -30,7 +31,8 @@ export async function peopleFixture(t:test.TestContext){
     output:new OutputAuthority(storage),skill:'fixture',max_read_bytes:65536,voiceprint:registry,visual_memory:visual,
     devices:[{principal_id:'owner',device_id:'phone',device_type:'phone',channel:'http',consent_ref:'fixture',
       token_sha256:sha256('fixture-token'),route_version:'route',output_modes:['text']}]});
-  t.after(async()=>{await runtime.close();await visual.close();await registry.close();await rm(folder,{recursive:true,force:true});});
+  const {defer}=scope(t);
+  defer(()=>rm(folder,{recursive:true,force:true}));defer(()=>registry.close());defer(()=>visual.close());defer(()=>runtime.close());
   const source=await runtime.authenticate('fixture-token');
   const accepted=await runtime.submit({schema_version:'paios.event.v1',event_id:'fixture',device_id:'phone',device_type:'phone',
     captured_at:new Date().toISOString(),source:{channel:'http'},media_type:'text',mime:'text/plain;charset=utf-8',

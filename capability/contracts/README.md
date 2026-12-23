@@ -44,6 +44,9 @@ producer-published source receipts. A native tool counts as owner work (and
 opens an activity card) unless its `tool_effects` declaration is the fixed
 class `observe` or `workspace` (`effect_by_arg` tools count as owner work);
 package tools still follow their manifest's `owner_facts`.
+The same contract's `tool_exposure` sets direct or two-layer discovery per scope.
+Owner and build expose `direct_core_tools` plus `bridge_tools` with listing off.
+Deferred calls still require authorization under the actual tool name.
 Optional `conversation_tool_actions` maps a tool outside `conversation_tools` to
 the `action` values allowed for main-conversation calls without adding that tool
 to the main-conversation `modelTools` list.

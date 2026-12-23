@@ -30,8 +30,11 @@ object TurnHudGeometry {
 
     /** The movement producer chooses the segment; this only converts its fraction to render-space distance. */
     fun progressAt(route: List<NavCoordinate>, segmentIndex: Int, segmentFraction: Double): Double {
-        return (0 until segmentIndex).sumOf { NavMetric.distance(route[it], route[it+1]) } +
-            NavMetric.distance(route[segmentIndex], route[segmentIndex+1])*segmentFraction
+        if (route.size < 2) return 0.0
+        val index = segmentIndex.coerceIn(0, route.size - 2)
+        val fraction = segmentFraction.coerceIn(0.0, 1.0)
+        return (0 until index).sumOf { NavMetric.distance(route[it], route[it + 1]) } +
+            NavMetric.distance(route[index], route[index + 1]) * fraction
     }
 
     /** null means no directional route. Supplied progress resolves crossings and hairpins. */

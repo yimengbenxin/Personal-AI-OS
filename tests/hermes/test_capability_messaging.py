@@ -308,6 +308,44 @@ def test_adapters_stay_below_200_lines():
     paths = list((PACKAGES / 'messaging/server').glob('*.py')) + list((PACKAGES / 'wechat-mac/server').glob('*.py'))
     paths += [ROOT / 'capability/hosts/python.py', ROOT / 'integrations/hermes/personal_aios/packaged_messaging.py']
     assert all(len(path.read_text().splitlines()) <= 200 for path in paths)
+    assert len((ROOT / 'capability/sdk/python/streamable_http.py').read_text().splitlines()) <= 150
+
+
+def test_shared_host_env_and_secret_file_fallback_without_wechat(tmp_path, monkeypatch):
+    from capability.packages.load import load_packages
+    from capability.packages.messaging.server import server as msg_server
+    product = {'capability_packages': {'enabled': ['meeting-assistant', 'messaging'],
+                                       'gateway': ['meeting-assistant', 'messaging']}}
+    servers, _, _ = load_packages(ROOT, product, tmp_path, secrets_dir=tmp_path,
+                                  environ={'PAIOS_INTEGRATION_PORT': '19661', 'PAIOS_HERMES_PORT': '19660'})
+    env = servers['yimi_shared']['env']
+    assert env['PAIOS_INTEGRATION_PORT'] == '19661'
+    assert env['API_SERVER_PORT'] == '19660'
+
+    secret_file = tmp_path / 'hermes-api.key'
+    secret_file.write_text('file-key-1\n')
+    captured = {}
+
+    class FakeResp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self): return b'{"success": true}'
+
+    monkeypatch.setenv('API_SERVER_PORT', '19660')
+    monkeypatch.delenv('API_SERVER_KEY', raising=False)
+    real_read_text = Path.read_text
+    monkeypatch.setattr(Path, 'read_text', lambda self, *a, **kw:
+                        real_read_text(secret_file, *a, **kw) if str(self) == '/run/secrets/hermes-api.key'
+                        else real_read_text(self, *a, **kw))
+    import urllib.request
+    monkeypatch.setattr(urllib.request, 'urlopen', lambda req, timeout=None: (
+        captured.update(auth=req.headers.get('Authorization'), url=req.full_url, timeout=timeout) or FakeResp()))
+    delivery = msg_server.create(directory=tmp_path)
+    res = delivery.invoke(idempotency_key='fallback-1', target='email:fixture@example.com', message='hi')
+    assert res['status']['state'] == 'succeeded'
+    assert captured['auth'] == 'Bearer file-key-1'
+    assert captured['url'] == 'http://127.0.0.1:19660/v1/paios/capability/native-message'
+
 
 
 @pytest.mark.parametrize('enabled', [

@@ -1,3 +1,4 @@
+import {TEST_HANG_TIMEOUT_MS} from './support/harness.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {promises as fs} from 'node:fs';
@@ -50,7 +51,7 @@ test('busy defers uploads and eviction; idle resumes and evicts verified old hot
   assert.deepEqual(await storage.cold!.read(namespace,fresh.key),fresh.bytes);
 });
 
-test('the upload stream respects decimal kbps within a pack, rather than delaying only the next pack',{timeout:60000},async t=>{
+test('the upload stream respects decimal kbps within a pack, rather than delaying only the next pack',{timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
   const {storage,archive,publish}=await fixture(t);
   await publish(1,128*1024);await publish(2,128*1024);await publish(3,1);
   let clock=0;t.mock.method(performance,'now',()=>clock+=10);
@@ -108,7 +109,7 @@ test('a call beginning during packing blocks PUT without a failure alert or a lo
   assert.deepEqual(await storage.cold!.read(namespace,record.key),record.bytes);
 });
 
-test('a batch that repeatedly exceeds the tick deadline shrinks and preserves all originals',{timeout:60000},async t=>{
+test('a batch that repeatedly exceeds the tick deadline shrinks and preserves all originals',{timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
   const {storage,archive,publish}=await fixture(t),records:Awaited<ReturnType<typeof publish>>[]=[];
   for(let n=0;n<8;n++)records.push(await publish(n,256*1024));
   let clock=0;const attempts:number[]=[],move=storage.moveCold.bind(storage);
@@ -127,7 +128,7 @@ test('a batch that repeatedly exceeds the tick deadline shrinks and preserves al
     assert.deepEqual(await storage.cold!.read(namespace,record.key),record.bytes);}
 });
 
-test('a deadline after completed packs does not shrink the next tick',{timeout:60000},async t=>{
+test('a deadline after completed packs does not shrink the next tick',{timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
   const {storage,archive,publish}=await fixture(t,'records'),records:Awaited<ReturnType<typeof publish>>[]=[];
   for(let n=0;n<16;n++)records.push(await publish(n,256*1024));
   let clock=0;const attempts:number[]=[],move=storage.moveCold.bind(storage);

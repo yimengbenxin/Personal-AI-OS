@@ -2,21 +2,52 @@ import Foundation
 import Darwin
 
 /// The signed host owns the daemon. SSH clients only connect to this generation's socket.
-public final class EmbeddedCUA {
+public final class EmbeddedCUA: @unchecked Sendable {
+    private let lock = NSLock()
+    private var owners = Set<String>()
     private let directory: URL
     private let bundle: URL
     private var child: Process?
     private var lifetime: Pipe?
     private var socketDirectory: URL?
-    public var failed: Bool { child.map { !$0.isRunning } ?? false }
+    public var failed: Bool { lock.withLock { child.map { !$0.isRunning } ?? false } }
 
     public init(directory: URL, bundle: URL = Bundle.main.bundleURL) {
         self.directory = directory
         self.bundle = bundle
     }
 
-    public func start() throws {
-        try stop()
+    public func start() throws { _ = try acquire(owner: "ssh") }
+    public func stop() throws { try release(owner: "ssh") }
+
+    public func acquire(owner: String) throws -> String {
+        try lock.withLock {
+            if child?.isRunning != true {
+                try terminate()
+                try launch()
+            }
+            let path = socketDirectory!.appendingPathComponent("s").path
+            let deadline = ContinuousClock.now + .seconds(3)
+            while !FileManager.default.fileExists(atPath: path) {
+                guard child?.isRunning == true, ContinuousClock.now < deadline else {
+                    if owners.isEmpty { try terminate() }
+                    throw CocoaError(.executableRuntimeMismatch)
+                }
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            owners.insert(owner)
+            return path
+        }
+    }
+
+    public func release(owner: String) throws {
+        try lock.withLock {
+            owners.remove(owner)
+            if owners.isEmpty { try terminate() }
+        }
+    }
+
+    private func launch() throws {
         let files = FileManager.default
         let socketRoot = files.temporaryDirectory.appendingPathComponent("yimi-cua-\(UUID().uuidString.prefix(8))")
         try files.createDirectory(at: socketRoot, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -46,7 +77,7 @@ public final class EmbeddedCUA {
         try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: launcher.path)
     }
 
-    public func stop() throws {
+    private func terminate() throws {
         if let child, child.isRunning {
             kill(child.processIdentifier, SIGKILL)
             child.waitUntilExit()

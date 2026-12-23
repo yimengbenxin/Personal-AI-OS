@@ -25,6 +25,7 @@
       ],
       "network": {
         "egress": [
+          "api.mijia.tech",
           "api.io.mi.com",
           "account.xiaomi.com",
           "miot-spec.org"

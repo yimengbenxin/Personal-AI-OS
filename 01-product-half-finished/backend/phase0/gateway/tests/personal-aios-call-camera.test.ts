@@ -381,3 +381,64 @@ test('camera transforms share alternate-format conversion outside the call proce
     assert.throws(()=>process.kill(pid,0),{code:'ESRCH'});
   }finally{await transform.close();}
 });
+
+test('camera transform close kills a hung child via SIGKILL after closeTimeoutMs',async()=>{
+  const transform=createCameraTransforms({closeTimeoutMs:50});
+  const rgba=new VideoFrame(new Uint8Array(64*36*4).fill(120),64,36,VideoBufferType.RGBA);
+  try{
+    await transform.project(rgba);
+    const pid=transform.snapshot().pid!;
+    process.kill(pid,'SIGSTOP');
+    await transform.close();
+    assert.throws(()=>process.kill(pid,0),{code:'ESRCH'});
+  }finally{
+    const pid=transform.snapshot().pid;
+    if(pid)try{process.kill(pid,'SIGKILL');}catch{}
+    await transform.close();
+  }
+});
+
+test('camera close starts bounded transform shutdown when worker is suspended mid-request and preserves recording failure reporting',async()=>{
+  let controller!:ReadableStreamDefaultController<VideoFrameEvent>;
+  const listeners=new Map<string,(...args:unknown[])=>void>();
+  const room={on:(event:string,listener:(...args:unknown[])=>void)=>listeners.set(event,listener),
+    off:(event:string)=>listeners.delete(event),remoteParticipants:new Map(),isConnected:true};
+  const errors:unknown[]=[],sent:string[]=[];
+  let writeStarted=0,written=0,discarded=0;
+  const camera=createCallCamera({
+    participant:{roomPort:room} as never,
+    sink:()=>jpeg=>{sent.push(jpeg);},
+    archive:async()=>{},
+    encoderFactory:(_trackId,_archive,project)=>({
+      write:async(event)=>{writeStarted++;await project!(event.frame);written++;},
+      finish:async()=>{},
+      discard:async()=>{discarded++;},
+    }),
+    streamFactory:()=>new ReadableStream<VideoFrameEvent>({start:c=>{controller=c;}}),
+    onError:error=>{errors.push(error);},
+  });
+  const input={enabledMedia:{video:true},currentBinding:{credentialIdentity:'phone-1'}} as never;
+  const track={sid:'hung-track'};
+  const publication={kind:TrackKind.KIND_VIDEO,source:TrackSource.SOURCE_CAMERA,track,muted:false};
+  room.remoteParticipants.set('phone-1',{identity:'phone-1',trackPublications:new Map([['p',publication]])});
+  let pid:number|undefined;
+  try{
+    await camera.onBootstrapConnected(input);
+    const rgba=()=>new VideoFrame(new Uint8Array(64*36*4).fill(120),64,36,VideoBufferType.RGBA);
+    controller.enqueue({frame:rgba(),rotation:0,timestampUs:0n} as never);
+    await waitForCondition(()=>written===1&&sent.length===1&&typeof camera.snapshot()?.transform.pid==='number'&&camera.snapshot()?.transform.pending===0);
+    pid=camera.snapshot()!.transform.pid!;
+    process.kill(pid,'SIGSTOP');
+    // Second frame enters transforms.project() inside both preview and recorder while the child is suspended.
+    controller.enqueue({frame:rgba(),rotation:0,timestampUs:33_000n} as never);
+    await waitForCondition(()=>writeStarted===2&&(camera.snapshot()?.transform.pending??0)>0);
+    await camera.close();
+    assert.throws(()=>process.kill(pid!,0),{code:'ESRCH'});
+    assert.equal(camera.snapshot(),null);
+    assert.equal(discarded,1,'in-flight recording is discarded on transform shutdown');
+    assert.ok(errors.some(error=>String(error).includes('CALL_CAMERA_TRANSFORM_CLOSED')),'recording failure must still be reported');
+  }finally{
+    if(pid)try{process.kill(pid,'SIGKILL');}catch{}
+    await camera.close().catch(()=>{});
+  }
+});

@@ -16,11 +16,14 @@ class Platform:
     @staticmethod
     def _request(body):
         port = int(os.environ['PAIOS_INTEGRATION_PORT'])
-        key = os.environ.get('PAIOS_HERMES_INTERNAL_KEY') or Path('/run/secrets/hermes-internal.key').read_text().strip()
-        request = Request(f'http://127.0.0.1:{port}/internal/meeting/call',
-                          data=json.dumps(body, ensure_ascii=False).encode(),
-                          headers={'Authorization': 'Bearer '+key, 'Content-Type': 'application/json'})
-        with urlopen(request, timeout=120) as response:
+        key = (os.environ.get('PAIOS_HERMES_INTERNAL_KEY')
+               or Path('/run/secrets/hermes-internal.key').read_text().strip())
+        req = Request(
+            f'http://127.0.0.1:{port}/internal/meeting/call',
+            data=json.dumps(body, ensure_ascii=False).encode(),
+            headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'},
+        )
+        with urlopen(req, timeout=120) as response:
             return json.load(response)
 
     def invoke(self, tool, arguments):

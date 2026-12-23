@@ -96,6 +96,29 @@ final class AssistantContactsSyncTests: XCTestCase {
         XCTAssertTrue(try state(directory, "pair").baseline.isEmpty)
     }
 
+    func testSystemSourceSanitizeDropsInvalidEntriesAndCapsLimits() throws {
+        XCTAssertNil(SystemAssistantContactsSource.sanitize(id: "", name: "A", phones: [], relations: []))
+        XCTAssertNil(SystemAssistantContactsSource.sanitize(id: String(repeating: "x", count: 257), name: "A", phones: [], relations: []))
+        let phones = [AssistantContact.Phone(number: "", label: "空")]
+            + (0..<20).map { AssistantContact.Phone(number: String(repeating: "\($0 % 10)", count: 90), label: String(repeating: "标", count: 90)) }
+        let relations = [AssistantContact.Relation(label: "妈妈", name: "")]
+            + [AssistantContact.Relation(label: "", name: "王芳")]
+            + (0..<20).map { AssistantContact.Relation(label: String(repeating: "关", count: 90), name: String(repeating: "名", count: 170) + "\($0)") }
+        let card = try XCTUnwrap(SystemAssistantContactsSource.sanitize(
+            id: "c-1",
+            name: String(repeating: "姓", count: 180),
+            phones: phones,
+            relations: relations
+        ))
+        try card.validate()
+        XCTAssertEqual(card.name.unicodeScalars.count, 160)
+        XCTAssertEqual(card.phones.count, 16)
+        XCTAssertTrue(card.phones.allSatisfy { !$0.number.isEmpty && $0.number.unicodeScalars.count <= 80 && $0.label.unicodeScalars.count <= 80 })
+        XCTAssertEqual(card.relations.count, 16)
+        XCTAssertEqual(card.relations.first, AssistantContact.Relation(label: "相关人", name: "王芳"))
+        XCTAssertTrue(card.relations.allSatisfy { !$0.label.isEmpty && $0.label.unicodeScalars.count <= 80 && !$0.name.isEmpty && $0.name.unicodeScalars.count <= 160 })
+    }
+
     private func temporaryDirectory() -> URL { FileManager.default.temporaryDirectory.appendingPathComponent("contacts-tests-" + UUID().uuidString) }
     private func state(_ directory: URL, _ identity: String) throws -> AssistantContactsSync.State {
         try JSONDecoder().decode(AssistantContactsSync.State.self, from: Data(contentsOf: directory.appendingPathComponent(identity + ".json")))

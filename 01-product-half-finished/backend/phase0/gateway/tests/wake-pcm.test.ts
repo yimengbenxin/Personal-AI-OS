@@ -187,7 +187,7 @@ test('live wake survives authenticated bootstrap renewal with strict sequence an
 
 
 test('a stopped wake source fails bootstrap renewal instead of reopening its canceled stream',async t=>{
-  const f=await fixture(t);await f.ingress.wake.open('wake');f.room.emit(RoomEvent.Disconnected);
+  const f=await fixture(t);await f.ingress.wake.open('wake');await f.ingress.stop('requested_stop');
   await assert.rejects(f.bootstrap('2'),/WAKE_PCM_SOURCE_REQUIRED/);
   assert.throws(()=>f.ingress.wake.open('wake'),/WAKE_PCM_SOURCE_REQUIRED/);
   await assert.rejects(f.ingress.wake.append('wake',f.frame(0,Date.now())),/WAKE_PCM_CALL_REQUIRED/);

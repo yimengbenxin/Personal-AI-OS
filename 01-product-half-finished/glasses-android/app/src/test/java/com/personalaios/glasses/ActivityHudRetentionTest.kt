@@ -41,6 +41,16 @@ class ActivityHudRetentionTest {
         assertEquals(listOf("fresh"), inbox.activities().map { it.id })
         inbox.clear()
     }
+    @Test fun linkLossDropsAWaitingCardWhoseTerminalUpdateWasMissedAndReplayRestoresLiveOnes() {
+        val inbox = HudCards("glasses", monotonic = SystemClock::elapsedRealtime)
+        inbox.accept(packet("single_running", "stale", 5).apply { getJSONObject("card").put("state", "waiting") }, 0)
+        inbox.accept(packet("single_running", "live", 6), 0)
+        inbox.linkLost()
+        assertTrue(inbox.activities().isEmpty())
+        inbox.accept(packet("single_running", "live", 6), 0)
+        assertEquals(listOf("live"), inbox.activities().map { it.id })
+        inbox.clear()
+    }
     @Test fun terminalBurstBoundsPayloadAndIdentityStorageWhileKeepingLiveWorkAndReplayIdempotency() {
         val inbox = HudCards("glasses", monotonic = SystemClock::elapsedRealtime)
         inbox.accept(packet("single_running", "live", 1), 0)

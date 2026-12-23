@@ -148,6 +148,7 @@ final class YimiAppLock: ObservableObject {
 struct YimiAppLockCover: View {
     @ObservedObject var payment: YimiPaymentModel
     @ObservedObject var lock: YimiAppLock
+    var onRetry: (() async -> Void)? = nil
     var body: some View {
         if lock.covered || lock.obscured {
             VStack(spacing: 22) {
@@ -166,7 +167,18 @@ struct YimiAppLockCover: View {
                     .buttonStyle(PressScale()).disabled(payment.busy || !payment.available)
                     .accessibilityIdentifier("payment.unlock")
                     if let error = payment.error { Text(error).font(.system(size: 14)).foregroundStyle(Yimi.danger).padding(.horizontal, 28) }
-                    if !payment.available { Text("连接后解锁").font(.system(size: 14)).foregroundStyle(Yimi.ink2) }
+                    if !payment.available {
+                        Text("连接后解锁").font(.system(size: 14)).foregroundStyle(Yimi.ink2)
+                        Button("重试") {
+                            Task {
+                                if let onRetry { await onRetry() }
+                                else { await payment.refresh() }
+                            }
+                        }
+                        .font(.system(size: 15, weight: .medium)).tint(Yimi.klein)
+                        .disabled(payment.busy)
+                        .accessibilityIdentifier("payment.unlock.retry")
+                    }
                 }
                 Spacer()
                 Text("通话和随身模式会继续")
@@ -182,17 +194,18 @@ struct YimiAppLockCover: View {
 struct YimiLockWindow: UIViewRepresentable {
     @ObservedObject var payment: YimiPaymentModel
     @ObservedObject var lock: YimiAppLock
+    var onRetry: (() async -> Void)? = nil
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeUIView(context: Context) -> Probe {
         let view = Probe()
         view.isUserInteractionEnabled = false
         view.moved = { [weak coordinator = context.coordinator, weak view] in
-            coordinator?.update(scene: view?.window?.windowScene, payment: payment, lock: lock)
+            coordinator?.update(scene: view?.window?.windowScene, payment: payment, lock: lock, onRetry: onRetry)
         }
         return view
     }
     func updateUIView(_ view: Probe, context: Context) {
-        context.coordinator.update(scene: view.window?.windowScene, payment: payment, lock: lock)
+        context.coordinator.update(scene: view.window?.windowScene, payment: payment, lock: lock, onRetry: onRetry)
     }
     static func dismantleUIView(_ view: Probe, coordinator: Coordinator) { coordinator.close() }
     final class Probe: UIView {
@@ -202,13 +215,13 @@ struct YimiLockWindow: UIViewRepresentable {
     @MainActor final class Coordinator {
         private var cover: UIWindow?
         private weak var previous: UIWindow?
-        func update(scene: UIWindowScene?, payment: YimiPaymentModel, lock: YimiAppLock) {
+        func update(scene: UIWindowScene?, payment: YimiPaymentModel, lock: YimiAppLock, onRetry: (() async -> Void)?) {
             guard lock.covered || lock.obscured else { close(); return }
             guard cover == nil, let scene else { return }
             previous = scene.windows.first(where: \.isKeyWindow)
             let window = UIWindow(windowScene: scene)
             window.windowLevel = UIWindow.Level(rawValue: UIWindow.Level.alert.rawValue + 1)
-            window.rootViewController = UIHostingController(rootView: YimiAppLockCover(payment: payment, lock: lock))
+            window.rootViewController = UIHostingController(rootView: YimiAppLockCover(payment: payment, lock: lock, onRetry: onRetry))
             cover = window
             window.makeKeyAndVisible()
         }

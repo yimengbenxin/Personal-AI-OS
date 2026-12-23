@@ -897,3 +897,170 @@ validateModelSnapshot({providers:[{...provider,wire_protocol:'openai_live'}],rol
     result = subprocess.run(['node', '--input-type=module', '-e', script], cwd=ROOT,
                             capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_brain_activation_syncs_scoped_profiles_and_checks_profile_adapters_outside_locks(tmp_path, projection, monkeypatch):
+    import asyncio
+    import threading
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    monkeypatch.syspath_prepend(str(NATIVE))
+    from aiohttp.test_utils import make_mocked_request
+    from cron import scheduler
+    from hermes_cli.env_loader import get_secret_source_values, install_profile_secret_source_values
+    from tools import async_delegation
+
+    token_file = tmp_path / 'service.token'
+    token_file.write_text('service-secret')
+    monkeypatch.setenv('PAIOS_MODEL_SETTINGS_TOKEN_FILE', str(token_file))
+    monkeypatch.setenv('PAIOS_MODEL_SETTINGS_SERVICE_URL', 'http://127.0.0.1:9')
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+
+    seen_timeouts = []
+    def fake_urlopen(req, timeout=None):
+        seen_timeouts.append(timeout)
+        return nullcontext(SimpleNamespace(read=lambda n: b'{"key":"rotated-secret"}'))
+    monkeypatch.setattr(transport, 'urlopen', fake_urlopen)
+
+    seed = transport.projected_config({'terminal': {'backend': 'ssh'}}, projection)
+    scoped = [tmp_path, *(tmp_path / 'profiles' / name for name in ('yimi-guest', 'yimi-uncertain', 'yimi-care'))]
+    for folder in scoped:
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / 'config.yaml').write_text(yaml.safe_dump(seed))
+        install_profile_secret_source_values(folder, {'TEST_MODEL_KEY': 'stale-secret'})
+
+    proposed = json.loads(projection.read_text())
+    proposed['revision'] = 9
+    proposed['config']['model']['default'] = 'synced-brain-model'
+    proposed['config']['auxiliary'] = {'background_review': {'enabled': True, 'include_delegated': True}}
+
+    busy_child = SimpleNamespace(active_agent_work_count=lambda: 1, _model_settings_aux=0)
+    default_adapter = SimpleNamespace(
+        active_agent_work_count=lambda: 0,
+        _model_settings_aux=0,
+        gateway_runner=SimpleNamespace(_profile_adapters={'yimi-build': {'api_server': busy_child}}),
+    )
+
+    def make_req(payload):
+        req = make_mocked_request('POST', '/api/model-settings/activate',
+                                  headers={'Authorization': 'Bearer service-secret'})
+        req.json = lambda: asyncio.sleep(0, result=payload)
+        return req
+
+    busy_resp = asyncio.run(transport.activation_request(
+        default_adapter, make_req({'revision': 9, 'projections': [proposed]})))
+    assert busy_resp.status == 409
+    assert json.loads(busy_resp.body) == {'status': 'pending', 'revision': 9}
+    assert not seen_timeouts
+
+    busy_child.active_agent_work_count = lambda: 0
+    loop_threads = []
+    real_cred = transport.credential
+    def checked_cred(proj, handle):
+        assert not scheduler._running_lock.locked()
+        assert not async_delegation._records_lock.locked()
+        loop_threads.append(threading.get_ident())
+        return real_cred(proj, handle)
+    monkeypatch.setattr(transport, 'credential', checked_cred)
+
+    async def run_idle():
+        main_tid = threading.get_ident()
+        resp = await transport.activation_request(
+            default_adapter, make_req({'revision': 9, 'projections': [proposed]}))
+        return main_tid, resp
+
+    main_tid, ok_resp = asyncio.run(run_idle())
+    assert ok_resp.status == 200
+    assert json.loads(ok_resp.body) == {'status': 'effective', 'revision': 9}
+    assert seen_timeouts == [15.0]
+    assert loop_threads and all(tid != main_tid for tid in loop_threads)
+    for folder in scoped:
+        cfg_path = folder / 'config.yaml'
+        assert cfg_path.stat().st_mode & 0o777 == 0o600
+        loaded = yaml.safe_load(cfg_path.read_text())
+        assert loaded['model']['default'] == 'synced-brain-model'
+        assert loaded['auxiliary']['background_review']['enabled'] is (folder == tmp_path)
+        assert get_secret_source_values(folder) == {'TEST_MODEL_KEY': 'rotated-secret'}
+
+
+def test_activation_reserves_event_loop_across_adapters_and_blocks_racing_admissions(tmp_path, projection, monkeypatch):
+    import ast
+    import asyncio
+    import threading
+    from types import SimpleNamespace
+    monkeypatch.syspath_prepend(str(NATIVE))
+    from aiohttp import web
+    from aiohttp.test_utils import make_mocked_request
+    from gateway.config import PlatformConfig
+    from gateway.platforms.api_server import APIServerAdapter
+    from integrations.hermes.personal_aios import run_api
+
+    token_file = tmp_path / 'service.token'
+    token_file.write_text('service-secret')
+    monkeypatch.setenv('PAIOS_MODEL_SETTINGS_TOKEN_FILE', str(token_file))
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+
+    tree = ast.parse(Path(run_api.__file__).read_text())
+    cls_node = next(n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == 'PersonalAIOSAPIServer')
+    ns = {**vars(run_api), 'APIServerAdapter': APIServerAdapter, 'web': web, 'load_config': lambda: {}}
+    exec(compile(ast.Module(body=[cls_node], type_ignores=[]), run_api.__file__, 'exec'), ns)
+    ServerCls = ns['PersonalAIOSAPIServer']
+
+    adapter = ServerCls(PlatformConfig(enabled=True, extra={'host': '127.0.0.1', 'port': 0, 'key': 'k' * 32}))
+    child = ServerCls(PlatformConfig(enabled=True, extra={'host': '127.0.0.1', 'port': 0, 'key': 'k' * 32}))
+    adapter.gateway_runner = SimpleNamespace(adapters={'api_server': adapter}, _profile_adapters={'yimi-guest': {'api_server': child}})
+    adapter._check_auth = lambda request: None
+    child._check_auth = lambda request: None
+    routes = {(m, p): h for m, p, h in adapter._http_route_table()}
+
+    entered, release = threading.Event(), threading.Event()
+    fail_commit = [False]
+    def gated_activate(home, projections, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        if fail_commit[0]:
+            raise OSError('disk write failed')
+        return {'status': 'effective', 'revision': projections[0]['revision']}
+
+    monkeypatch.setattr(transport, 'credential', lambda *a: 'rotated-secret')
+    monkeypatch.setattr(transport, 'activate', gated_activate)
+    proposed = json.loads(projection.read_text())
+    proposed['revision'] = 11
+
+    def make_req(payload):
+        req = make_mocked_request('POST', '/api/model-settings/activate',
+                                  headers={'Authorization': 'Bearer service-secret'})
+        req.json = lambda: asyncio.sleep(0, result=payload)
+        return req
+
+    async def exercise():
+        task = asyncio.create_task(transport.activation_request(
+            adapter, make_req({'revision': 11, 'projections': [proposed]})))
+        await asyncio.to_thread(entered.wait, 5)
+        assert adapter._model_settings_activating is True and child._model_settings_activating is True
+        # Vision, aux, call-intent, native /v1/runs, and child adapter admissions all reject with 503 during rotation.
+        for path in ('/v1/paios/vision', '/v1/paios/call-intent', '/v1/paios/auxiliary', '/v1/runs'):
+            resp = await routes[('POST', path)](make_mocked_request('POST', path))
+            assert resp.status == 503, (path, resp.status)
+        assert child._draining_response().status == 503
+        # Concurrent activation also receives 409 pending without clearing the reservation.
+        second = await transport.activation_request(
+            adapter, make_req({'revision': 11, 'projections': [proposed]}))
+        assert second.status == 409
+        release.set()
+        ok = await task
+        assert ok.status == 200
+        assert adapter._model_settings_activating is False and child._model_settings_activating is False
+
+        # Failure/restore also releases the reservation on all adapters.
+        entered.clear(); release.clear(); fail_commit[0] = True
+        fail_task = asyncio.create_task(transport.activation_request(
+            adapter, make_req({'revision': 11, 'projections': [proposed]})))
+        await asyncio.to_thread(entered.wait, 5)
+        assert adapter._model_settings_activating is True and child._model_settings_activating is True
+        release.set()
+        err = await fail_task
+        assert err.status == 422
+        assert adapter._model_settings_activating is False and child._model_settings_activating is False
+
+    asyncio.run(exercise())

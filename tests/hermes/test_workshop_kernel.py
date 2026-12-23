@@ -20,7 +20,8 @@ HERE = Path(__file__).resolve().parent
 SOURCE = HERE.parents[1] / 'deploy/cloud/workshop-scope.py'
 
 
-def test_offline_kernel_boundary_and_local_document_workflow():
+@pytest.mark.parametrize('flag', ['--offline', '--owner-files'])
+def test_offline_kernel_boundary_and_local_document_workflow(flag):
     if sys.platform != 'linux' or os.geteuid() != 0:
         pytest.skip('requires Linux root and CAP_SYS_ADMIN; use isolated compose fixture')
     check = subprocess.run(['unshare', '--net', '--ipc', '--mount', '--pid', '--fork', 'true'],
@@ -54,6 +55,12 @@ def test_offline_kernel_boundary_and_local_document_workflow():
         (base / 'scopes').mkdir(mode=0o700)
         for path in ('owner/in', 'owner/out', 'live'):
             (base / path).mkdir(parents=True)
+        if flag == '--owner-files':
+            work = Path('/workshop') / marker
+            work.mkdir()
+            os.chown(work, 0, 10001)
+            work.chmod(0o2770)
+        (base / 'owner/in/input').write_text('owner')
         (base / 'live').chmod(0o700)
         config = base / 'owner/config.json'
         config.write_text('{}')
@@ -76,7 +83,7 @@ def test_offline_kernel_boundary_and_local_document_workflow():
             environment = dict(os.environ, DK_KERNEL_BASE=str(base), DK_KERNEL_SOURCE=str(SOURCE),
                                PAIOS_PRODUCT_CONFIG=str(config),
                                SSH_ORIGINAL_COMMAND=f'workshop-scope start {token}')
-            command = [sys.executable, str(HERE / 'workshop_kernel_driver.py'), '--offline']
+            command = [sys.executable, str(HERE / 'workshop_kernel_driver.py'), flag]
             process = subprocess.Popen(command, env=environment, stdin=subprocess.PIPE,
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
@@ -96,13 +103,23 @@ def test_offline_kernel_boundary_and_local_document_workflow():
                 time.sleep(0.02)
             assert control.exists(), ('no production control socket', process.poll(),
                                       process.stderr.read().decode() if process.poll() is not None else '')
-            environment['SSH_ORIGINAL_COMMAND'] = ('workshop-scope exec ' + token + ' ' + shlex.quote(
-                'python3 ' + shlex.quote(str(HERE / 'workshop_kernel_probe.py')) + ' ' +
-                shlex.quote(json.dumps(expected))))
+            probe = 'python3 ' + shlex.quote(str(HERE / 'workshop_kernel_probe.py')) + ' ' + shlex.quote(json.dumps(expected))
+            if flag == '--owner-files':
+                probe = (f'test "$OUT" = /owner/out/{token} && test "$(cat /owner/in/input)" = owner && '
+                         f'test "$(readlink /proc/self/ns/net)" = "{expected["namespaces"]["net"]}" && '
+                         f'test ! -e /tmp/{marker} && test ! -e /dev/shm/{marker} && '
+                         'findmnt -no OPTIONS /owner/in | grep -qw ro && '
+                         f'echo ready > {work}/tool && cat {work}/tool > "$OUT/result"')
+            environment['SSH_ORIGINAL_COMMAND'] = 'workshop-scope exec ' + token + ' ' + shlex.quote(probe)
             result = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=30)
             assert result.returncode == 0, result.stdout + result.stderr
-            assert json.loads(result.stdout)['offline_kernel_proof'] == 'passed'
-            artifact = base / 'owner/out' / token / 'offline.docx'
+            artifact = base / 'owner/out' / token
+            if flag == '--owner-files':
+                artifact /= 'result'
+                assert artifact.read_text() == (work / 'tool').read_text() == 'ready\n'
+            else:
+                assert json.loads(result.stdout)['offline_kernel_proof'] == 'passed'
+                artifact /= 'offline.docx'
             assert artifact.stat().st_size > 0
             print(result.stdout.strip())
         stop.set()

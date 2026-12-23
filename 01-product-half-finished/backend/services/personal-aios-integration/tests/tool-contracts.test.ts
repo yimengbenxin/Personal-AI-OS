@@ -1,3 +1,16 @@
+import {mkdtempDisposableSync} from 'node:fs';
+import {Client} from '@modelcontextprotocol/sdk/client/index.js';
+import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import {createHarnessRouter,createPersonalAIOSAssembly,ReminderScheduler,ScheduledTaskScheduler} from '../src/assembly.ts';
+import {EVENT_SCHEMA,sha256} from '../src/contracts.ts';
+import {NATIVE_RUN_SHAPE_SHA256,NativeNotAcceptedError,type NativeRun} from '../src/hermes-client.ts';
+import {RawArchive} from '../src/archive.ts';
+import {UnifiedIngress} from '../src/ingress.ts';
+import {OutputTargetAuthority} from '../src/routing.ts';
+import {GLASSES_CAPABILITIES,StaticFixtureDeviceAuthority,PHONE_CAPABILITIES} from '../src/source-authority.ts';
+import {policy} from './sealed-replay-check.ts';
+import {scope,waitForCondition} from './support/harness.ts';
+
 import { Ajv } from 'ajv';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -15,13 +28,13 @@ test('platform gateway withholds owner data schemas and blocks forged dispatch f
   const root=await mkdtemp(join(tmpdir(),'paios-scope-contract-')),storage=new PosixStorage(root);
   t.after(async()=>{await storage.close();await rm(root,{recursive:true,force:true});});
   const gateway=new CapabilityGateway(storage,async()=>({action:'allow'}),new Map());
-  const schemas=enabledToolSchemas({memory:true,health:true,contacts:true,visual:true,voiceprint:true});
+  const schemas=enabledToolSchemas({memory:true,sky_harness:true,health:true,contacts:true,reminders:true,scheduled_tasks:true,visual:true,voiceprint:true});
   for(const scope of ['owner','owner_uncertain','guest','build','care']){
     const binding={principal_id:'owner',run_id:'run',scope,invocation:'interactive' as const,
       native:{conversation:false,grant_toolsets:['desktop','terminal','file']}};
     const names=gateway.modelTools(binding,schemas).map(schema=>schema.name);
     const allowedDispatch=(tool_name:string)=>!nativeToolRefusal(binding,tool_name);
-    for(const name of ['paios_health_query','paios_contacts_search','paios_visual_recall','paios_visual_delete','paios_people','paios_speaker_name','paios_personality_zone']){
+    for(const name of ['paios_health_query','paios_contacts_search','paios_reminder','paios_scheduled_task','paios_visual_recall','paios_visual_delete','paios_people','paios_speaker_name','paios_personality_zone','paios_sky_harness']){
       const allowed=scope==='owner'||scope==='care'&&name==='paios_health_query';
       assert.equal(names.includes(name),allowed,scope+':'+name);
       assert.equal(allowedDispatch(name),allowed,scope+':'+name);
@@ -179,4 +192,174 @@ test('avatar schema requires CAS for approved-look changes and rejects forged id
     {action:'change',look_id:'formal',expected_version:-1},{action:'get',look_id:'formal'},
     {action:'change',look_id:'formal',expected_version:0,principal_id:'other'},
     {action:'change',look_id:'formal',expected_version:0,owner_confirmed:true}])assert.equal(validate(args),false);
+});
+
+test('fixed reminders reject mixed actions, schedules and empty updates',()=>{
+  const schema=enabledToolSchemas({memory:false,reminders:true}).find(tool=>tool.name==='paios_reminder')!;
+  const valid=new Ajv({strict:true,strictRequired:false}).compile(schema.parameters);
+  const cron='0 9 * * *',fire_at='2030-01-01T09:00:00Z',reminder_id='water';
+  for(const args of [{action:'create',text:'喝水',cron,repeat:2},{action:'update',reminder_id,repeat:3},
+    {action:'pause',reminder_id},{action:'list',include_completed:true}])assert.ok(valid(args));
+  for(const args of [{action:'list',text:'x'},{action:'create',text:'x',fire_at,cron},{action:'create',text:'x'},
+    {action:'update',reminder_id},{action:'update',reminder_id,fire_at,repeat:1},{action:'create',text:'x',cron,repeat:1001},
+    {action:'remove',reminder_id,cron},{action:'resume',reminder_id,principal_id:'other'}])assert.ok(!valid(args));
+});
+
+test('scheduled task schema separates management, reasoning and one-shot builds',()=>{
+  const schema=enabledToolSchemas({memory:false,scheduled_tasks:true}).find(tool=>tool.name==='paios_scheduled_task')!;
+  const valid=new Ajv({strict:true,strictRequired:false}).compile(schema.parameters);
+  const cron='0 9 * * *',fire_at='2030-01-01T09:00:00Z',task_id='review',self_check={id:'job:0',source:'cron'};
+  const create={action:'create',prompt:'review'},build={...create,fire_at,build:true};
+  for(const args of [{...build,self_check},{...create,cron,skills:['read'],repeat:2},{action:'update',task_id,title:'daily'},
+    {action:'pause',task_id},{action:'resume',task_id},{action:'list',include_completed:true}])assert.ok(valid(args));
+  for(const args of [create,{...create,cron,fire_at},{...create,cron,build:true},{...build,skills:[]},{...build,repeat:2},
+    {...create,fire_at,self_check},{...build,self_check:{id:'job'}},{...create,cron,skills:Array(17).fill('x')},
+    {action:'list',prompt:'x'},{action:'update',task_id},{action:'update',task_id,build:true},{action:'update',task_id,fire_at,repeat:1},
+    {action:'run',task_id,prompt:'override'},{action:'remove',task_id:'invalid id'}])assert.ok(!valid(args));
+});
+
+async function pureHarness(t:test.TestContext){
+  const dir=mkdtempDisposableSync(join(tmpdir(),'reminder-mcp-')),storage=new PosixStorage(join(dir.path,'central'));
+  const clock={now:Date.now()},options={now:()=>clock.now};
+  const reminders=ReminderScheduler.open(join(dir.path,'reminders'),options);
+  const scheduled_tasks=ScheduledTaskScheduler.open(join(dir.path,'tasks'),options);
+  scope(t).defer(()=>dir.remove());
+  scope(t).defer(()=>{reminders.close();scheduled_tasks.close();});
+  const runs=new Map<string,NativeRun>(),inputs:string[]=[],finish=Promise.withResolvers<void>();
+  const native=createHarnessRouter({routes:{default:'pure'},harnesses:{pure:{
+    ready:async()=>true,create:async({input,session_id})=>{
+      if(session_id.startsWith('cron:')&&input.includes('refuse-once'))throw new NativeNotAcceptedError('gateway_draining');
+      const run:NativeRun={schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:'default',
+        run_id:'run'+runs.size,session_id,conversation_session_id:session_id,status:'running'};
+      inputs.push(input);runs.set(run.run_id,run);return run;
+    },
+    status:async id=>runs.get(id)!,cancel:async id=>runs.get(id)!,amendRun:async()=>'queued',approve:async()=>undefined,
+    async events(id,emit,signal){
+      const aborted=new Promise<void>(resolve=>signal!.addEventListener('abort',()=>resolve(),{once:true}));
+      if(id!=='run0')return aborted;
+      await Promise.race([finish.promise,aborted]);
+      if(!signal!.aborted)await emit({event:'run.completed',seq:1,run_id:id,timestamp:Date.now()/1000});
+    }
+  }}});
+  const phone={device_id:'phone',device_type:'phone' as const},internal_token=crypto.randomUUID();
+  const device={...phone,principal_id:'owner',capabilities:PHONE_CAPABILITIES,channel:'chat',consent_ref:'test',
+    route_version:'v1',output_modes:['text'],token_sha256:sha256('fixture')};
+  const archive=new RawArchive(storage,65536);
+  const sourceAuthority=Object.assign(new StaticFixtureDeviceAuthority([device,
+    {...device,device_id:'glasses',device_type:'glasses',capabilities:GLASSES_CAPABILITIES,token_sha256:sha256('glasses')},
+    {...device,channel:'background_scheduled',token_sha256:sha256('scheduled')}]),{
+    scheduled:async()=>sourceAuthority.authenticate('scheduled')});
+  const {server,runtime,close}=createPersonalAIOSAssembly({storage,native,reminders,scheduled_tasks,archive,sourceAuthority,
+    admission:{...policy,native_retry:{max_attempts:1,initial_backoff_ms:1,max_backoff_ms:1}},skill:'test',
+    max_event_bytes:65536,max_read_bytes:65536,
+    http:{internal_token,max_request_bytes:65536,request_timeout_ms:10000}});
+  scope(t).defer(close);
+  await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const address=server.address(),source=await runtime.authenticate('fixture');
+  assert.ok(address&&typeof address!=='string');
+  const client=new Client({name:'reminders',version:'1'});
+  scope(t).defer(()=>client.close());
+  await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${address.port}/internal/capability/mcp`),
+    {requestInit:{headers:{Authorization:'Bearer '+internal_token}}}) as Parameters<Client['connect']>[0]);
+  await runtime.submit({...phone,schema_version:EVENT_SCHEMA,event_id:'ask',source:{channel:'chat'},captured_at:new Date().toISOString(),
+    media_type:'text',mime:'text/plain;charset=utf-8',representation:'uploaded_original',payload:Buffer.from('提醒我喝水')},source,'chat',true);
+  await waitForCondition(()=>!!runtime.admission.find('run0','chat'));
+  const context={run_id:'run0',session_id:'chat',tool_call_id:'schedule'};
+  return {runtime,client,context,source,clock,runs,inputs,finish,storage,archive};
+}
+
+test('pure harness: HTTP MCP schedules, phone syncs, live call recalls and the timer delivers',async t=>{
+  const {runtime,client,context,source,clock}=await pureHarness(t);
+  assert.equal((await runtime.scheduleContext(context)).platform_reminders,true);
+  const seen:unknown[]=[],shown:unknown[]=[];
+  scope(t).defer(await runtime.watchReminders(source,async rows=>{seen.push(rows);},error=>{throw error;}));
+  scope(t).defer(await runtime.watchCare(source,async(id,text,ref)=>{shown.push({id,text,ref});return true;},undefined,undefined,()=>true));
+  const call=async(args:{action:string;text?:string;fire_at?:string})=>{
+    const packet=await client.callTool({name:'paios_reminder',arguments:{...args,owner_requested:true,_context:{...context,tool_call_id:args.action}}});
+    const receipt=packet.structuredContent as {status:{state:string;reason_code?:string};content:{text:string}[]};
+    assert.equal(receipt.status.state,'succeeded',receipt.status.reason_code);
+    return JSON.parse(receipt.content[0]!.text);
+  };
+  const fire_at=new Date(clock.now+100).toISOString(),text='喝水';
+  const {reminder}=await call({action:'create',text,fire_at}),id=reminder.id;
+  assert.deepEqual((await call({action:'list'})).reminders,[reminder]);
+  assert.deepEqual(seen,[[],[{id,text,fire_at}]]);
+  const lookup=await runtime.frontLookup(source,{kind:'memory',query:'有哪些提醒',reason:'owner',max_results:5});
+  assert.ok(lookup.items.some(item=>item.id==='reminder:'+id&&item.source==='paios_reminder'));
+  clock.now+=100;
+  await waitForCondition(()=>shown.length>0);
+  assert.deepEqual(shown,[{id,text,ref:id}]);
+  assert.deepEqual(seen.at(-1),[]);
+});
+
+test('pure harness admits HTTP scheduled reasoning and a live child build after parent completion',async t=>{
+  const {runtime,client,context,clock,runs,inputs,finish}=await pureHarness(t);
+  assert.equal((await runtime.scheduleContext(context)).platform_scheduled_tasks,true);
+  const fire_at=new Date(clock.now+100).toISOString(),name='paios_scheduled_task';
+  const packet=await client.callTool({name,arguments:{action:'create',prompt:'review',skills:['read'],fire_at,_context:context}});
+  const receipt=packet.structuredContent as {status:{state:string;reason_code?:string};content:{text:string}[]};
+  assert.equal(receipt.status.state,'succeeded',receipt.status.reason_code);
+  clock.now+=100;
+  await waitForCondition(()=>inputs.length===2);
+  const task=JSON.parse(inputs[1]!).content.app_event;
+  assert.equal(task.kind,'scheduled_task');
+  assert.equal(task.job_id,JSON.parse(receipt.content[0]!.text).task.id);
+  assert.deepEqual(task.skills,['read']);
+  const {admission}=runtime,child={session_id:'worker',task_id:'worker',turn_id:'child-turn'};
+  await admission.observeHook({hook:'pre_llm_call',payload:{session_id:'chat',task_id:'root',turn_id:'parent',input_sha256:sha256(inputs[0]!)}});
+  await admission.observeHook({hook:'subagent_start',payload:{parent_session_id:'chat',parent_turn_id:'parent',
+    parent_subagent_id:'root',child_session_id:child.session_id,child_subagent_id:child.task_id}});
+  await admission.observeHook({hook:'pre_llm_call',payload:{...child,input_sha256:sha256('build')}});
+  await runtime.tool('paios_open_reply',{context:{...context,tool_call_id:'end'},args:{reply_mode:'none'}});
+  runs.get('run0')!.status='completed';finish.resolve();
+  await waitForCondition(()=>!admission.find('run0'));
+  const call={...child,tool_call_id:'build',tool_name:name};
+  const bound=await runtime.capabilityToolContext(call);
+  assert.ok(bound.context.native_call);
+  await runtime.tool(name,{context:bound.context,args:{action:'create',prompt:'build',build:true,fire_at:new Date(clock.now+100).toISOString()}});
+  clock.now+=100;
+  await waitForCondition(()=>inputs.length===3);
+  const build=JSON.parse(inputs[2]!);
+  assert.equal(build.kind,'build_task');
+  assert.equal(build.build_origin.kind,'owner_request');
+  assert.equal(build.input,'提醒我喝水');
+});
+
+test('refused scheduler admission produces platform evidence and only the bound self-check can schedule repair',async t=>{
+  const {runtime,context,clock,inputs,finish,runs}=await pureHarness(t);
+  const name='paios_scheduled_task';
+  await runtime.tool(name,{context,args:{action:'create',prompt:'refuse-once',fire_at:new Date(clock.now+100).toISOString()}});
+  await runtime.tool('paios_open_reply',{context:{...context,tool_call_id:'end'},args:{reply_mode:'none'}});
+  runs.get('run0')!.status='completed';finish.resolve();
+  await waitForCondition(()=>!runtime.admission.find('run0'));
+  clock.now+=100;
+  const entry=await waitForCondition(()=>runtime.admission.find('run1'),Boolean);
+  const failure=JSON.parse(inputs[1]!).content.app_event;
+  assert.equal(failure.kind,'task_failure');
+  assert.equal(failure.evidence_ref.tool,name);
+  const check={id:failure.job_id+':0',source:failure.failure_source};
+  const repair=(id:string)=>runtime.tool(name,{context:{run_id:'run1',session_id:entry.record.session_id,tool_call_id:id},
+    args:{action:'create',build:true,prompt:'repair',self_check:{...check,id},fire_at:new Date(clock.now+100).toISOString()}});
+  await assert.rejects(repair('forged'),{code:'BUILD_SELFCHECK_ORIGIN_REQUIRED',status:403});
+  await repair(check.id);
+  clock.now+=100;
+  await waitForCondition(()=>inputs.length===3);
+  const build=JSON.parse(inputs[2]!);
+  assert.equal(build.kind,'build_task');
+  assert.equal(build.build_origin.kind,'system_selfcheck');
+  assert.equal(build.build_origin.failed_card,check.id);
+});
+
+test('a paired glasses owner gesture does not authorize a scheduled mutation',async t=>{
+  const {runtime,archive,storage,clock}=await pureHarness(t);
+  const source=await runtime.authenticate('glasses'),session='gesture';
+  const d=await new UnifiedIngress(archive).accept({schema_version:EVENT_SCHEMA,event_id:session,device_id:source.device_id,
+    device_type:source.device_type,captured_at:new Date().toISOString(),source:{channel:source.channel},media_type:'app_event',
+    mime:'application/json',representation:'uploaded_original',payload:Buffer.from(JSON.stringify({kind:'glasses_gesture',intent:'ride',answer:'yes',input_kind:'nod'}))},
+    {...source,submission:'owner_gesture'});
+  await new OutputTargetAuthority(storage).capture(d,source);
+  await runtime.admission.admit(d,session,'controlled');
+  await waitForCondition(()=>!!runtime.admission.find('run1'));
+  await assert.rejects(runtime.tool('paios_scheduled_task',{context:{session_id:session,run_id:'run1',tool_call_id:'create'},
+    args:{action:'create',prompt:'check',fire_at:new Date(clock.now+100).toISOString()}}),{code:'SCHEDULE_OWNER_REQUIRED',status:403});
 });

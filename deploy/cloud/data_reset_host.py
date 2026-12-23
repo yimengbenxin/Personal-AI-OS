@@ -1,3 +1,9 @@
+# AI_NATIVE_SPEC
+# role: infra
+# responsibility: Resolve deployed release storage roots, bind/volume mountpoints, worker commands, and credentials from Compose authority.
+# invariants: Enforces RESET_ID matching and resolves bind/named Docker volume host paths strictly from the active Compose definition.
+# forbidden: Do not hardcode host volume paths outside Compose authority or expose raw credentials in logs.
+# entry_usage: Imported by release_data_reset.py and reset tooling to construct host settings for planning and deletion.
 """Resolve the deployed release's stores and credentials from its Compose authority."""
 import json
 from pathlib import Path

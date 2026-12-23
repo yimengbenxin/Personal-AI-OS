@@ -38,11 +38,8 @@ import {
   PERSISTENT_PUBLIC_BEARER_AUTHORITY_SCHEMA,
 } from '../src/realtime-public-control-persistent-bearer-authority.ts';
 import {
-  PERSISTENT_PROVIDER_READINESS_HORIZON_MS,
-  createPersistentT03AuthorityRecordReader,
   createConfiguredProductResources,
   createConfiguredViduCleanup,
-  passiveProviderReadiness,
   runPersistentAudioFinalization,
   startRayneoPersistentProduction,
   startConfiguredHermesProduct,
@@ -340,30 +337,6 @@ test('enabled video resolves provider and key only from model settings; absence 
   }finally{authority.close();fixture.cleanup();}
 });
 
-test('passive provider readiness covers the frozen capability window and remains bounded', async () => {
-  const now = 1_900_000_000_000;
-  const readiness = passiveProviderReadiness({} as never, true, () => now);
-  const started = await readiness.start();
-  assert.deepEqual(started, { ready: true, validThroughMs: now + PERSISTENT_PROVIDER_READINESS_HORIZON_MS });
-  assert.equal(PERSISTENT_PROVIDER_READINESS_HORIZON_MS, 2_110_000);
-  assert.deepEqual(readiness.inspect(now + 2_105_000), {
-    ready: true,
-    validThroughMs: now + PERSISTENT_PROVIDER_READINESS_HORIZON_MS,
-  });
-  assert.equal(readiness.inspect(now + PERSISTENT_PROVIDER_READINESS_HORIZON_MS).ready, true);
-  assert.equal(readiness.inspect(now + PERSISTENT_PROVIDER_READINESS_HORIZON_MS + 1).ready, false);
-  for (const invalid of [Number.NaN, Number.POSITIVE_INFINITY, -1, now + 0.5]) {
-    assert.equal(readiness.inspect(invalid).ready, false);
-  }
-  readiness.close();
-  assert.deepEqual(readiness.inspect(now), { ready: false, validThroughMs: 0 });
-  await assert.rejects(readiness.start(), /PERSISTENT_PROVIDER_NOT_READY/u);
-
-  const unavailable = passiveProviderReadiness({} as never, false, () => now);
-  assert.equal(unavailable.inspect(now + 2_105_000).ready, false);
-  await assert.rejects(unavailable.start(), /PERSISTENT_PROVIDER_NOT_READY/u);
-});
-
 test('persistent audio finalization orders T04 before turn and always releases evidence state', async () => {
   const success: string[] = [];
   await runPersistentAudioFinalization({
@@ -381,16 +354,6 @@ test('persistent audio finalization orders T04 before turn and always releases e
     releaseCommit: (key) => { failure.push(`release:${key}`); },
   }), /T04_FAILED/u);
   assert.deepEqual(failure, ['t04:segment-2', 'release:segment-evidence-2']);
-});
-
-test('T03 record reader uses the supplied configured path and reads its real bytes', () => {
-  const f = makeMacProductResourceFixture();
-  try {
-    const path = f.config.owner_policy_file;
-    const reader = createPersistentT03AuthorityRecordReader(path);
-    assert.equal(reader.path, path);
-    assert.deepEqual(reader.read(), readFileSync(path));
-  } finally { f.cleanup(); }
 });
 
 function injectedInput(end: () => Promise<void>): object {

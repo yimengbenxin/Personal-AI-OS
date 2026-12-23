@@ -4,7 +4,6 @@ from pathlib import Path
 
 
 def dispatch(args, *, draft=None, **kwargs):
-    from hermes_constants import get_hermes_home
     from tools import skill_manager_tool as smt
     from tools.skill_manager_batch import _BATCH_MAX_OPS
     if __package__:
@@ -24,19 +23,14 @@ def dispatch(args, *, draft=None, **kwargs):
             _, error = _validate_batch_ops(operations, None, tool_error)
             if error:
                 return error
-        created = {op['name']: smt._resolve_skill_dir(op['name'], op.get('category'))
-                   for op in operations if op['action'] == 'create'}
-        workshop = get_hermes_home().resolve() / 'skills/workshop'
-        for op in operations:
-            skill = smt._find_skill(op['name'])
-            target = created.get(op['name']) or (Path(skill['path']) if skill else None)
-            target = target.resolve() if target is not None else None
-            if draft is not None:
-                if target != draft:
-                    return json.dumps(smt._err('The isolated builder owns only its requested draft.'))
-            elif target is not None and target.is_relative_to(workshop):
-                return json.dumps(smt._err('Workshop skills use skills_hub build, test and promote.'))
         if draft is not None:
+            created = {op['name']: smt._resolve_skill_dir(op['name'], op.get('category'))
+                       for op in operations if op['action'] == 'create'}
+            for op in operations:
+                skill = smt._find_skill(op['name'])
+                target = created.get(op['name']) or (Path(skill['path']) if skill else None)
+                if target is None or target.resolve() != draft:
+                    return json.dumps(smt._err('The isolated builder owns only its requested draft.'))
             if __package__:
                 from .workshop_builder import _apply
             else:

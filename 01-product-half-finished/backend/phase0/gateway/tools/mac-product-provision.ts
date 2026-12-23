@@ -21,7 +21,6 @@ import { createRayneoLocalOwnerPolicyStore, parseConfiguredOwnerPolicy, RAYNEO_L
 import { pairDevice, revokePairedDevice } from '../src/paired-device-registration.ts';
 import {releaseCoreProfile, coreProfileReleaseFailure} from '../src/core-profile-release.ts';
 import {fileURLToPath} from 'node:url';
-import {releaseSendConsents} from '../src/send-consent-release.ts';
 
 const MIGRATIONS = resolve(fileURLToPath(new URL('../../../migrations', import.meta.url)));
 
@@ -149,10 +148,8 @@ const result = parsed.command === 'init' ? await init(parsed.root, parsed.config
       const migrations = await migrate(parsed.configPath);
       phase = 'core_profile';
       const core_profile = await releaseCoreProfile(parsed.configPath, 'migrate');
-      phase = 'send_consents';
-      return {...migrations, core_profile, ...(parsed.command==='migrate'?{send_consents:await releaseSendConsents(parsed.configPath)}:{})};
+      return {...migrations, core_profile};
     })()
-  : parsed.command === 'send-consents' ? await releaseSendConsents(parsed.configPath)
   : parsed.command === 'config' ? config(parsed.configPath)
   : parsed.command === 'pair' ? await pair(parsed.root, parsed.configPath, parsed.registration)
   : parsed.command === 'revoke' ? await revoke(parsed.configPath,parsed.deviceId)

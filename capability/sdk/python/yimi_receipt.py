@@ -1,3 +1,9 @@
+# AI_NATIVE_SPEC
+# role: infra
+# responsibility: Provide Python authoring helpers for constructing capability receipt v1 payloads and MCP CallToolResult envelopes.
+# invariants: Produces schema-conformant receipt v1 dicts with default retry/waiting_on rules while leaving claim qualification to platform admission.
+# forbidden: Do not self-attest platform admission authority or emit receipts missing required v1 top-level keys.
+# entry_usage: Imported by capability/hosts/python.py, capability/sdk/python/streamable_http.py, Python capability packages, and release checks.
 """Author helpers; platform admission, rather than the helper, qualifies claims."""
 from __future__ import annotations
 

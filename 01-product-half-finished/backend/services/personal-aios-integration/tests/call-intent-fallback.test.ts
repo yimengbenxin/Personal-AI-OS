@@ -1,3 +1,4 @@
+import {scope, TEST_HANG_TIMEOUT_MS} from './support/harness.ts';
 import {waitForCondition} from './native-run-stream-fixture.ts';
 import test,{after} from 'node:test';
 import assert from 'node:assert/strict';
@@ -29,10 +30,10 @@ const skip=!native||!python?'requires the locked native source and Python':false
 const cli=join(root,'deploy/cloud/model-settings-call-intent.ts');
 const listen=(server:ReturnType<typeof createServer>)=>new Promise<string>(done=>server.listen(0,'127.0.0.1',()=>done(`http://127.0.0.1:${(server.address() as {port:number}).port}`)));
 
-for(const primaryUp of [false,true])test(`call.intent primary ${primaryUp?'up uses no fallback':'down falls back'} and reaches brain with revision-bound per-attempt usage`,{skip,timeout:120000},async t=>{
+for(const primaryUp of [false,true])test(`call.intent primary ${primaryUp?'up uses no fallback':'down falls back'} and reaches brain with revision-bound per-attempt usage`,{skip,timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
   assert.equal(spawnSync(process.execPath,[join(root,'integrations/hermes/verify-producer.mjs'),'--check-running',native!],{encoding:'utf8'}).status,0);
   const home=await mkdtemp(join(tmpdir(),'call-intent-fallback-'));
-  t.after(()=>rm(home,{recursive:true,force:true}));
+  scope(t).defer(()=>rm(home,{recursive:true,force:true}));
   const cert=join(home,'cert.pem'),key=join(home,'key.pem');
   assert.equal(spawnSync('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-keyout',key,'-out',cert,
     '-subj','/CN=localhost','-addext','subjectAltName=IP:127.0.0.1'],{encoding:'utf8'}).status,0);
@@ -49,7 +50,7 @@ for(const primaryUp of [false,true])test(`call.intent primary ${primaryUp?'up us
       choices:[{index:0,message:{role:'assistant',content:JSON.stringify({stop:false,guests:'unchanged',directed:true,hangup:false})},finish_reason:'stop'}],
       usage:{prompt_tokens:5,completion_tokens:4,total_tokens:9}}));
   });
-  const base=(await listen(model)).replace('http:','https:');t.after(()=>{model.closeAllConnections();model.close();});
+  const base=(await listen(model)).replace('http:','https:');scope(t).defer(()=>{model.closeAllConnections();model.close();});
   const snapshot:ModelSnapshot={providers:['primary','fallback','last'].map(id=>({id:`fake-${id}`,display_name:id,wire_protocol:'chat_completions',base_url:`${base}/${id}/v1`,credential_ref:id})),
     roles:[{id:'brain',profile:'owner',provider_ref:'fake-primary',model_id:'fake-primary-model',parameters:{context_limit:32768,max_output_tokens:8192,thinking:{enabled:true}},
       ordered_fallbacks:['fallback','last'].map(id=>({provider_ref:`fake-${id}`,model_id:`fake-${id}-model`,parameters:{context_limit:32768,max_output_tokens:8192,thinking:{enabled:true}}})),activation_boundary:'brain_idle'},
@@ -63,7 +64,7 @@ for(const primaryUp of [false,true])test(`call.intent primary ${primaryUp?'up us
   assert.equal(migration.status,0,migration.stderr);
   assert.equal(JSON.parse(migration.stdout).brain.effective,1,'deployment stages desired without forging native activation');
   authority=ModelSettingsAuthority.open(join(home,'models'),{environment_id:'test',master_key_file:master,allow_private_hosts:['127.0.0.1'],activate:async()=>{}});
-  t.after(()=>authority.close());
+  scope(t).defer(()=>authority.close());
   await authority.activateIdle('brain',true);
   const revision=authority.read().groups.brain.effective;
   const projection=projectModelSettings(authority,'owner',revision,'brain');
@@ -79,14 +80,14 @@ for(const primaryUp of [false,true])test(`call.intent primary ${primaryUp?'up us
   const admission=new RunAdmission(storage,client,{max_pending_events:4,max_pending_bytes:100000,max_event_age_ms:10000,poll_interval_ms:5,native_idempotency_retention_ms:86400000,policy_version:'rq115'});
   const runtime=new PersonalAIOSRuntime({storage,archive,admission,native:client,output:new OutputAuthority(storage),skill:'test',max_read_bytes:8192,
     payment:PaymentAuthority.open(join(home,'payments')),devices:[]});
-  runtime.installModelSettings(authority);const usage=new ModelUsage(authority.db,{notify:async()=>{}});runtime.installModelUsage(usage,'test');t.after(()=>runtime.close());
+  runtime.installModelSettings(authority);const usage=new ModelUsage(authority.db,{notify:async()=>{}});runtime.installModelUsage(usage,'test');scope(t).defer(()=>runtime.close());
   const token='fake-rq115-service-token-abcdefghijklmnop',service=createServer(async(req,res)=>{
     // Observe the real service response, preserving every source/route check.
     const end=res.end.bind(res);res.end=((body:any,...args:any[])=>{if(req.url?.endsWith('/usage'))usageResponses.push({status:res.statusCode,body:String(body)});return end(body,...args);}) as typeof res.end;
     let raw='';req.on('data',chunk=>{raw+=chunk;});req.on('end',()=>{if(req.url?.endsWith('/usage'))wire.push(JSON.parse(raw));});
     if(!await handleModelSettingsHttp(req,res,runtime,token,16384)){res.writeHead(404);res.end();}
   });
-  const serviceUrl=await listen(service);t.after(()=>{service.closeAllConnections();service.close();});
+  const serviceUrl=await listen(service);scope(t).defer(()=>{service.closeAllConnections();service.close();});
   const trusted={principal_id:'owner',device_id:'phone',device_type:'phone' as const,consent_ref:'consent',channel:'fixture',submission:'observation' as const};
   const pcm={schema_version:'paios.event.v1',event_id:'call-pcm',device_id:'phone',device_type:'phone' as const,captured_at:new Date().toISOString(),source:{channel:'fixture'},media_type:'audio' as const,mime:'audio/pcm',representation:'received_decoded_sample' as const,payload:Buffer.alloc(320)};
   const chunk=(seq:number)=>({track_id:'microphone',stream_epoch:'rq115',seq,modality:'audio' as const,format:'pcm_s16le:16000:1',source_range:{kind:'interval' as const,timebase_id:'samples',stream_epoch:'rq115',start_ms:seq*10,end_ms:(seq+1)*10}});
@@ -111,7 +112,7 @@ for(const primaryUp of [false,true])test(`call.intent primary ${primaryUp?'up us
     createPlayout:()=>({open:async()=>{},push:()=>{},playedSamples:()=>0,interrupt:()=>{},drain:async()=>{},close:async()=>{}}),
     createFront:()=>({connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},respond:async()=>{},context:async()=>{},close:()=>{},clearInput:()=>{},commitInput:()=>{},requestReply:async()=>({completed:true})}),
     onState:()=>{},onTranscript:()=>{},onTurn:turn=>{brain.push(turn.user);delivered.resolve();},onError:error=>errors.push(error)});
-  t.after(()=>call.closeAll());await call.open('rq115-call');
+  scope(t).defer(()=>call.closeAll());await call.open('rq115-call');
   call.pushPcm(new Int16Array(512));await new Promise(setImmediate);
   for(let i=0;i<42;i++){call.pushPcm(new Int16Array(512).fill(1000));await new Promise(setImmediate);}
   call.pushPcm(new Int16Array(512));

@@ -128,6 +128,7 @@ test('real N15 readers, migration CLI and rollback replay preserve the owner-sel
     return running;
   };
   const input=readSources();
+  assert.equal(input.consumers,'legacy');
   assert.equal(input.expected_revision,5);
   assert.equal(input.projections.brain.revision,5);
   assert.equal(input.projections.build.revision,5);
@@ -236,11 +237,13 @@ test('real N15 readers, migration CLI and rollback replay preserve the owner-sel
 
   const databaseAfterApply=readFileSync(database),projectionsAfterFirstApply=projectionSnapshot(projectionDirectory);
   const currentSourceCapture=readSources(repositoryRoot);
+  assert.equal(currentSourceCapture.consumers,'authority');
   assert.equal(currentSourceCapture.expected_revision,first.desired);
   assert.equal(currentSourceCapture.projections.brain.revision,first.desired);
   assert.equal(currentSourceCapture.projections.build.revision,5);
   const currentSourcePreview=runCli(currentSourceCapture,'preview');
   assert.equal(currentSourcePreview.status,0,`N16-to-N16 preflight failed: ${JSON.stringify(currentSourcePreview.value)}`);
+  assert.equal(currentSourcePreview.value.already_adopted,true);
   assert.deepEqual(readFileSync(database),databaseAfterApply);
   assert.deepEqual(projectionSnapshot(projectionDirectory),projectionsAfterFirstApply);
 
@@ -271,4 +274,82 @@ test('real N15 readers, migration CLI and rollback replay preserve the owner-sel
   assert.equal(final.desired,chosen.desired,'the migration does not create another revision on replay');
   assert.deepEqual(finalSnapshot,chosenSnapshot,'replay preserves the owner-selected snapshot');
   assert.equal(authority.resolve('release-fixture','executor','executor.thorough',final.desired).model_id,'zai-org/GLM-5.3-Flash');
+});
+
+test('fresh single-host installation passes preflight and stopped apply without receipt or visual config',async t=>{
+  const root=mkdtempSync(join(tmpdir(),'model-settings-fresh-upgrade-'));
+  let authority:ModelSettingsAuthority|undefined;
+  t.after(()=>{authority?.close();rmSync(root,{recursive:true,force:true});});
+  const keyDirectory=join(root,'keys'),authorityDirectory=join(root,'data','model-settings'),projectionDirectory=join(root,'projections');
+  const home=join(root,'home'),temp=join(root,'tmp');
+  for(const directory of [keyDirectory,projectionDirectory,home,temp])mkdirSync(directory,{recursive:true});
+  const master=Buffer.alloc(32,73),masterFile=join(keyDirectory,'master');
+  writeFileSync(masterFile,master,{mode:0o600});
+  writeFileSync(join(keyDirectory,'role-brain.key'),'fixture-single-host-brain-key\n',{mode:0o600});
+  const singleHostEnv={...Object.fromEntries(Object.entries(process.env).filter(([name])=>!name.startsWith('PAIOS_'))),
+    PAIOS_BRAIN_MODEL:'fixture-brain',PAIOS_BRAIN_BASE_URL:'https://model.example.invalid/v1',
+    PAIOS_BRAIN_CONTEXT_LIMIT:'32768',PAIOS_BRAIN_MAX_OUTPUT_TOKENS:'1024'};
+  const snapshot=JSON.parse(execFileSync('python3',['-B','-c',
+    'import json,sys;sys.path.insert(0,sys.argv[1]);import single_host_models as m;print(json.dumps(m.snapshot(m.configured_roles(),{})))',
+    join(repositoryRoot,'deploy/cloud')],{env:singleHostEnv,encoding:'utf8'})) as ModelSnapshot;
+  const keys=JSON.parse(execFileSync('python3',['-B',join(repositoryRoot,'deploy/cloud/single_host_models.py'),'--keys',keyDirectory],
+    {env:singleHostEnv,encoding:'utf8'})) as Record<string,string>;
+  authority=ModelSettingsAuthority.open(authorityDirectory,{environment_id:'fresh-install-fixture',master_key:master,activate:async()=>{}});
+  authority.bootstrap(snapshot,keys);
+  writeN16Projection(authority,projectionDirectory,'owner',1,'brain',true);
+  writeN16Projection(authority,projectionDirectory,'workshop',1,'build',true);
+  authority.close();authority=undefined;
+
+  const configPath=join(root,'cloud.json');
+  writeFileSync(configPath,JSON.stringify({storage_root:join(root,'data'),
+    model_settings:{environment_id:'fresh-install-fixture',master_key_file:masterFile,projection_dir:projectionDirectory}}));
+  const env={HOME:home,TMPDIR:temp,PATH:'/usr/bin:/bin:/usr/sbin:/sbin',PAIOS_APP_ROOT:repositoryRoot,PAIOS_PRODUCT_CONFIG:configPath};
+  const observed=spawnSync(process.execPath,['--input-type=module'],{cwd:repositoryRoot,env,
+    input:readFileSync(join(repositoryRoot,'deploy/cloud/model-settings-observe.ts'),'utf8'),encoding:'utf8'});
+  assert.equal(observed.status,0,`observe failed: ${observed.stderr.trim()}`);
+  const input=JSON.parse(observed.stdout);
+  assert.equal(input.consumers,'authority');
+  assert.equal('phone' in input,false);
+  assert.equal(input.config.visual,undefined);
+
+  const cli=join(repositoryRoot,'deploy/cloud/model-settings-migrate.ts');
+  const runCli=(payload:unknown,apply:boolean)=>{
+    const args=[cli,'--config',configPath,'--legacy-root',repositoryRoot,'--input-stdin',...(apply?['--apply','--stopped']:[])];
+    const result=spawnSync(process.execPath,args,{cwd:repositoryRoot,env,input:JSON.stringify(payload),encoding:'utf8'});
+    const response=(result.status===0?result.stdout:result.stderr).trim().split('\n').at(-1)??'';
+    return {status:result.status,value:JSON.parse(response)};
+  };
+  const database=join(authorityDirectory,'model-settings.sqlite3'),databaseBefore=readFileSync(database);
+  const preview=runCli(input,false);
+  assert.equal(preview.status,0,`fresh preflight failed: ${JSON.stringify(preview.value)}`);
+  assert.equal(preview.value.applied,false);
+  assert.equal(preview.value.native,true);
+  assert.equal(preview.value.already_adopted,undefined);
+  assert.deepEqual(readFileSync(database),databaseBefore);
+
+  const applied=runCli(input,true);
+  assert.equal(applied.status,0,`fresh stopped apply failed: ${JSON.stringify(applied.value)}`);
+  assert.equal(applied.value.applied,true);
+  assert.equal(applied.value.native,true);
+  assert.equal(applied.value.already_adopted,undefined);
+  assert.equal(applied.value.rollback_verified,true);
+  assert.deepEqual(applied.value.rollback_differences,[]);
+
+  authority=ModelSettingsAuthority.open(authorityDirectory,{environment_id:'fresh-install-fixture',master_key:master,activate:async()=>{}});
+  const state=authority.read();
+  assert.equal(state.desired,1);
+  assert.equal(state.groups.brain.status,'effective');
+  assert.equal(state.groups.brain.effective,1);
+  assert.equal(state.groups.build.status,'effective');
+  assert.equal(state.groups.build.effective,1);
+  assert.equal(Number(authority.db.prepare('SELECT COUNT(*) count FROM model_receipts').get()!.count),0);
+  authority.close();authority=undefined;
+
+  for(const consumers of ['legacy',undefined,'invalid'] as const){
+    const candidate={...input};
+    if(consumers===undefined)delete candidate.consumers;else candidate.consumers=consumers;
+    const rejected=runCli(candidate,false);
+    assert.equal(rejected.status,1,`consumers=${String(consumers)} must fail`);
+    assert.equal(rejected.value.error,'MODEL_SETTINGS_ACTUAL_SOURCE_INCOMPLETE');
+  }
 });

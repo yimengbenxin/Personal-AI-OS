@@ -508,7 +508,7 @@ def test_main_agent_bridge_preserves_budget_and_resumes_without_another_build(li
         'build_home': str(build_home), 'publication_home': str(production)}})
     def remote(path, body, service):
         calls.append(path)
-        if path == '/build':
+        if path == '/hub':
             return {'name': 'fixture-tool', 'files': files, 'run_id': 'builder-run', 'output': 'Built with a reason.'}
         assert path == '/test'
         return {'success': True, 'stdout': 'original\n'}
@@ -517,7 +517,7 @@ def test_main_agent_bridge_preserves_budget_and_resumes_without_another_build(li
     hub = lambda action, value, **args: json.loads(handlers['skills_hub']({'action': action, 'value': value, **args}))
     token = set_hermes_home_override(build_home)
     try:
-        staged = hub('build', 'Build this tool.', name='fixture-tool')
+        staged = hub('install', 'fixture/fixture-tool')
         pending = staged['pending_id']
         assert staged['status'] == 'ready' and staged['run_id'] == 'builder-run'
         assert staged['output'] == 'Built with a reason.' and staged['budget']['reason']
@@ -525,7 +525,7 @@ def test_main_agent_bridge_preserves_budget_and_resumes_without_another_build(li
         assert hub('promote', pending)['budget']['status'] == 'ready'
     finally:
         reset_hermes_home_override(token)
-    assert calls == ['/build', '/test']
+    assert calls == ['/hub', '/test']
 
 
 @pytest.mark.parametrize(('declaration', 'lines', 'success', 'error'), [
@@ -557,8 +557,7 @@ def test_adapter_module_contract_blocks_untested_release(lifecycle, declaration,
         assert lifecycle.status('fixture-tool')['installed'] is False
 
 
-@pytest.mark.parametrize('action', ['build', 'install'])
-def test_workshop_promotes_directly_to_production_and_reverts_without_staging(lifecycle, tmp_path, monkeypatch, action):
+def test_workshop_promotes_directly_to_production_and_reverts_without_staging(lifecycle, tmp_path, monkeypatch):
     from types import SimpleNamespace
     monkeypatch.syspath_prepend(str(REPO / 'integrations/hermes'))
     from personal_aios import workshop, call_context
@@ -576,11 +575,8 @@ def test_workshop_promotes_directly_to_production_and_reverts_without_staging(li
 
     def remote(route, body, service):
         calls.append(route)
-        if route in {'/build', '/hub'}:
-            if route == '/build':
-                assert body['files'] == ({} if files == package() else package())
-            else:
-                assert body == {'action': 'install', 'value': 'fixture/fixture-tool'}
+        if route == '/hub':
+            assert body == {'action': 'install', 'value': 'fixture/fixture-tool'}
             return {'name': 'fixture-tool', 'files': files}
         assert route == '/test', 'Package release must not invoke the product-release pipeline'
         test_root = tmp_path / 'isolated-verifier'
@@ -597,7 +593,7 @@ def test_workshop_promotes_directly_to_production_and_reverts_without_staging(li
 
     token = set_hermes_home_override(build_home)
     try:
-        candidate = hub(action, 'Build the fixture.' if action == 'build' else 'fixture/fixture-tool', name='fixture-tool')
+        candidate = hub('install', 'fixture/fixture-tool')
         pending = candidate['pending_id']
         root = production / 'skills/workshop/fixture-tool'
         assert candidate['promoted'] is False and not root.exists()
@@ -608,7 +604,11 @@ def test_workshop_promotes_directly_to_production_and_reverts_without_staging(li
         assert installed['success'] and (root / 'SKILL.md').read_text() == files['SKILL.md']
         assert hub('monitor', 'fixture-tool')['verification']['stdout'] == 'original\n'
         files = package('upgraded')
-        changed = hub('build', 'Upgrade the fixture.', name='fixture-tool')['pending_id']
+        publication = set_hermes_home_override(production)
+        try:
+            changed = lifecycle.stage('fixture-tool', files)['pending_id']
+        finally:
+            reset_hermes_home_override(publication)
         assert hub('test', changed)['success']
         assert hub('promote', changed)['success']
         assert hub('monitor', 'fixture-tool')['verification']['stdout'] == 'upgraded\n'
@@ -619,5 +619,5 @@ def test_workshop_promotes_directly_to_production_and_reverts_without_staging(li
         reset_hermes_home_override(token)
     assert not (build_home / 'skills').exists()
     assert not (tmp_path / 'staging').exists()
-    assert calls == [('/build' if action == 'build' else '/hub'), '/test', '/test', '/build', '/test', '/test', '/test']
+    assert calls == ['/hub', '/test', '/test', '/test', '/test', '/test']
     assert [entry['action'] for entry in reversed(skill_ledger.list_entries())].count('tool-release') == 2

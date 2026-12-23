@@ -1,3 +1,4 @@
+import {scope, TEST_HANG_TIMEOUT_MS} from './support/harness.ts';
 import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -8,9 +9,13 @@ import { RawArchive } from '../src/archive.ts';
 import { UnifiedIngress } from '../src/ingress.ts';
 import { PosixStorage } from '../src/storage.ts';
 import { RunAdmission, type AdmissionPolicy } from './native-source-fixture.ts';
-import { ContractError, EVENT_SCHEMA, canonical, digest, type ProcessedEvent } from '../src/contracts.ts';
+import { ContractError, EVENT_SCHEMA, canonical, digest, sha256, type ProcessedEvent } from '../src/contracts.ts';
 import { HermesClient, NativeNotAcceptedError, type NativeClient, type NativeRun } from './native-source-fixture.ts';
 import {NATIVE_RUN_SHAPE_SHA256} from '../src/hermes-client.ts';
+import {ActivityJournal} from '../src/activity-journal.ts';
+import {amendmentQueuedReceiptKey,amendmentWorkId,runWorkId,workerWorkId} from '../src/work-record.ts';
+import {nativeRunInput} from '../src/admission.ts';
+import {AdmissionHooks} from '../src/admission-hooks.ts';
 
 const policy: AdmissionPolicy = {max_pending_events: 4, max_pending_bytes: 100000, max_event_age_ms: 10000,
   poll_interval_ms: 5, native_idempotency_retention_ms: 86400000, policy_version: 'test'};
@@ -48,8 +53,8 @@ async function fixture(t: test.TestContext, override: Partial<AdmissionPolicy> =
   const admission = () => {
     const instance = new RunAdmission(storage, native, {...policy, ...override}); instances.push(instance); return instance;
   };
-  t.after(async () => { await Promise.all(instances.map(instance => instance.close()));
-    try {await beforeRemove?.();} finally {await fs.rm(path, {recursive: true, force: true});} });
+  scope(t).defer(() => fs.rm(path, {recursive: true, force: true}));
+  scope(t).defer(async () => { await Promise.all(instances.map(instance => instance.close())); await beforeRemove?.(); });
   const ingress = new UnifiedIngress(new RawArchive(storage, 10000, () => '2026-10-01T00:00:00.000Z'));
   const d = async (eventId: string): Promise<ProcessedEvent> => ingress.accept({schema_version: EVENT_SCHEMA,
     event_id: eventId, device_id: 'mac', device_type: 'mac', captured_at: '2026-10-01T00:00:00.000Z',
@@ -290,7 +295,7 @@ test('cancel request keeps session barrier until authoritative terminal status; 
   await until(async () => (await a.getAsync('owner', 'session', second.processed_event_id))?.state === 'failed');
 });
 
-test('unknown attempt beyond native retention cannot issue another create or release barrier', async t => {
+test('unknown attempt beyond native retention cannot issue another create and releases session barrier', async t => {
   let now = Date.now(); t.mock.method(Date, 'now', () => now);
   const f = await fixture(t, {native_idempotency_retention_ms: 1}); let a = f.admission();
   const first = await f.d('expired-key'); const next = await f.d('next'); f.native.lost = true;
@@ -298,18 +303,18 @@ test('unknown attempt beyond native retention cannot issue another create or rel
   await until(() => a.get('owner', 'session', first.processed_event_id)?.state === 'reconcile_required');
   now += 2;
   await a.close(); a = f.admission();
-  await a.admit(next, 'session', 'skill'); await a.reconcile('owner', 'session', first.processed_event_id);
-  await until(() => a.get('owner', 'session', first.processed_event_id)?.retry_reason === 'uncertain_retention_expired');
-  assert.equal(f.native.creates, 1); assert.equal(f.native.logicalRuns, 1);
-  assert.equal((await a.getAsync('owner', 'session', first.processed_event_id))?.state, 'reconcile_required');
-  assert.equal(a.get('owner', 'session', next.processed_event_id)?.state, 'pending');
+  await a.admit(next, 'session', 'skill');
+  await until(async () => (await a.readOnly('owner', 'session', first.processed_event_id))?.state === 'expired');
+  await until(() => a.get('owner', 'session', next.processed_event_id)?.state === 'running');
+  assert.equal((await a.readOnly('owner', 'session', first.processed_event_id))?.retry_reason, 'uncertain_retention_expired');
+  assert.equal(f.native.creates, 2); assert.equal(f.native.logicalRuns, 2);
 });
 
 test('recovery over capacity sets the extra record aside and still refuses new work explicitly', async t => {
   const f = await fixture(t); const a = f.admission(); const first = await f.d('old-one'); const second = await f.d('old-two');
   await a.admit(first, 's1', 'skill'); await a.admit(second, 's2', 'skill');
   await until(() => f.native.logicalRuns === 2); await a.close();
-  const smaller = f.track(new RunAdmission(f.storage, f.native, {...policy, max_pending_events: 1})); t.after(() => smaller.close());
+  const smaller = f.track(new RunAdmission(f.storage, f.native, {...policy, max_pending_events: 1})); scope(t).defer(() => smaller.close());
   await assert.rejects(smaller.admit(await f.d('new'), 's3', 'skill'), /ADMISSION_CAPACITY_EXCEEDED/);
   assert.equal(f.native.logicalRuns, 2);
 });
@@ -417,7 +422,7 @@ test('terminal sealing releases the execution lane while ordered output delivery
   } finally {output.release(); await a.close();}
 });
 
-test('terminal seals for one session stay ordered across execution lanes', {timeout: 60000}, async t => {
+test('terminal seals for one session stay ordered across execution lanes', {timeout: 2 * TEST_HANG_TIMEOUT_MS}, async t => {
   const f=await fixture(t),a=f.admission(),first=await f.d('seal-order-first'),voice=await f.d('seal-order-guest');
   const second:ProcessedEvent={...voice,media_type:'app_event',origin:'device_observation',user_identity:'unknown',
     processing:{...voice.processing,path_id:'direct_app'},
@@ -550,7 +555,7 @@ const retry = {max_attempts: 3, initial_backoff_ms: 10, max_backoff_ms: 30};
 async function httpFixture(t: test.TestContext, handler: (req: IncomingMessage, res: ServerResponse) => void, maximumBytes = 8192) {
   const server = createServer(handler);
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(async () => {server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve()));});
+  scope(t).defer(async () => {server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve()));});
   return new HermesClient(`http://127.0.0.1:${(server.address() as {port: number}).port}`, 'x'.repeat(24), 3000, maximumBytes, '/fixture');
 }
 function refusal(res: ServerResponse, code = 'gateway_draining', status = 503, retryAfter = '0') {
@@ -612,7 +617,7 @@ test('HTTP BUSY then success preserves exact D body/key, duplicate submits do no
       });
     } else {res.writeHead(200, {'Content-Type': 'application/json'});res.end(JSON.stringify({schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:'/fixture',run_id:'http-run',session_id:'transcript',conversation_session_id:acceptedSession,status:'running'}));}
   });
-  const a = f.track(new RunAdmission(f.storage, client, {...policy,native_retry:retry})); t.after(() => a.close());
+  const a = f.track(new RunAdmission(f.storage, client, {...policy,native_retry:retry})); scope(t).defer(() => a.close());
   await a.admit(d,'session','skill');
   await until(() => a.get('owner','session',d.processed_event_id)?.state === 'retryable');
   await Promise.all(Array.from({length:20}, () => a.admit(d,'session','skill')));
@@ -629,7 +634,7 @@ for (const constraint of ['attempts','deadline','retention'] as const) test(`kno
   // Deadline/retention use a higher count so the time budget is the first exhausted constraint.
   const p = {...policy,...settings,native_retry:{...retry,initial_backoff_ms:500,max_backoff_ms:500,max_attempts: constraint==='attempts'?1:3}};
   const d=await f.d(`bound-${constraint}`); f.native.busy=100;
-  let a=f.track(new RunAdmission(f.storage,f.native,p)); t.after(()=>a.close());
+  let a=f.track(new RunAdmission(f.storage,f.native,p)); scope(t).defer(()=>a.close());
   (a as unknown as {pause(ms:number):Promise<void>}).pause=async ms=>{now+=ms;};
   await a.admit(d,'session','skill');
   const reason=constraint==='attempts'?'attempts_exhausted':constraint==='deadline'?'deadline_exhausted':'retention_exhausted';
@@ -675,19 +680,23 @@ test('earlier unknown acceptance remains unknown after draining refusal on recon
     f.native.lost=true;await a.admit(d,'session','skill');await retryWake.entered;
     assert.equal(a.get('owner','session',d.processed_event_id)?.state,'reconcile_required');
     assert.equal(f.native.creates,1);assert.equal(f.native.logicalRuns,1);
+    const originalCreate=f.native.create.bind(f.native);
     f.native.create=async()=>{f.native.creates++;throw new NativeNotAcceptedError('gateway_draining');};
     await a.reconcile('owner','session',d.processed_event_id);retryWake.release();
     await until(()=>a.get('owner','session',d.processed_event_id)?.retry_reason==='prior_acceptance_unknown');
-    clock+=350;await a.close();await preserve(f,'prior-unknown-draining');a=f.admission();
-    await a.admit(next,'session','skill');assert.equal((await a.getAsync('owner','session',d.processed_event_id))?.state,'reconcile_required');
-    assert.ok(f.native.creates<=retry.max_attempts+1,'explicit reconciliation may add one serialized same-key replay; the deadline may stop retries earlier');assert.equal(f.native.logicalRuns,1);assert.equal(a.get('owner','session',next.processed_event_id)?.state,'pending');
+    clock+=350;await a.close();await preserve(f,'prior-unknown-draining');f.native.create=originalCreate;a=f.admission();
+    await a.admit(next,'session','skill');
+    await until(async()=>(await a.readOnly('owner','session',d.processed_event_id))?.state==='expired');
+    assert.equal((await a.readOnly('owner','session',d.processed_event_id))?.retry_reason,'uncertain_deadline_exhausted');
+    await until(()=>a.get('owner','session',next.processed_event_id)?.state==='running');
+    assert.ok(f.native.creates<=retry.max_attempts+2,'expired uncertain record finishes without replaying and unblocks next');assert.equal(f.native.logicalRuns,2);
   } finally {retryWake.release();await a.close();}
 });
 
-test('close immediately wakes Retry-After sleep; restart uses last complete refusal receipt', {timeout:60000},async t=>{
+test('close immediately wakes Retry-After sleep; restart uses last complete refusal receipt', {timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
   t.mock.timers.enable({apis:['Date','setTimeout'],now:Date.now()});
   const f=await fixture(t);const d=await f.d('sleep-close');const client=await httpFixture(t,(_req,res)=>refusal(res,'gateway_draining',503,'1'));
-  const p={...policy,native_retry:retry};let a=f.track(new RunAdmission(f.storage,client,p));t.after(()=>a.close());await a.admit(d,'session','skill');
+  const p={...policy,native_retry:retry};let a=f.track(new RunAdmission(f.storage,client,p));scope(t).defer(()=>a.close());await a.admit(d,'session','skill');
   await until(()=>a.get('owner','session',d.processed_event_id)?.state==='retryable');await a.close();
   await preserve(f,'close-retry-sleep');const native=new FakeNative();a=f.track(new RunAdmission(f.storage,native,p));await a.getAsync('owner','session',d.processed_event_id);
   assert.equal(native.creates,0);t.mock.timers.tick(1000);await until(()=>{t.mock.timers.tick(0);return native.creates===1;});assert.equal(native.logicalRuns,1);
@@ -698,7 +707,7 @@ test('close aborts actual in-flight HTTP create, joins request, persists unknown
   const client=await httpFixture(t,(req,_res)=>{received=true;req.socket.on('close',()=>{disconnected=true;});});
   const d=await f.d('abort-http');const a=f.track(new RunAdmission(f.storage,client,{...policy,native_retry:retry}));await a.admit(d,'session','skill');
   await until(()=>received);await a.close();await until(()=>disconnected);
-  const restarted=f.track(new RunAdmission(f.storage,new FakeNative(),{...policy,native_retry:retry}));t.after(()=>restarted.close());
+  const restarted=f.track(new RunAdmission(f.storage,new FakeNative(),{...policy,native_retry:retry}));scope(t).defer(()=>restarted.close());
   assert.equal((await restarted.getAsync('owner','session',d.processed_event_id))?.state,'reconcile_required');
   await preserve(f,'close-aborted-http');
 });
@@ -834,7 +843,7 @@ for (const boundary of ['deadline','retention','backoff'] as const) test(`retry 
  (a as unknown as {pause(ms:number):Promise<void>}).pause=async(ms)=>{clock+=wakes.length===0?Math.max(0,ms-1):ms;wakes.push(clock);};
  const settled=Promise.withResolvers<void>(),publish=f.storage.publish.bind(f.storage);
  f.storage.publish=async(space,key,bytes)=>{const saved=await publish(space,key,bytes);if(space===(boundary==='backoff'?'run-bindings':'run-terminals'))settled.resolve();return saved;};
- const abort=()=>settled.reject(new Error('eligibility watchdog'));t.signal.addEventListener('abort',abort,{once:true});t.after(()=>t.signal.removeEventListener('abort',abort));
+ const abort=()=>settled.reject(new Error('eligibility watchdog'));t.signal.addEventListener('abort',abort,{once:true});scope(t).defer(()=>t.signal.removeEventListener('abort',abort));
  f.beforeCleanup(async()=>{await preserve(f,`early-${boundary}`);const root=process.env.PAIOS_ADMISSION_EVIDENCE_ROOT;
    if(root)await fs.writeFile(join(root,`early-${boundary}`,'timestamps.json'),JSON.stringify({clock,wakes,calls},null,2));});
  f.native.busy=boundary==='backoff'?1:100;const d=await f.d(`early-${boundary}`);await a.admit(d,'session','skill');await settled.promise;
@@ -847,7 +856,7 @@ for (const boundary of ['deadline','retention','backoff'] as const) test(`retry 
 });
 
 for(const boundary of ['first-deadline','known-retention','prior-unknown-deadline','unsent-terminal-crash','unsent-receipt-crash'] as const)
-test(`slow durable preparation ${boundary} records local unsent without fabricating native refusal`,{timeout:60000},async t=>{
+test(`slow durable preparation ${boundary} records local unsent without fabricating native refusal`,{timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
  const f=await fixture(t);const realNow=Date.now.bind(Date);let clock=realNow();t.mock.method(Date,'now',()=>clock);
  const p={...policy,max_event_age_ms:1000,native_idempotency_retention_ms:boundary==='known-retention'?300:10000,
    native_retry:{max_attempts:3,initial_backoff_ms:10,max_backoff_ms:10}};
@@ -864,7 +873,7 @@ test(`slow durable preparation ${boundary} records local unsent without fabricat
  };
  const done=Promise.withResolvers<void>();const ownerPublish=f.storage.publish.bind(f.storage);
  f.storage.publish=async(...args)=>{try {const saved=await ownerPublish(...args);if(args[0]==='run-terminals')done.resolve();return saved;}catch(error){done.resolve();throw error;}};
- const abort=()=>{release.resolve();done.reject(new Error('slow preparation watchdog'));};t.signal.addEventListener('abort',abort,{once:true});t.after(()=>t.signal.removeEventListener('abort',abort));
+ const abort=()=>{release.resolve();done.reject(new Error('slow preparation watchdog'));};t.signal.addEventListener('abort',abort,{once:true});scope(t).defer(()=>t.signal.removeEventListener('abort',abort));
  f.beforeCleanup(async()=>{release.resolve();await preserve(f,`slow-${boundary}`);const root=process.env.PAIOS_ADMISSION_EVIDENCE_ROOT;
    if(root)await fs.writeFile(join(root,`slow-${boundary}`,'timestamps.json'),JSON.stringify({clock,calls,prepares,crashed},null,2));});
  if(boundary==='known-retention')f.native.busy=1;
@@ -872,7 +881,7 @@ test(`slow durable preparation ${boundary} records local unsent without fabricat
  const initial=await a.admit(d,'session','skill');
  if(boundary==='prior-unknown-deadline') {await until(()=>a.get('owner','session',d.processed_event_id)?.state==='reconcile_required');await a.reconcile('owner','session',d.processed_event_id);}
  await entered.promise;clock=boundary==='known-retention'?initial.created_at_ms+301:initial.deadline_ms+1;release.resolve();
- if(boundary==='prior-unknown-deadline')await until(()=>['prior_acceptance_unknown','uncertain_deadline_exhausted'].includes(a.get('owner','session',d.processed_event_id)?.retry_reason??''));else await done.promise;
+ if(boundary==='prior-unknown-deadline')await until(async()=>(await a.readOnly('owner','session',d.processed_event_id))?.state==='expired');else await done.promise;
  await a.close();f.storage.publish=publish;
  assert.equal(calls.length,second?1:0,'a prepared marker crossing the boundary must not send');
  const results=await f.storage.list('run-attempt-results');const raw=await Promise.all(results.map(async key=>JSON.parse(new TextDecoder().decode(await f.storage.read('run-attempt-results',key)))));
@@ -881,11 +890,16 @@ test(`slow durable preparation ${boundary} records local unsent without fabricat
  else {assert.equal(unsent?.local_unsent_reason,boundary==='known-retention'?'retention_exhausted':'deadline_exhausted');assert.equal(unsent?.code,undefined);assert.equal(unsent?.retry_after_ms,undefined);}
  const restoredTerminal=Promise.withResolvers<void>();
  if(boundary==='unsent-terminal-crash')f.storage.publish=async(...args)=>{const saved=await publish(...args);if(args[0]==='run-terminals')restoredTerminal.resolve();return saved;};
- a=f.track(new RunAdmission(f.storage,f.native,p));const restored=await a.getAsync('owner','session',d.processed_event_id);
+ a=f.track(new RunAdmission(f.storage,f.native,p));await a.getAsync('owner','session',d.processed_event_id);
  if(boundary==='unsent-terminal-crash')await restoredTerminal.promise;
+ await until(async()=>(await a.readOnly('owner','session',d.processed_event_id))?.state==='expired');
+ const terminal=await a.readOnly('owner','session',d.processed_event_id);assert.equal(terminal?.state,'expired');assert.equal(terminal?.run_id,undefined);
  if(boundary==='prior-unknown-deadline'||boundary==='unsent-receipt-crash') {
-   assert.equal(restored?.state,'reconcile_required');await a.admit(next,'session','skill');assert.equal(a.get('owner','session',next.processed_event_id)?.state,'pending');assert.equal(calls.length,second?1:0);
- } else {const terminal=await a.readOnly('owner','session',d.processed_event_id);assert.equal(terminal?.state,'expired');assert.equal(terminal?.run_id,undefined);}
+   assert.equal(terminal?.retry_reason,'uncertain_deadline_exhausted');
+   await a.admit(next,'session','skill');
+   await until(()=>a.get('owner','session',next.processed_event_id)?.state==='running');
+   assert.equal(calls.length,second?2:1);
+ }
  await a.close();
 });
 
@@ -901,7 +915,7 @@ test('disabled automatic retry manual reconciliation obeys actual HTTP Retry-Aft
  const rejected=Promise.withResolvers<void>(),bound=Promise.withResolvers<void>();const publish=f.storage.publish.bind(f.storage);
  f.storage.publish=async(...args)=>{const saved=await publish(...args);if(args[0]==='run-attempt-results')rejected.resolve();if(args[0]==='run-bindings')bound.resolve();return saved;};
  const abort=()=>{rejected.reject(new Error('manual HTTP refusal watchdog'));bound.reject(new Error('manual HTTP binding watchdog'));};
- t.signal.addEventListener('abort',abort,{once:true});t.after(()=>t.signal.removeEventListener('abort',abort));
+ t.signal.addEventListener('abort',abort,{once:true});scope(t).defer(()=>t.signal.removeEventListener('abort',abort));
  const wakes:number[]=[];
  f.beforeCleanup(async()=>{await preserve(f,'disabled-manual-http');const root=process.env.PAIOS_ADMISSION_EVIDENCE_ROOT;
    if(root)await fs.writeFile(join(root,'disabled-manual-http','timestamps.json'),JSON.stringify({clock,wakes,requests,posts},null,2));});
@@ -968,4 +982,288 @@ test('native binding order follows original explicit priority, survives lost res
   const legacy=JSON.parse(await fs.readFile(join(f.path,'run-bindings',key),'utf8'));delete legacy.run_order;
   await fs.writeFile(join(f.path,'run-bindings',key),JSON.stringify(legacy));a=f.admission();await a.recover();
   assert.equal(a.get('owner','session',lost.processed_event_id)?.run_order,undefined,'legacy binding cannot claim a guessed order');
+});
+
+test('Step A dual-writes canonical run:<key> across admission/binding/release/terminal and reads work_records when legacy dirs are cleared',async t=>{
+  const f=await fixture(t);
+  const journal=new ActivityJournal({directory:join(f.path,'activity-journal'),storage:f.storage});
+  scope(t).defer(()=>journal.close());
+  const a=f.admission();a.setWorkRecords(async()=>journal.work);
+  const d=await f.d('wave5-lifecycle');
+  const key=digest({principal_id:'owner',session_id:'session',processed_event_id:d.processed_event_id});
+  const baseStatus=f.native.status.bind(f.native);let delegated=false;
+  f.native.status=async runId=>{
+    const r=await baseStatus(runId);
+    if(!delegated&&r.status==='running'){delegated=true;return {...r,turn_exit_reason:'delegation_waiting'};}
+    return r;
+  };
+  await a.admit(d,'session','skill');
+  await until(()=>a.get('owner','session',d.processed_event_id)?.conversation_released===true);
+  const runId=a.get('owner','session',d.processed_event_id)!.run_id!;
+  f.native.finish(runId,'completed');
+  await until(async()=>(await a.readOnly('owner','session',d.processed_event_id))?.state==='completed');
+  // Dual-write: both legacy POSIX dirs and single canonical run:<key> row exist.
+  for(const dir of ['admissions','run-bindings','run-conversation-releases','run-terminals'])
+    assert.ok((await f.storage.list(dir)).includes(key),`${dir} must stay dual-written`);
+  const row=journal.work.get('owner',runWorkId(key));
+  assert.equal(row?.kind,'run');assert.equal(row?.run_id,runId);assert.equal(row?.conversation_released,true);
+  assert.equal(row?.terminal_status,'completed');assert.equal(row?.terminal_native,undefined);assert.equal(journal.work.terminalNative('owner',runWorkId(key))?.run_id,runId);
+  assert.equal(journal.work.listByKindAll('run').length,1);
+  // Clear legacy dirs and verify work_records-first reads stay intact across a fresh RunAdmission.
+  await a.close();
+  for(const dir of ['admissions','run-bindings','run-conversation-releases','run-terminals'])
+    await fs.rm(join(f.path,dir,key));
+  const b=f.admission();b.setWorkRecords(async()=>journal.work);
+  const restored=await b.readOnly('owner','session',d.processed_event_id);
+  assert.equal(restored?.state,'completed');assert.equal(restored?.run_id,runId);assert.equal(restored?.conversation_released,true);
+  assert.equal((await b.readTerminal('owner','session',d.processed_event_id))?.run_id,runId);
+  assert.equal((await b.getNativeBinding('owner','session',d.processed_event_id))?.requested_session_id,'session');
+  await f.storage.publish('processed-events',digest({principal_id:'owner',processed_event_id:d.processed_event_id}),Buffer.from(canonical(d)));
+  assert.equal((await b.hookEntry(key))?.record.run_id,runId);
+  assert.equal((await b.modelUsageSource(runId,'session'))?.record.run_id,runId);
+  assert.deepEqual((await b.taskTargets('owner',runId)).map(row=>row.run_id),[runId]);
+});
+
+test('Wave 6 Step A: RunAdmission folds 11 hook kinds onto canonical run:<key> and workerWorkId without overwriting Wave 5 fields',async t=>{
+  const f=await fixture(t);
+  const journal=new ActivityJournal({directory:join(f.path,'activity-journal'),storage:f.storage});
+  scope(t).defer(()=>journal.close());
+  const a=f.admission();a.setWorkRecords(async()=>journal.work);
+  const d=await f.d('wave6-admission-hooks');
+  const key=digest({principal_id:'owner',session_id:'session',processed_event_id:d.processed_event_id});
+  await a.admit(d,'session','skill');
+  await until(()=>a.get('owner','session',d.processed_event_id)?.state==='running');
+  const entry=(await a.hookEntry(key))!,runId=entry.record.run_id!,input=await nativeRunInput(d,f.storage);
+  await a.observeHook({hook:'pre_llm_call',payload:{session_id:'session',turn_id:'turn-1',task_id:'root',input_sha256:sha256(input.input)}});
+  await a.observeHook({hook:'subagent_start',payload:{parent_session_id:'session',parent_turn_id:'turn-1',parent_subagent_id:'',
+    child_session_id:'child-sess-1',child_subagent_id:'child-1'}});
+  await a.observeNativeChildren(entry,[{event:'subagent.start',run_id:runId,subagent_id:'child-1',child_session_id:'child-sess-1',timestamp:1700000000}]);
+  await a.recordNativeStop({session_id:'session',turn_id:'turn-1',task_id:'root'},{action:'stop',subagent_id:'child-1'});
+  await a.observeNativeChildren(entry,[{event:'subagent.complete',run_id:runId,subagent_id:'child-1',status:'completed',timestamp:1700000005}]);
+  const rel=(await a.childRelations('owner',[d.raw_ref]))[0]!;
+  await a.recordChildArchive(rel,{status:'archived',raw_ref:rel.raw_ref,archive_revision:'rev-w6',payload_sha256:'sha-w6'});
+  f.native.finish(runId,'completed');
+  await until(async()=>(await a.childRelations('owner',[d.raw_ref]))[0]?.root_terminal===true);
+
+  // Wave 6 Step B: protocol hook records persist in admission-hooks while all 11 folded ownership kinds write only to work_records.
+  const hookRows=await Promise.all((await f.storage.list('admission-hooks')).map(async k=>JSON.parse(Buffer.from(await f.storage.read('admission-hooks',k)).toString()) as {kind:string}));
+  assert.ok(hookRows.length>0);
+  const foldedSet=new Set(['root','root_run','root_terminal','child','child_archive','stop_intent','stop','completion','native_completion','completion_end','interrupt_end']);
+  assert.deepEqual(hookRows.filter(r=>foldedSet.has(r.kind)),[]);
+  const runRow=journal.work.get('owner',runWorkId(key))!;
+  assert.equal(runRow.run_id,runId);assert.equal(runRow.terminal_status,'completed');
+  assert.ok(runRow.seal_order!==undefined);assert.equal(runRow.terminal_native,undefined);assert.equal(journal.work.terminalNative('owner',runWorkId(key))?.run_id,runId);
+  assert.equal(runRow.hook_profile,'/fixture');assert.equal(runRow.child_root?.processed_event_id,d.processed_event_id);
+  assert.equal(runRow.hook_root_run_id,runId);assert.equal(runRow.hook_root_terminal,'completed');
+  const workerRow=journal.work.get('owner',workerWorkId('owner',d.processed_event_id,'child-1'))!;
+  assert.equal(workerRow.parent_work_id,runWorkId(key));assert.equal(workerRow.session_id,'session');
+  assert.equal(workerRow.native_child_id,undefined);assert.equal(workerRow.child_session_id,'child-sess-1');
+  assert.equal(workerRow.started_at,'2023-11-14T22:13:20.000Z');assert.equal(workerRow.ended_at,'2023-11-14T22:13:25.000Z');
+  assert.equal(workerRow.worker_state,'terminal');assert.equal(workerRow.child_archive?.status,'archived');
+  assert.ok(workerRow.stop_requested_ref?.startsWith('admission-hooks:'));assert.ok(workerRow.end_ref?.startsWith('admission-hooks:'));
+
+  // Standalone RunAdmission without setWorkRecords reads folded stop_intent via read-only WorkRecords snapshot.
+  const standalone=f.admission();
+  try{assert.equal(await standalone.nativeStopRequested(entry,'child-sess-1','child-1'),true);}
+  finally{await standalone.close();}
+
+  // Delete legacy admission-hooks files and verify restart recovers consistently from work_records.
+  await a.close();
+  for(const file of await f.storage.list('admission-hooks'))await fs.rm(join(f.path,'admission-hooks',file));
+  const b=f.admission();b.setWorkRecords(async()=>journal.work);
+  const restoredRel=(await b.childRelations('owner',[d.raw_ref]))[0]!;
+  assert.equal(restoredRel.child_id,'child-1');assert.equal(restoredRel.root_run_id,runId);
+  assert.equal(restoredRel.root_terminal,true);assert.equal(restoredRel.archive?.status,'archived');
+  assert.equal(restoredRel.started_at,'2023-11-14T22:13:20.000Z');assert.equal(restoredRel.ended_at,'2023-11-14T22:13:25.000Z');
+  assert.deepEqual(await b.pendingChildren(),[]);
+  assert.equal(await b.nativeStopRequested(entry,'child-sess-1','child-1'),true);
+  assert.equal(await b.nativeChildStopped('owner','session',d.processed_event_id,'child-1'),true);
+  assert.equal((await b.readOnly('owner','session',d.processed_event_id))?.state,'completed');
+  assert.equal((await b.readTerminal('owner','session',d.processed_event_id))?.run_id,runId);
+});
+
+test('P0-1: failed recordSpawn does not leak delegate slot and unobserved orphan/terminal slots are evicted safely',async t=>{
+  const f=await fixture(t),a=f.admission();
+  const d1=await f.d('pool-owner-1'),d2=await f.d('pool-owner-2');
+  await a.admit(d1,'session-1','skill');await a.admit(d2,'session-2','skill');
+  await until(()=>Boolean(a.get('owner','session-1',d1.processed_event_id)?.run_id&&a.get('owner','session-2',d2.processed_event_id)?.run_id));
+  const e1=a.find(a.get('owner','session-1',d1.processed_event_id)!.run_id!)!,e2=a.find(a.get('owner','session-2',d2.processed_event_id)!.run_id!)!;
+  const poolSnapshot={capacity:1,active:[] as string[],observed_at_ns:process.hrtime.bigint().toString()};
+  // Unbound turn causes recordSpawn to fail with 403; slot must NOT be leaked into delegate-pool.
+  await assert.rejects(a.admitNativeDelegate(e1,{session_id:'session-1',turn_id:'unbound',task_id:'root',tool_call_id:'bad-call',args:{goal:'x'},delegate_pool:poolSnapshot},1,'default'),/CAPABILITY_RUN_BINDING_REQUIRED/);
+  // Seed a stale unobserved slot belonging to a missing owner; delegateOffers and admitNativeDelegate must evict it without 403.
+  const orphanSlot={call:'orphan-call',native_call:{session_id:'gone',turn_id:'t',task_id:'root',tool_call_id:'tc'},count:1,owner:digest(['missing-owner']),profile:'default',session:'gone'};
+  await f.storage.replace('delegate-pool',digest('native-delegate-pool'),Buffer.from(canonical({active:[],released:[],slots:[orphanSlot],queue:[]})));
+  assert.deepEqual(await a.delegateOffers([]),[]);
+  // Re-seed orphan slot and verify admitNativeDelegate also evicts it and allows a valid bound call.
+  await f.storage.replace('delegate-pool',digest('native-delegate-pool'),Buffer.from(canonical({active:[],released:[],slots:[orphanSlot],queue:[]})));
+  await a.observeHook({hook:'pre_llm_call',payload:{session_id:'session-2',turn_id:'turn-2',task_id:'root',input_sha256:sha256((await nativeRunInput(d2,f.storage)).input)}});
+  const call2={session_id:'session-2',turn_id:'turn-2',task_id:'root',tool_call_id:'good-call',args:{goal:'y'},delegate_pool:{...poolSnapshot,observed_at_ns:process.hrtime.bigint().toString()}};
+  assert.deepEqual(await a.admitNativeDelegate(e2,call2,1,'default'),{action:'allow'});
+  // Non-dispatched failure observation (status:'timeout' without .error) must release the slot immediately.
+  await a.observeNativeSpawn({...call2,status:'timeout',result:{}},e2.native_binding);
+  const saved=JSON.parse(Buffer.from(await f.storage.read('delegate-pool',digest('native-delegate-pool'))).toString());
+  assert.deepEqual(saved.slots,[]);
+});
+
+test('P0-4: pre-attempt error finishes failed and cancel releases expired reconcile_required barrier',async t=>{
+  let now=Date.now();t.mock.method(Date,'now',()=>now);
+  const f=await fixture(t,{max_event_age_ms:500,native_idempotency_retention_ms:100}),a=f.admission();
+  // Pre-attempt deterministic error (missing confirmed processed-event for owner_confirmation) must finish failed and unblock next.
+  const badConfirm=await f.ingress.accept({schema_version:EVENT_SCHEMA,event_id:'bad-confirm',device_id:'mac',device_type:'mac',
+    captured_at:'2026-10-01T00:00:00.000Z',source:{channel:'formal'},media_type:'app_event',mime:'application/json',representation:'uploaded_original',
+    payload:Buffer.from(canonical({kind:'voice_confirmation',confirms_processed_event_id:'d:'+'0'.repeat(64)}))},
+    {principal_id:'owner',device_id:'mac',device_type:'mac',consent_ref:'consent',channel:'formal',submission:'owner_confirmation'});
+  const afterBad=await f.d('after-bad');
+  await a.admit(badConfirm,'session-pre','skill');await a.admit(afterBad,'session-pre','skill');
+  await until(async()=>(await a.readOnly('owner','session-pre',badConfirm.processed_event_id))?.state==='failed');
+  await until(()=>a.get('owner','session-pre',afterBad.processed_event_id)?.state==='running');
+  // Expired uncertain reconcile_required cancelled via cancel() finishes cancelled and unblocks next.
+  f.native.lost=true;const stuck=await f.d('stuck-cancel'),queued=await f.d('queued-after-cancel');
+  await a.admit(stuck,'session-can','skill');
+  await until(()=>a.get('owner','session-can',stuck.processed_event_id)?.state==='reconcile_required');
+  await a.admit(queued,'session-can','skill');
+  now+=150;
+  const receipt=await a.cancel('owner','session-can',stuck.processed_event_id);
+  assert.equal(receipt.status,'cancelled');
+  await until(()=>a.get('owner','session-can',queued.processed_event_id)?.state==='running');
+});
+
+test('audit P0-2: failed rootEnded hook write still releases session barrier and pumps next request while preserving worker recovery',async t=>{
+  const f=await fixture(t),a=f.admission(),errors:unknown[]=[];
+  a.setEventOwner(()=>{},error=>errors.push(error));
+  a.setWorkerOwner(async()=>{});
+  const d1=await f.d('hook-fail-1'),d2=await f.d('hook-fail-2');
+  await a.admit(d1,'session-hook-fail','skill');await a.admit(d2,'session-hook-fail','skill');
+  await until(()=>a.get('owner','session-hook-fail',d1.processed_event_id)?.state==='running');
+  const runId=a.get('owner','session-hook-fail',d1.processed_event_id)!.run_id!;
+  const input=await nativeRunInput(d1,f.storage);
+  await a.observeHook({hook:'pre_llm_call',payload:{session_id:'session-hook-fail',turn_id:'turn-hf',task_id:'root',input_sha256:sha256(input.input)}});
+  await a.observeHook({hook:'subagent_start',payload:{parent_session_id:'session-hook-fail',parent_turn_id:'turn-hf',
+    parent_subagent_id:'',child_session_id:'child-hf',child_subagent_id:'child-1'}});
+  await a.recoverWorkers();
+  const origRootEnded=AdmissionHooks.prototype.rootEnded;let failOnce=true;
+  t.mock.method(AdmissionHooks.prototype,'rootEnded',function(this:AdmissionHooks,...args:Parameters<typeof origRootEnded>){
+    if(failOnce){failOnce=false;return Promise.reject(new Error('SYNTHETIC_ROOT_ENDED_FAILED'));}
+    return origRootEnded.apply(this,args);
+  });
+  f.native.finish(runId,'completed');
+  await until(()=>a.get('owner','session-hook-fail',d2.processed_event_id)?.state==='running');
+  assert.equal((await a.readOnly('owner','session-hook-fail',d1.processed_event_id))?.state,'completed');
+  assert.ok(errors.some(error=>/SYNTHETIC_ROOT_ENDED_FAILED/.test(String(error))));
+  assert.equal((await a.childRelations('owner',[d1.raw_ref]))[0]?.root_terminal,false);
+  await a.recoverWorkers();
+  assert.equal((await a.childRelations('owner',[d1.raw_ref]))[0]?.root_terminal,true);
+});
+
+test('PLAN-0207: RunAdmission hot queries avoid listByKindAll/list scans and read each run row at most once per hookEntry/loadRecord',async t=>{
+  const f=await fixture(t);
+  const journal=new ActivityJournal({directory:join(f.path,'activity-journal'),storage:f.storage});
+  scope(t).defer(()=>journal.close());
+  const a=f.admission();a.setWorkRecords(async()=>journal.work);
+  const d1=await f.d('plan0207-1'),d2=await f.d('plan0207-2');
+  const k1=digest({principal_id:'owner',session_id:'sess-1',processed_event_id:d1.processed_event_id});
+  const k2=digest({principal_id:'owner',session_id:'sess-2',processed_event_id:d2.processed_event_id});
+  await a.admit(d1,'sess-1','skill');
+  await until(()=>a.get('owner','sess-1',d1.processed_event_id)?.state==='running');
+  const r1=a.get('owner','sess-1',d1.processed_event_id)!.run_id!;
+  f.native.finish(r1,'completed');
+  await until(async()=>(await a.readOnly('owner','sess-1',d1.processed_event_id))?.state==='completed');
+  await a.admit(d2,'sess-2','skill');
+  await until(()=>a.get('owner','sess-2',d2.processed_event_id)?.state==='running');
+  const r2=a.get('owner','sess-2',d2.processed_event_id)!.run_id!;
+  const input2=await nativeRunInput(d2,f.storage);
+  await a.observeHook({hook:'pre_llm_call',payload:{session_id:'sess-2',turn_id:'t2',task_id:'root',input_sha256:sha256(input2.input)}});
+  await a.observeHook({hook:'subagent_start',payload:{parent_session_id:'sess-2',parent_turn_id:'t2',parent_subagent_id:'',child_session_id:'cs-2',child_subagent_id:'c2'}});
+  await a.close();
+  // Seed extra historical big runs directly in work_records to simulate production scale.
+  for(let i=0;i<20;i++)journal.work.put({principal_id:'owner',job_id:runWorkId(`hist-${i}`),kind:'run',origin_processed_event_id:`pe-h-${i}`,
+    session_id:`s-h-${i}`,payload_sha256:`sha-h-${i}`,run_id:`run-h-${i}`,terminal_status:'completed',
+    native_binding:{profile:'default',profile_home:'/fixture',requested_session_id:`s-h-${i}`,scope:'owner',instructions:'skill',grant_toolsets:[]},
+    terminal_native:{run_id:`run-h-${i}`,status:'completed',session_id:`s-h-${i}`,output:'z'.repeat(16384)}});
+  const b=f.admission();b.setWorkRecords(async()=>journal.work);
+  await f.storage.publish('processed-events',digest({principal_id:'owner',processed_event_id:d1.processed_event_id}),Buffer.from(canonical(d1)));
+  await f.storage.publish('processed-events',digest({principal_id:'owner',processed_event_id:d2.processed_event_id}),Buffer.from(canonical(d2)));
+  // Guard: zero full-table listByKindAll or full-principal list scans across all hot paths.
+  t.mock.method(journal.work,'listByKindAll',()=>{throw new Error('UNEXPECTED_LIST_BY_KIND_ALL');});
+  t.mock.method(journal.work,'list',()=>{throw new Error('UNEXPECTED_WORK_LIST');});
+  let getByWorkIdCount=0,terminalNativeCount=0;
+  const origGetByWorkId=journal.work.getByWorkId.bind(journal.work);
+  const origTerminalNative=journal.work.terminalNative.bind(journal.work);
+  t.mock.method(journal.work,'getByWorkId',(workId:string)=>{getByWorkIdCount++;return origGetByWorkId(workId);});
+  t.mock.method(journal.work,'terminalNative',(principal:string,workId:string,alreadyReadHot?:boolean)=>{
+    terminalNativeCount++;return origTerminalNative(principal,workId,alreadyReadHot);});
+
+  assert.ok((await b.listRunKeys('run-bindings')).includes(k1));
+  assert.deepEqual(await b.pendingTreeStops(),[]);
+  await b.nativeCompletions();
+  getByWorkIdCount=0;terminalNativeCount=0;
+  const h1=await b.hookEntry(k1);
+  assert.equal(h1?.record.run_id,r1);
+  assert.equal(getByWorkIdCount,1,'hookEntry must read the canonical run row once instead of 6 times');
+  assert.equal((await b.readOnly('owner','sess-1',d1.processed_event_id))?.state,'completed');
+  assert.equal(terminalNativeCount,0,'hot hookEntry and readOnly paths must never query work_record_payloads');
+  assert.equal((await b.modelUsageSource(r1,'sess-1'))?.record.run_id,r1);
+  assert.equal(terminalNativeCount,1,'modelUsageSource lazily loads terminal_native once via shared slot');
+  assert.equal((await b.readTerminal('owner','sess-1',d1.processed_event_id))?.run_id,r1);
+  assert.deepEqual((await b.taskTargets('owner',r1)).map(row=>row.run_id),[r1]);
+  getByWorkIdCount=0;
+  const liveTargets=await b.taskTargets('owner');
+  assert.deepEqual(liveTargets.map(row=>row.run_id),[r2]);
+  assert.ok(getByWorkIdCount<=2,`taskTargets without runId must not touch historical terminal runs: reads=${getByWorkIdCount}`);
+  const summaries=await b.listRunBindingSummaries();
+  assert.ok(summaries.some(s=>s.key===k1&&s.run_id===r1));
+  assert.ok(summaries.some(s=>s.key==='hist-0'&&s.run_id==='run-h-0'));
+});
+
+test('PLAN-0214: global sweep visits two actionable amendments while owner and run retain misses across restart',async t=>{
+  const f=await fixture(t),journal=new ActivityJournal({directory:join(f.path,'activity-journal'),storage:f.storage});
+  f.beforeCleanup(async()=>journal.close());
+  const work=journal.work,d=await f.d('mixed'),a=f.admission();
+  a.setWorkRecords(async()=>work);
+  const run_id='run-1',session_id='session',principal_id='owner',target_processed_event_id=d.processed_event_id;
+  const retry=await f.d('retry'),main=digest('queued'),replacement=digest({principal_id,session_id,processed_event_id:retry.processed_event_id});
+  const base={principal_id,session_id,target_session_id:session_id,target_processed_event_id,run_id,seq:1,text:'update',target:'main' as const,
+    native_binding:{profile:'default' as const,scope:'owner' as const,requested_session_id:'native',instructions:'skill',grant_toolsets:[]}};
+  for(const [amendment_id,processed_event_id,status] of [[main,'d:queued','queued'],[replacement,retry.processed_event_id,'missed']] as const){
+    const receipt={amendment_id,processed_event_id,run_id,status,target:'main',seq:1};
+    await f.storage.publish('run-amendment-intents',amendment_id,Buffer.from(canonical({...base,amendment_id,processed_event_id})));
+    await f.storage.publish('run-amendment-receipts',status==='queued'?amendmentQueuedReceiptKey(main):replacement,Buffer.from(canonical(receipt)));
+  }
+  for(let i=0;i<198;i++){
+    const amendment_id=digest(i),processed_event_id='done-'+i;
+    work.put({principal_id,job_id:amendmentWorkId(amendment_id),kind:'amendment',origin_processed_event_id:processed_event_id,run_id,
+      amendment_intent:{...base,amendment_id,processed_event_id},amendment_disposed:true,
+      amendment_receipt:{amendment_id,processed_event_id,run_id,status:'processed',target:'main'}});
+  }
+  await a.admit(d,session_id,'skill');await until(()=>!!a.find(run_id));
+  await a.admit(retry,session_id,'skill');
+  const entry=a.find(run_id)!;
+  await a.observeNativeChildren(entry,['live','ended'].map(subagent_id=>({event:'subagent.start',run_id,subagent_id,
+    child_session_id:'native-'+subagent_id,timestamp:1700000000})));
+  const stop=await a.childStopIntent(entry,'ended');
+  assert.deepEqual(work.findChildStopIntent(stop.stop_id),stop);
+  assert.deepEqual(JSON.parse(Buffer.from(await f.storage.read('run-child-stop-intents',stop.stop_id)).toString()),stop);
+  const list=f.storage.list.bind(f.storage);let scans=0;
+  f.storage.list=async(...args)=>{if(args[0]==='run-amendment-intents')scans++;return list(...args);};
+  const follow=await f.d('follow'),live=await a.amend(follow,session_id,run_id,'update','live');
+  const ended=await a.amend(follow,session_id,run_id,'update','ended');
+  await a.observeNativeChildren(entry,[{event:'subagent.complete',run_id,subagent_id:'ended',status:'completed',timestamp:1700000005}]);
+  const ids=(rows:{amendment_id:string}[])=>rows.map(r=>r.amendment_id).sort();
+  for(const instance of [a,f.admission()]){
+    if(instance!==a){instance.setWorkRecords(async()=>work);await instance.recover();scans=0;}
+    assert.deepEqual(ids(await instance.pendingAmendments()),[live.amendment_id,main].sort());
+    assert.equal(work.listPendingAmendmentRecords().length,2);
+    assert.deepEqual(ids(await instance.pendingAmendments(principal_id)),[live.amendment_id,ended.amendment_id,main,replacement].sort());
+    assert.deepEqual(ids(await instance.pendingAmendments(principal_id,run_id)),[main,replacement].sort());
+    assert.equal((await instance.reconcileAmendment(principal_id,session_id,ended.amendment_id)).status,'missed');
+    assert.equal(scans,0);
+    if(instance===a)await a.close();
+    else{
+      Object.assign([...f.native.runs.values()][0]!,{pending_steer:'',status:'completed'});
+      await until(()=>instance.get(principal_id,session_id,target_processed_event_id)?.state==='completed'||!instance.find(run_id));
+      assert.equal(work.get(principal_id,amendmentWorkId(main))?.amendment_receipt?.status,'processed');
+      assert.equal((await instance.reconcileAmendment(principal_id,session_id,main)).status,'processed');
+    }
+  }
 });

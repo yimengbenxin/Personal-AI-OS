@@ -1,5 +1,6 @@
 package com.personalaios.glasses
 
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -32,6 +33,16 @@ class AvatarStreamTest {
         stream.receive(state(), "call")
         assertSame(media, stream.media.value)
         assertEquals(AvatarStream.Phase.Playing, stream.phase.value)
+    }
+
+    @Test fun onConfirmsTheShownQuoteAndARefusedOnStopsWaiting() {
+        val stream = stream(); val quote = AvatarQuote("call-avatar-1", "每分钟 1 元", "仅本次通话")
+        val on = stream.request("call", true, quote)!!
+        assertEquals(quote.json().toString(), on.getJSONObject("confirmed_quote").toString())
+        stream.rejected()
+        assertEquals(AvatarStream.Phase.Failed, stream.phase.value)
+        assertNotNull(stream.request("call", true, quote))
+        assertFalse(stream.request("call", false, quote)!!.has("confirmed_quote"))
     }
 
     @Test fun earlyReplayedAvatarCannotKeepChargingBeforeBaseCallSnapshot() {
@@ -144,5 +155,21 @@ class AvatarStreamTest {
         val stream = stream(); stream.request("call", true)
         val packet = state(); packet.getJSONObject("media").put("audio_input", "client")
         stream.receive(packet, "call")
+    }
+
+    @Test fun avatarAudioBufferToleratesPartialWritesDetectsSpeechAndBoundsEngineDestroy() = runBlocking {
+        assertEquals(96_000, AVATAR_AUDIO_BUFFER_BYTES)
+        assertTrue(avatarAudioWriteOk(0, 1920))
+        assertTrue(avatarAudioWriteOk(960, 1920))
+        assertTrue(avatarAudioWriteOk(1920, 1920))
+        assertFalse(avatarAudioWriteOk(-1, 1920))
+        val silent = byteArrayOf(10, 0, -10, -1, 32, 0)
+        assertFalse(avatarAudioHasSpeech(silent, silent.size))
+        val positive = byteArrayOf(33, 0, 0, 0)
+        assertTrue(avatarAudioHasSpeech(positive, positive.size))
+        val negative = byteArrayOf(-33, -1, 0, 0)
+        assertTrue(avatarAudioHasSpeech(negative, negative.size))
+        assertTrue(destroyAvatarEngine(timeoutMs = 200) { done -> done() })
+        assertFalse(destroyAvatarEngine(timeoutMs = 50) { _ -> /* lost callback */ })
     }
 }

@@ -103,8 +103,7 @@ class CloudLifecycle(unittest.IsolatedAsyncioTestCase):
             await self.s.phone_control_link(principal_id='owner')
         with self.lock.open() as contender:
             self.assert_locked(contender)
-        refused = await self.s.phone_task('读取首页', principal_id='owner', effect={
-            'kind': 'read', 'task_type': 'read_app', 'requested': True})
+        refused = await self.s.phone_task('读取首页', principal_id='owner', task_type='read_app')
         self.assertFalse(refused['success'])
         self.provider.session_exists.assert_not_called()
 
@@ -215,7 +214,7 @@ class CloudLifecycle(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(self.s, '_errand_task', new_callable=mock.AsyncMock,
                                return_value={'success': True, 'answer': 'cloud work complete'}) as work:
             started = await self.s.phone_task('独立云端读取', principal_id='owner', app='千问',
-                effect={'kind': 'read', 'task_type': 'read_app', 'requested': True})
+                task_type='read_app')
             self.assertEqual(started['status'], 'started')
             done = await self.finish(started)
         self.assertTrue(done['success'])

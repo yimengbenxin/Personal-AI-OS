@@ -116,19 +116,69 @@ def test_writing_wechat_ax_requires_the_front(wechat_in_background):
     assert "WeChat is not frontmost; no input posted" in write["error"]
 
 
-def test_read_uses_recognized_chat_text_without_activating(tmp_path, swift_module_cache):
-    source = tmp_path / "Read.swift"
+def _build_read_probe(tmp_path, swift_module_cache, fake_swift, name="read"):
+    source = tmp_path / f"{name}.swift"
     ax = (SCRIPTS / "AX.swift").read_text()
-    source.write_text('import Foundation\nimport CoreGraphics\n' + ax[ax.index('func chatObservation'):ax.index('// Capture a single window')] +
-                      (SCRIPTS / "ax-read.swift").read_text().replace('import AppKit', ''))
-    fake = tmp_path / "Fake.swift"
-    fake.write_text('''import Foundation
+    helpers = ax[ax.index("func attr"):ax.index("func axWindows")]
+    obs = ax[ax.index("func frame"):ax.index("// Capture a single window")]
+    source.write_text(
+        "import Foundation\nimport CoreGraphics\n"
+        + helpers + "\n" + obs + "\n"
+        + (SCRIPTS / "ax-read.swift").read_text().replace("import AppKit", "")
+    )
+    fake = tmp_path / f"{name}_fake.swift"
+    fake.write_text(fake_swift)
+    binary = tmp_path / name
+    compiled = subprocess.run(
+        ["/usr/bin/swiftc", "-module-cache-path", str(swift_module_cache),
+         str(fake), str(source), "-o", str(binary)],
+        capture_output=True, text=True, timeout=120,
+    )
+    assert compiled.returncode == 0, compiled.stderr
+    return binary
+
+
+_READ_FAKE_HEADER = '''import Foundation
 import CoreGraphics
 let kCGWindowLayer = "layer", kCGWindowNumber = "id", kCGWindowBounds = "bounds", kCGWindowName = "name"
+let kAXRoleAttribute = "role", kAXTextAreaRole = "AXTextArea", kAXTitleAttribute = "title"
+let kAXValueAttribute = "value", kAXChildrenAttribute = "children", kAXPositionAttribute = "position", kAXSizeAttribute = "size"
+enum AXError: Error { case success, attributeUnsupported, noValue }
+enum AXValueType { case cgPoint, cgSize }
+final class AXValue {
+    let point: CGPoint; let size: CGSize
+    init(point: CGPoint = .zero, size: CGSize = .zero) { self.point = point; self.size = size }
+}
+func AXValueGetValue(_ value: AXValue, _ type: AXValueType, _ output: UnsafeMutableRawPointer) -> Bool {
+    switch type {
+    case .cgPoint: output.assumingMemoryBound(to: CGPoint.self).pointee = value.point
+    case .cgSize: output.assumingMemoryBound(to: CGSize.self).pointee = value.size
+    }
+    return true
+}
+final class AXUIElement {
+    var values: [String: AnyObject] = [:]
+    init(_ values: [String: AnyObject] = [:]) { self.values = values }
+}
+func AXUIElementCopyAttributeValue(_ node: AXUIElement, _ key: CFString, _ output: inout CFTypeRef?) -> AXError {
+    if let v = node.values[key as String] { output = v; return .success }
+    output = nil; return .noValue
+}
 enum Failure: Error { case message(String) }
+func require(_ condition: Bool, _ message: String) throws { if !condition { throw Failure.message(message) } }
 func wechat() throws -> Int { 1 }
+func run(_ usage: String, counts: [Int], _ body: ([String]) throws -> [String: Any]) {
+    let result = try! body([]).merging(["ok": true]) { _, new in new }
+    print(String(data: try! JSONSerialization.data(withJSONObject: result), encoding: .utf8)!)
+}
+'''
+
+
+def test_read_uses_recognized_chat_text_without_activating(tmp_path, swift_module_cache):
+    binary = _build_read_probe(tmp_path, swift_module_cache, _READ_FAKE_HEADER + '''
+func axWindows(_ app: Int) throws -> [AXUIElement] { [] }
 func windows(_ app: Int) -> [[String: Any]] {
-    [["layer": 0, "id": CGWindowID(1), "bounds": ["X": CGFloat(0), "Y": CGFloat(0), "Width": CGFloat(800), "Height": CGFloat(600)]]]
+    [["layer": 0, "id": CGWindowID(1), "name": "微信", "bounds": ["X": CGFloat(0), "Y": CGFloat(0), "Width": CGFloat(800), "Height": CGFloat(600)]]]
 }
 func recognizedWindowText(_ id: CGWindowID) throws -> [(text: String, box: CGRect)] {
     [("Later", CGRect(x: 0.5, y: 0.3, width: 0.2, height: 0.04)),
@@ -140,21 +190,52 @@ func recognizedWindowText(_ id: CGWindowID) throws -> [(text: String, box: CGRec
      ("Unsent draft", CGRect(x: 0.5, y: 0.05, width: 0.2, height: 0.04)),
      ("Other conversation", CGRect(x: 0.1, y: 0.7, width: 0.1, height: 0.04))]
 }
-func run(_ usage: String, counts: [Int], _ body: ([String]) throws -> [String: Any]) {
-    let result = try! body([]).merging(["ok": true]) { _, new in new }
-    print(String(data: try! JSONSerialization.data(withJSONObject: result), encoding: .utf8)!)
-}
-''')
-    binary = tmp_path / "read"
-    compiled = subprocess.run(["/usr/bin/swiftc", "-module-cache-path", str(swift_module_cache),
-                               str(fake), str(source), "-o", str(binary)], capture_output=True, text=True, timeout=120)
-    assert compiled.returncode == 0, compiled.stderr
+''', name="read_ocr")
     payload = invoke(binary, [], 0)
     assert payload["content_exposed"] is True
     window = payload["windows"][0]
     assert window["content_exposed"] is True
     assert window["chat_titles"] == ["Alice"]
     assert window["recent_visible_messages"] == ["Earlier", "Later"]
+
+
+def test_read_prefers_matched_ax_window_over_ocr_noise(tmp_path, swift_module_cache):
+    binary = _build_read_probe(tmp_path, swift_module_cache, _READ_FAKE_HEADER + '''
+func axWindows(_ app: Int) throws -> [AXUIElement] {
+    let input = AXUIElement([kAXRoleAttribute: kAXTextAreaRole as NSString, kAXTitleAttribute: "Alice" as NSString])
+    let search = AXUIElement([kAXRoleAttribute: kAXTextAreaRole as NSString, kAXTitleAttribute: "搜索" as NSString])
+    let msg1 = AXUIElement([kAXRoleAttribute: "AXStaticText" as NSString, kAXTitleAttribute: "第一条消息" as NSString])
+    let msg2 = AXUIElement([kAXRoleAttribute: "AXStaticText" as NSString, kAXTitleAttribute: "最新回复" as NSString])
+    let list = AXUIElement([kAXRoleAttribute: "AXList" as NSString, kAXTitleAttribute: "消息" as NSString,
+                            kAXChildrenAttribute: [msg1, msg2] as NSArray])
+    let matched = AXUIElement([kAXRoleAttribute: "AXWindow" as NSString, kAXTitleAttribute: "微信" as NSString,
+                               kAXPositionAttribute: AXValue(point: CGPoint(x: 111, y: 126)),
+                               kAXSizeAttribute: AXValue(size: CGSize(width: 989, height: 725)),
+                               kAXChildrenAttribute: [search, input, list] as NSArray])
+    let wrongFrame = AXUIElement([kAXRoleAttribute: "AXWindow" as NSString, kAXTitleAttribute: "微信" as NSString,
+                                  kAXPositionAttribute: AXValue(point: CGPoint(x: 500, y: 500)),
+                                  kAXSizeAttribute: AXValue(size: CGSize(width: 400, height: 400)),
+                                  kAXChildrenAttribute: [AXUIElement([kAXRoleAttribute: kAXTextAreaRole as NSString, kAXTitleAttribute: "错误联系人" as NSString])] as NSArray])
+    return [matched, wrongFrame]
+}
+func windows(_ app: Int) -> [[String: Any]] {
+    [["layer": 0, "id": CGWindowID(1), "name": "微信", "bounds": ["X": CGFloat(111), "Y": CGFloat(126), "Width": CGFloat(989), "Height": CGFloat(725)]],
+     ["layer": 0, "id": CGWindowID(2), "name": "微信", "bounds": ["X": CGFloat(0), "Y": CGFloat(0), "Width": CGFloat(800), "Height": CGFloat(600)]]]
+}
+func recognizedWindowText(_ id: CGWindowID) throws -> [(text: String, box: CGRect)] {
+    // Window 1 OCR would misread the "+" button as "十"; window 2 has no matching AX frame so falls back to OCR.
+    if id == 1 { return [("十", CGRect(x: 0.324, y: 0.94, width: 0.02, height: 0.03))] }
+    return [("FallbackChat", CGRect(x: 0.4, y: 0.94, width: 0.2, height: 0.04)),
+            ("OCR msg", CGRect(x: 0.5, y: 0.5, width: 0.2, height: 0.04))]
+}
+''', name="read_ax")
+    payload = invoke(binary, [], 0)
+    assert payload["content_exposed"] is True
+    matched, fallback = payload["windows"]
+    assert matched["chat_titles"] == ["Alice"]
+    assert matched["recent_visible_messages"] == ["第一条消息", "最新回复"]
+    assert fallback["chat_titles"] == ["FallbackChat"]
+    assert fallback["recent_visible_messages"] == ["OCR msg"]
 
 
 def test_send_primitive_compiles_as_installed(tmp_path, swift_module_cache):

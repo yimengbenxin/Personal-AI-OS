@@ -1,4 +1,5 @@
 import type {StoragePort} from '../src/storage.ts';
+import {scope} from './support/harness.ts';
 import {digest,type ArchivedEvent} from '../src/contracts.ts';
 import {StreamArchive,streamManifestRevision} from '../src/stream-archive.ts';
 // Consumer tests explicitly ask the real source owner for a pinned full proof.
@@ -36,6 +37,6 @@ export async function webdav(t:import('node:test').TestContext,root:string){
   }catch(error){res.writeHead((error as NodeJS.ErrnoException).code==='ENOENT'?404:500).end();}
  });
  await new Promise<void>(done=>server.listen(0,'127.0.0.1',done));
- t.after(async()=>{server.closeAllConnections();await new Promise<void>(done=>server.close(()=>done()));});
+ scope(t).defer(async()=>{server.closeAllConnections();await new Promise<void>(done=>server.close(()=>done()));});
  return {directory,state,config:{url:`http://127.0.0.1:${(server.address() as import('node:net').AddressInfo).port}`,username:'fixture',password_file}};
 }

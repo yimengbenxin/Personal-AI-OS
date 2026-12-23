@@ -395,23 +395,25 @@ final class AssistantPaymentTests: XCTestCase {
     }
     func testAmendedBaseRetainsReleasedMovementInputsAndOutputsAlongsideWearCycle() throws {
         let at = "2026-10-15T00:00:00.000Z"
+        let navID = "11111111-1111-4111-8111-111111111111"
+        let rideID = "22222222-2222-4222-8222-222222222222"
         let coordinate: [String: Any] = ["lat": 0, "lng": 0.01]
         let metrics: [String: Any] = ["avg_kmh": 18, "max_kmh": 24, "distance_m": 1000, "moving_s": 200, "elapsed_s": 220]
         var summary = metrics; summary["started_at"] = at; summary["ended_at"] = at
-        let progress: [String: Any] = ["nav_id": "nav-1", "revision": 1, "step_index": 0, "maneuver": "arrive",
+        let progress: [String: Any] = ["nav_id": navID, "revision": 1, "step_index": 0, "maneuver": "arrive",
                                        "distance_to_maneuver_m": 1000, "remaining_m": 1000, "remaining_s": 200, "route_segment_index": 0, "segment_fraction": 0.25]
         let inputs: [(String, [String: Any])] = [
-            ("ride_state", ["ride_id": "ride-1", "state": "ended", "at": at, "started_by": "voice", "summary": summary]),
-            ("move_frame", ["ride_id": "ride-1", "nav_id": "nav-1", "seq": 1, "at": at,
+            ("ride_state", ["ride_id": rideID, "state": "ended", "at": at, "started_by": "voice", "summary": summary]),
+            ("move_frame", ["ride_id": rideID, "nav_id": navID, "seq": 1, "at": at,
                             "position": ["lat": 0, "lng": 0.01, "accuracy_m": 5, "at": at], "ride": metrics, "nav": progress]),
-            ("nav_state", ["nav_id": "nav-1", "state": "arrived", "at": at, "position": coordinate]),
+            ("nav_state", ["nav_id": navID, "state": "arrived", "at": at, "position": coordinate]),
             ("wear_state", ["control_id": "wear-retained", "worn": true, "lock_cycle": 7])
         ]
         for (operation, fields) in inputs { _ = try AssistantCentralTextWire.encode(operation, fields: fields) }
         let outputs: [[String: Any]] = [
             ["operation": "ride_control", "action": "start", "requested_by": "voice"],
-            ["operation": "nav_control", "nav_id": "nav-1", "action": "stop"],
-            ["operation": "nav_route", "coordinate_system": "wgs84", "nav_id": "nav-1", "revision": 1, "mode": "bicycling",
+            ["operation": "nav_control", "nav_id": navID, "action": "stop"],
+            ["operation": "nav_route", "coordinate_system": "wgs84", "nav_id": navID, "revision": 1, "mode": "bicycling",
              "destination": ["name": "终点", "lat": 0, "lng": 0.01], "total_m": 1000, "total_s": 200,
              "steps": [["index": 0, "maneuver": "arrive", "instruction": "到达", "distance_m": 1000, "duration_s": 200,
                          "maneuver_location": coordinate, "polyline": [["lat": 0, "lng": 0], coordinate]]]]

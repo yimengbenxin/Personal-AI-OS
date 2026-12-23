@@ -12,7 +12,8 @@ test(`${store} initialization survives a competing process holding the WAL trans
   const root=await mkdtemp(join(tmpdir(),'sqlite-init-')),holder=new DatabaseSync(join(root,file));
   // Another initializer has written its schema and still owns the RESERVED lock.
   holder.exec('CREATE TABLE initializer(id);BEGIN IMMEDIATE;');
-  t.after(async()=>{if(holder.isOpen)holder.close();await rm(root,{recursive:true,force:true});});
+  let child:ReturnType<typeof spawn>|undefined;
+  t.after(async()=>{if(child&&child.exitCode===null)child.kill();if(holder.isOpen)holder.close();await rm(root,{recursive:true,force:true});});
   const module=(path:string)=>JSON.stringify(new URL(`../src/${path}.ts`,import.meta.url).href);
   const actions:{[key:string]:string}={
     session:`const {SessionRecords}=await import(${module('session-records')});
@@ -35,8 +36,7 @@ test(`${store} initialization survives a competing process holding the WAL trans
     };
     try{${actions[store]}process.disconnect();}
     catch(error){console.error(error);process.exitCode=1;process.disconnect();}`;
-  const child=spawn(process.execPath,['--input-type=module','-e',code,root],{stdio:['ignore','ignore','pipe','ipc']});
-  t.after(()=>{if(child.exitCode===null)child.kill();});
+  child=spawn(process.execPath,['--input-type=module','-e',code,root],{stdio:['ignore','ignore','pipe','ipc']});
   let errors='',released=false;const busy:{statement:string;errcode:number;timeout:number}[]=[];
   child.stderr.on('data',b=>{errors+=String(b);});
   child.on('message',message=>{
@@ -59,7 +59,8 @@ test(`${store} initialization survives a competing process holding the WAL trans
 test('cold initialization reports a busy lock, closes the failed handle and can reopen',{timeout:60000},async t=>{
   const root=await mkdtemp(join(tmpdir(),'sqlite-init-budget-')),path=join(root,'cold.sqlite'),holder=new DatabaseSync(path);
   holder.exec('CREATE TABLE initializer(id);BEGIN IMMEDIATE;');
-  t.after(async()=>{if(holder.isOpen)holder.close();await rm(root,{recursive:true,force:true});});
+  let child:ReturnType<typeof spawn>|undefined;
+  t.after(async()=>{if(child&&child.exitCode===null)child.kill();if(holder.isOpen)holder.close();await rm(root,{recursive:true,force:true});});
   const module=JSON.stringify(new URL('../src/cold-storage.ts',import.meta.url).href);
   const code=`import {DatabaseSync} from 'node:sqlite';import {once} from 'node:events';
     import {ColdStorage} from ${module};
@@ -71,8 +72,7 @@ test('cold initialization reports a busy lock, closes the failed handle and can 
       const released=once(process,'message');process.send({errcode:failure?.errcode,closed});await released;
       await s.keys('objects');await s.close();process.disconnect();
     }catch(error){console.error(error);process.exitCode=1;process.disconnect();}`;
-  const child=spawn(process.execPath,['--input-type=module','-e',code,root],{stdio:['ignore','ignore','pipe','ipc']});
-  t.after(()=>{if(child.exitCode===null)child.kill();});
+  child=spawn(process.execPath,['--input-type=module','-e',code,root],{stdio:['ignore','ignore','pipe','ipc']});
   let errors='',failure:{errcode:number;closed:number}|undefined;
   child.stderr.on('data',b=>{errors+=String(b);});
   child.once('message',message=>{failure=message as typeof failure;holder.exec('COMMIT');child.send('released');});

@@ -78,21 +78,15 @@ async def invoke(name, args):
             body = snapshot({"jobs": []}) if targets else snapshot({"success": True, "task_type": "status", "status": "ready"})
             body["values"] = [receipts.value("任务", jid, "none", "observed", "executor_spool", receipts.now()) for jid in targets]
             return output(body)
-        kind = None
+        declared = None
         if name == "phone_task":
-            task_type = args.pop("task_type")
-            declared = MANIFEST["tools"][name]["effect_by_arg"]["$.task_type"][task_type]
-            kind = {"observe": "read", "physical": "external", "send": "send", "account": "login",
-                    "owner_data": "file_edit", "delete": "delete", "spend": "external"}[declared]
-            # Legacy validation only; the gateway has already consumed owner_requested and made the decision.
-            args["effect"] = {"kind": kind, "task_type": task_type, "requested": False,
-                              **({"recipient": args.pop("recipient")} if kind == "send" else {})}
+            declared = MANIFEST["tools"][name]["effect_by_arg"]["$.task_type"][args["task_type"]]
             args.pop("recipient", None)
         raw = await payment.status_check(executor, owner, args) if name == "phone_check" else await getattr(executor, name)(**args)
         jid = raw.get("job_id")
         if jid in executor._jobs:
             if raw.get("status") == "started":
-                executor._jobs[jid]["effect_kind"] = declared if kind is not None else MANIFEST["tools"][name]["effect"]
+                executor._jobs[jid]["effect_kind"] = declared if declared is not None else MANIFEST["tools"][name]["effect"]
             return output(snapshot(executor._jobs[jid], jid))
         if jid or "jobs" in raw or name in {"phone_status", "phone_control_link"}:
             status = raw if "jobs" in raw else await executor.phone_status(principal_id=principal, job_id=jid)
@@ -138,7 +132,7 @@ async def phone_task(goal: str, task_type: Literal["read", "read_app", "purchase
                      ride_ok: bool = False, title: str = "", repeat: bool = False, principal_id: str = "",
                      job_id: str | None = None, origin_processed_event_id: str | None = None,
                      context: dict | None = None, self_check_of: str | None = None) -> CallToolResult:
-    """在执行手机办理一项任务。发送填写实际 recipient；付款仍需逐次 payment_intent，叫车仍需 ride_ok。"""
+    """在执行手机办理一项任务。发送填写实际 recipient；付款仍需逐次 payment_intent。"""
     return await invoke("phone_task", {k: v for k, v in locals().items() if k != "owner_requested"})
 
 

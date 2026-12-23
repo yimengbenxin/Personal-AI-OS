@@ -1,6 +1,8 @@
 """The native lifecycle delegates package state to one platform authority."""
 import importlib.util
 import json
+import os
+import runpy
 from pathlib import Path
 import sys
 import subprocess
@@ -9,6 +11,8 @@ from types import SimpleNamespace
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
+REGISTRY = ROOT / '01-product-half-finished/backend/services/personal-aios-integration/src/capability/registry'
+TEMPLATE = ROOT / 'capability/templates/yimi-capability-template'
 spec = importlib.util.spec_from_file_location('package_lifecycle', ROOT / 'integrations/hermes/personal_aios/tool_lifecycle.py')
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
@@ -33,7 +37,7 @@ def test_package_lifecycle_uses_registry_candidates_and_no_native_skill_state():
         module.ToolLifecycle(None).stage('sample', {'plugin.json': '{}'})
 
 
-def test_bound_workshop_build_publishes_and_rolls_back_via_same_registry(tmp_path, monkeypatch):
+def test_existing_candidate_publishes_and_rolls_back_via_same_registry(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / 'integrations/hermes'))
     from personal_aios import workshop, call_context
     handlers, calls = {}, []
@@ -49,21 +53,15 @@ def test_bound_workshop_build_publishes_and_rolls_back_via_same_registry(tmp_pat
     monkeypatch.setattr(call_context, 'dispatch_nested_tool', dispatch)
     provider = SimpleNamespace()
     monkeypatch.setenv('PAIOS_BUILDER_URL', 'https://builder.invalid')
-    paths = []
-    def build(path, *args):
-        paths.append(path)
-        return {'name': 'sample', 'files': {'plugin.json': '{}'}, 'run_id': 'builder'}
-    monkeypatch.setattr(workshop, 'builder_request', build)
     workshop.register(SimpleNamespace(register_tool=lambda name, toolset, schema, fn: handlers.update({name: fn})),
                       provider, registry=workshop.registry_call)
     assert json.loads(handlers['capability_find']({'query': 'sample'}))['success']
     hub = handlers['skills_hub']
-    assert json.loads(hub({'action': 'build', 'name': 'sample', 'value': 'Build sample'}))['pending_id'] == candidate
+    assert json.loads(hub({'action': 'build', 'name': 'sample', 'value': 'Build sample'}))['error_code'] == 'native_coding_enabled'
     assert json.loads(hub({'action': 'test', 'value': candidate}))['success']
     assert json.loads(hub({'action': 'promote', 'value': candidate}))['success']
     assert json.loads(hub({'action': 'revert', 'value': ''}))['success']
-    assert [action for action, body in calls] == ['find', 'status', 'check', 'check', 'publish', 'rollback']
-    assert paths == ['/capability-build']
+    assert [action for action, body in calls] == ['find', 'check', 'publish', 'rollback']
 
 
 def test_capability_export_requires_the_standard_package(tmp_path, monkeypatch):
@@ -75,28 +73,120 @@ def test_capability_export_requires_the_standard_package(tmp_path, monkeypatch):
         workshop_builder.export_tool('sample', tmp_path, capability=True)
 
 
-def test_registration_bridge_gets_evidence_from_the_trusted_worker(tmp_path, monkeypatch):
+def test_privileged_runner_requires_drop_and_uses_native_namespaces(monkeypatch, tmp_path):
+    run = runpy.run_path(str(REGISTRY / 'runner.py'))['run']
+    monkeypatch.setattr(os, 'geteuid', lambda: 0)
+    for uid, gid in [(None, None), (20001, None), (0, 10001), (20001, -1)]:
+        with pytest.raises(ValueError, match='privileged_sandbox_drop_uid_required'):
+            run(tmp_path, ['python3'], [], drop_uid=uid, drop_gid=gid)
+
+    def launch(argv, **kwargs):
+        assert argv[:7] == ['unshare', '--net', '--mount', '--pid', '--fork', '--kill-child', '--mount-proc']
+        assert argv[-4:] == ['--drop-uid', '20001', '--drop-gid', '10001']
+        raise OSError('launch intercepted')
+
+    monkeypatch.setattr(subprocess, 'Popen', launch)
+    with pytest.raises(OSError, match='launch intercepted'):
+        run(tmp_path, ['python3'], [], drop_uid=20001, drop_gid=10001)
+
+
+def test_registration_and_invocation_reject_escaping_paths(tmp_path):
+    runner = runpy.run_path(str(REGISTRY / 'runner.py'))
+    manifest = json.loads((TEMPLATE / 'plugin.json').read_text())
+    tests = manifest['extensions']['ai.yimi.capability']['tests']
+    tests['contract'] = '../outside'
+    (tmp_path / 'plugin.json').write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match='package_path_invalid'):
+        runner['check'](tmp_path, native_validation=False)
+    tests['contract'] = 'contract.yaml'
+    (tmp_path / 'plugin.json').write_text(json.dumps(manifest))
+    (tmp_path / 'contract.yaml').write_bytes((TEMPLATE / 'tests/contract.yaml').read_bytes())
+    (tmp_path / 'escape').symlink_to(tmp_path.parent / 'outside')
+    for entry in ('escape', '/outside'):
+        (tmp_path / 'mcp.json').write_text(json.dumps({'mcpServers': {
+            'capability': {'command': 'python3', 'args': [entry]}}}))
+        with pytest.raises(ValueError, match='package_path_invalid'):
+            runner['check'](tmp_path, native_validation=False)
+        with pytest.raises(ValueError, match='package_path_invalid'):
+            runner['invoke'](tmp_path, {'method': 'tools/list'})
+
+
+def test_privilege_drop_precedes_seccomp_and_tracer_restores_identity(monkeypatch):
+    trace = runpy.run_path(str(REGISTRY / 'trace.py'))
+    events = []
+    def library(name, **kwargs):
+        if name == 'libseccomp.so.2':
+            raise OSError('seccomp reached')
+        return SimpleNamespace(prctl=lambda op, arg, *_: events.append((op, arg)))
+    monkeypatch.setattr(trace['ctypes'], 'CDLL', library)
+    for name in ('setgroups', 'setgid', 'setuid', 'setegid', 'seteuid'):
+        monkeypatch.setattr(os, name, lambda value, key=name: events.append((key, value)))
+    monkeypatch.setattr(os, 'getuid', lambda: 20001)
+    monkeypatch.setattr(os, 'geteuid', iter([0, 20001]).__next__)
+    monkeypatch.setattr(os, 'getgid', lambda: 10001)
+    monkeypatch.setattr(os, 'getegid', lambda: 10001)
+    with pytest.raises(OSError, match='seccomp reached'):
+        trace['drop_privileges'](20001, 10001)
+    assert events == [(24, cap) for cap in range(41)] + [
+        ('setgroups', []), ('setgid', 10001), ('setuid', 20001), (38, 1)]
+
+    def readlink(path):
+        events.append(path)
+        return 'pipe:[42]'
+    events.clear()
+    monkeypatch.setattr(os, 'readlink', readlink)
+    assert trace['_read_fd_link'](12, 4, 20001, 10001) == 'pipe:[42]'
+    assert events == [('setegid', 10001), ('seteuid', 20001), '/proc/12/fd/4', ('seteuid', 0), ('setegid', 0)]
+
+
+@pytest.fixture
+def sandbox(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / 'integrations/hermes'))
+    from hermes_cli import config
     from personal_aios import workshop_sandbox
-    import tools.terminal_tool as terminal
-    template = ROOT / 'capability/templates/yimi-capability-template'
-    files = {path.relative_to(template).as_posix(): path.read_text() for path in template.rglob('*') if path.is_file()}
-    calls = []
-    def execute(command, **kwargs):
-        calls.append(command)
-        assert command == 'python3 /opt/yimi/registration/runner.py --files'
-        result = subprocess.run([sys.executable, str(ROOT /
-            '01-product-half-finished/backend/services/personal-aios-integration/src/capability/registry/runner.py'), '--files'],
-            input=kwargs['stdin_data'], capture_output=True, text=True, timeout=30)
-        return {'returncode': result.returncode, 'output': result.stdout}
-    monkeypatch.setattr(terminal, 'ensure_task_env', lambda task: SimpleNamespace(execute=execute))
-    monkeypatch.setattr(terminal, '_evict_environment_for_task', lambda task: None)
-    result = workshop_sandbox.check_capability(files)
+    terminal = {'ssh_host': 'builder.invalid', 'ssh_user': 'root', 'ssh_key': 'fixture'}
+    monkeypatch.setattr(config, 'load_config', lambda: {'terminal': terminal})
+    return workshop_sandbox
+
+
+def test_registration_bridge_gets_evidence_from_the_trusted_worker(sandbox, monkeypatch):
+    from personal_aios.capability_packages import request
+    monkeypatch.delenv('PAIOS_BUILDER_URL', raising=False)
+    files = {path.relative_to(TEMPLATE).as_posix(): path.read_text() for path in TEMPLATE.rglob('*') if path.is_file()}
+    calls, run = [], subprocess.run
+    def ssh(argv, **kwargs):
+        assert argv[0] == 'ssh' and argv[-2] == 'root@builder.invalid'
+        assert argv[argv.index('-i') + 1] == 'capability_ed25519'
+        calls.append((argv[-1], kwargs['timeout']))
+        mode = {'workshop-scope capability-check': '--files', 'workshop-scope capability-invoke': '--invoke-files'}
+        drop = ['--drop-uid', '20001', '--drop-gid', '10001'] if os.geteuid() == 0 else []
+        return run([sys.executable, str(REGISTRY / 'runner.py'), mode[argv[-1]], *drop], **kwargs)
+    monkeypatch.setattr(subprocess, 'run', ssh)
+    result = request('/capability-check', files)
     assert result['success'] and len(result['cases']) == 2
     assert all(not row['network'] and not row['writes'] for row in result['cases'])
     with pytest.raises(ValueError, match='portable'):
-        workshop_sandbox.check_capability({**files, '../escape': 'not executed'})
-    assert len(calls) == 1
+        sandbox.check_capability({**files, '../escape': 'not executed'})
+    # An observe tool may use IPC without a filesystem write.
+    files['server/server.py'] = "import os\nos.write(os.pipe()[1], b'x')\n" + files['server/server.py']
+    response = request('/capability-invoke', {'files': files, 'call': {'method': 'tools/call', 'params': {'name': 'sample'}}})
+    assert response['result']['structuredContent']['status']['state'] == 'succeeded'
+    assert calls == [('workshop-scope capability-check', 300), ('workshop-scope capability-invoke', 120)]
+
+
+@pytest.mark.parametrize('code', [1, 0, 'timeout'])
+def test_sandbox_failure_logs_only_bounded_diagnostics(sandbox, monkeypatch, caplog, code):
+    output = b'Permission denied sk-synthetic_canary_test synthetic_credential_test token=private ' + b'x' * 500
+    def ssh(argv, **kwargs):
+        if code == 'timeout':
+            raise subprocess.TimeoutExpired(argv, kwargs['timeout'], stderr=output)
+        return subprocess.CompletedProcess(argv, code, stdout=output, stderr=b'')
+    monkeypatch.setattr(subprocess, 'run', ssh)
+    with pytest.raises(sandbox.BuilderRefusal, match='Capability execution sandbox failed'):
+        sandbox.invoke_capability({'files': {'plugin.json': '{}'}, 'call': {'method': 'tools/list'}})
+    warning = caplog.records[-1].getMessage()
+    assert f'returncode={code}' in warning and 'Permission denied' in warning
+    assert len(warning) <= 240 and 'synthetic' not in warning and 'private' not in warning
 
 
 def test_standard_package_editor_is_confined_to_the_build_draft(tmp_path, monkeypatch):
@@ -124,20 +214,17 @@ def test_standard_package_editor_is_confined_to_the_build_draft(tmp_path, monkey
 def test_builder_config_and_package_request_use_env_authority(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / 'integrations/hermes'))
     from personal_aios import capability_packages, workshop
-    for var in ('PAIOS_BUILDER_URL', 'PAIOS_BUILDER_TOKEN_FILE', 'PAIOS_BUILDER_CA_FILE'):
+    for var in ('PAIOS_BUILDER_URL', 'PAIOS_BUILDER_TOKEN_FILE'):
         monkeypatch.delenv(var, raising=False)
     assert workshop.builder_config() == {
         'builder_url': None,
-        'builder_token_file': '/run/secrets/workshop-builder.key',
-        'builder_ca_file': '/run/secrets/workshop-builder.crt',
+        'builder_token_file': '/run/builder-credentials/workshop-builder.key',
     }
-    monkeypatch.setenv('PAIOS_BUILDER_URL', 'https://builder.invalid:18664')
+    monkeypatch.setenv('PAIOS_BUILDER_URL', 'http://127.0.0.1:18664')
     monkeypatch.setenv('PAIOS_BUILDER_TOKEN_FILE', '/tmp/custom.key')
-    monkeypatch.setenv('PAIOS_BUILDER_CA_FILE', '/tmp/custom.crt')
     assert workshop.builder_config() == {
-        'builder_url': 'https://builder.invalid:18664',
+        'builder_url': 'http://127.0.0.1:18664',
         'builder_token_file': '/tmp/custom.key',
-        'builder_ca_file': '/tmp/custom.crt',
     }
     calls = []
     monkeypatch.setattr(workshop, 'builder_request', lambda path, body, config=None, timeout=660:
@@ -147,7 +234,7 @@ def test_builder_config_and_package_request_use_env_authority(monkeypatch):
 
 
 @pytest.mark.parametrize('with_registry', [True, False])
-def test_repair_and_build_return_builder_not_configured_before_origin_or_admission(monkeypatch, with_registry):
+def test_unconfigured_repair_and_retired_build_skip_admission(monkeypatch, with_registry):
     monkeypatch.syspath_prepend(str(ROOT / 'integrations/hermes'))
     import personal_aios
     from personal_aios import call_context, workshop
@@ -163,7 +250,7 @@ def test_repair_and_build_return_builder_not_configured_before_origin_or_admissi
     hub = handlers['skills_hub']
     expected = {'success': False, 'error_code': 'builder_not_configured', 'error': '还没有配置构建机'}
     assert json.loads(hub({'action': 'repair', 'value': 'Fix a product defect'})) == expected
-    assert json.loads(hub({'action': 'build', 'name': 'sample', 'value': 'Build sample'})) == expected
+    assert json.loads(hub({'action': 'build'}))['error_code'] == 'native_coding_enabled'
     assert admitted == [] and context_reads == [] and registry_calls == [] and requests == []
 
 

@@ -1,3 +1,9 @@
+# AI_NATIVE_SPEC
+# role: infra
+# responsibility: Create and manage the root-only keep-snapshot safety net for owner-declined resets without cold-storage copies.
+# invariants: Copies every reachable kept file, mixed-unit original, and kept PostgreSQL row with sha256/ownership metadata under 0700 directories before destructive stages.
+# forbidden: Do not retain mixed originals after local verification proves rewritten units or weaken 0700 root-only permissions.
+# entry_usage: Imported by data_reset_delete.py and release_data_reset.py to snapshot, verify, and prune keep-sets.
 """The owner-declined reset's safety net when cleared data is deleted without a cold-storage copy.
 
 Inside the cut, before the first destructive stage, this host keeps a verified copy of every kept item that a

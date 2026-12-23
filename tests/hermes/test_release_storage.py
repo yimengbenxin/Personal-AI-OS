@@ -35,6 +35,120 @@ class ReleaseStorageTests(unittest.TestCase):
         self.assertIn('owner-mac', contract['required_capability_packages'])
         release.validate_config(config, contract)
 
+    def test_conditional_off_and_per_release_env_gates(self):
+        contract = json.loads((ROOT / 'deploy/cloud/release-contract.json').read_text())
+        self.assertEqual(release.release_migrations.conditional_off(contract, {}), set())
+        self.assertEqual(release.release_migrations.conditional_off({}, {'PAIOS_DEPLOYMENT': 'single-host'}), set())
+        all_off = release.release_migrations.conditional_off(contract, {'PAIOS_DEPLOYMENT': 'single-host'})
+        self.assertEqual(all_off, {'phone', 'wechat-mac', 'owner-mac', 'desktop', 'meeting-assistant', 'mijia'})
+        with_phone = release.release_migrations.conditional_off(
+            contract, {'PAIOS_DEPLOYMENT': 'single-host', 'PAIOS_ENABLE_PHONE': '1'})
+        self.assertEqual(with_phone, all_off - {'phone'})
+        base_only = ['messaging', 'ts-delivery', 'yimi']
+        single_cfg = {'session_folding': False, 'desktop': {'enabled': False},
+                      'capability_packages': {'enabled': base_only, 'gateway': base_only}}
+        release.validate_config(single_cfg, contract, {'PAIOS_DEPLOYMENT': 'single-host'})
+        with self.assertRaisesRegex(ValueError, 'CAPABILITY_PACKAGE_SELECTION_REQUIRED'):
+            release.validate_config(single_cfg, contract, {})
+        with self.assertRaisesRegex(ValueError, 'CAPABILITY_PACKAGE_SELECTION_REQUIRED'):
+            release.validate_config({**single_cfg, 'capability_packages': {'enabled': ['ts-delivery', 'yimi'], 'gateway': base_only}},
+                                    contract, {'PAIOS_DEPLOYMENT': 'single-host'})
+        with self.assertRaisesRegex(ValueError, 'CAPABILITY_PACKAGE_SELECTION_REQUIRED'):
+            release.validate_config(single_cfg, contract, {'PAIOS_DEPLOYMENT': 'single-host', 'PAIOS_ENABLE_OWNER_MAC': '1'})
+        checked = []
+        def fake_run(args, **kwargs):
+            checked.append(json.loads(args[-1]))
+            return SimpleNamespace(stdout=json.dumps({'passed': True}))
+        release.release_checks.capabilities(fake_run, contract, '', {})
+        release.release_checks.capabilities(fake_run, contract, '', {'PAIOS_DEPLOYMENT': 'single-host'})
+        self.assertEqual(checked[0], contract['required_capability_packages'])
+        self.assertEqual(checked[1], base_only)
+        # Rolling back from a release with PAIOS_ENABLE_OWNER_MAC=1 to one with it off uses the target's own .release/env.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            prev, curr = root / 'releases/prev', root / 'releases/curr'
+            for path, env_text, cfg in (
+                (prev, 'PAIOS_DEPLOYMENT=single-host\nPAIOS_ENABLE_OWNER_MAC=0\n', single_cfg),
+                (curr, 'PAIOS_DEPLOYMENT=single-host\nPAIOS_ENABLE_OWNER_MAC=1\n',
+                 {'session_folding': False, 'desktop': {'enabled': True},
+                  'capability_packages': {'enabled': contract['required_capability_packages'],
+                                          'gateway': contract['required_capability_packages']}}),
+            ):
+                (path / '.release').mkdir(parents=True)
+                (path / '.release/env').write_text(env_text)
+                (path / 'deploy/cloud/.build').mkdir(parents=True)
+                (path / 'deploy/cloud/release-contract.json').write_text(json.dumps(contract))
+                (path / 'deploy/cloud/.build/production.json').write_text(json.dumps(cfg))
+            os.symlink(curr, root / 'current')
+            os.symlink(prev, root / 'previous')
+            host = release.Host({'root': str(root), 'stage': 'production', 'project': 'fixture', 'profiles': ['single-host']})
+            host.state = root / 'state'; host.state.mkdir()
+            services = {'gateway': {'image': 'sha256:' + 'a' * 64}, 'hermes': {'image': 'sha256:' + 'b' * 64, 'depends_on': {'gateway': {}}}}
+            seen_required = []
+            def run_cap(args, **kwargs):
+                if 'hermes' in args and '-c' in args:
+                    seen_required.append(json.loads(args[-1]))
+                    return SimpleNamespace(stdout=json.dumps({'passed': True}))
+                return SimpleNamespace(stdout='')
+            with patch.object(host, 'definition', return_value={'services': services}), \
+                 patch.object(host, 'runner', return_value=run_cap), \
+                 patch.object(release.release_compose, 'image_id', side_effect=lambda ref: ref), \
+                 patch.object(release.release_checks, 'wait_health', return_value={}), \
+                 patch.object(release.release_checks, 'native_ready', return_value={'official_native_ready': True}), \
+                 patch.object(release.release_checks, 'postcheck', return_value={'passed': True}), \
+                 patch.object(release.release_migrations, 'timeline_transition', return_value=None), \
+                 patch.object(release.release_model_settings, 'check_rollback', return_value=[]):
+                release.rollback(host, 'manual')
+            self.assertEqual((root / 'current').resolve(), prev)
+            self.assertEqual(seen_required, [base_only])
+
+    def test_beijing_behavior_unchanged(self):
+        cloud = ROOT / 'deploy/cloud'
+        contract = json.loads((cloud / 'release-contract.json').read_text())
+        # 1. Seven required packages unchanged; conditional_off empty without PAIOS_DEPLOYMENT=single-host.
+        self.assertEqual(contract['required_capability_packages'],
+                         ['messaging', 'phone', 'wechat-mac', 'meeting-assistant', 'owner-mac', 'ts-delivery', 'yimi'])
+        self.assertEqual(release.release_migrations.conditional_off(contract, {'PAIOS_PROJECT': 'paios'}), set())
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            compose = root / 'deploy/cloud/compose.yaml'
+            compose.parent.mkdir(parents=True)
+            bj_env = root / '.release/env'
+            bj_env.parent.mkdir(parents=True)
+            bj_env.write_text('PAIOS_PROJECT=paios\nPAIOS_PUBLIC_HOST=bj.example.invalid\n')
+            # 2. Compose files unchanged for Beijing (no single-host overlay).
+            self.assertEqual(release.compose_files(str(compose), str(bj_env)), ['-f', str(compose)])
+            bj_env.write_text('PAIOS_PROJECT=paios\nPAIOS_BUILDER_URL=https://builder.invalid:18664\n')
+            self.assertEqual(release.compose_files(str(compose), str(bj_env)),
+                             ['-f', str(compose), '-f', str(compose.parent / 'compose.workshop-client.yaml')])
+            # 3. Watchdog record receives Beijing's configured profiles and owner.
+            host = release.Host({'root': str(root), 'stage': 'production', 'project': 'paios',
+                                 'profiles': ['production', 'edge-forward'], 'timing': str(root / 't.json'),
+                                 'owner': {'principal_id': 'owner-1', 'device_id': 'dev-1'}})
+            host.state = root / 'state'; host.state.mkdir()
+            seen = []
+            with patch('subprocess.run', side_effect=lambda cmd, **kw: seen.append(cmd) or SimpleNamespace(returncode=0)):
+                with (root / 'lock').open('w') as lock:
+                    release.watchdog_record(host, lock, 'arm', 'rel-1', root, root)
+            self.assertIn('--principal-id', seen[0])
+            self.assertIn('--device-id', seen[0])
+            profiles = [seen[0][i + 1] for i, a in enumerate(seen[0]) if a == '--compose-profile']
+            self.assertEqual(profiles, ['production', 'edge-forward'])
+            # 4. Rendered production.json keeps exact Beijing capability_packages lists and no single_host_flags.
+            for name in ('prepare-build.py', 'release_migrations.py', 'staging_config.py', 'cloud.json',
+                         'release-contract.json', 'front.conf.in', 'paios-staging-snapshot.timer',
+                         'paios_roaming_guard.js.in'):
+                shutil.copyfile(cloud / name, root / 'deploy/cloud' / name)
+            env = {k: v for k, v in os.environ.items() if not k.startswith('PAIOS_')}
+            env['PAIOS_PUBLIC_HOST'] = 'bj.example.invalid'
+            subprocess.run([sys.executable, str(root / 'deploy/cloud/prepare-build.py'), '--config-only'],
+                           env=env, check=True, capture_output=True)
+            rendered = json.loads((root / 'deploy/cloud/.build/production.json').read_text())
+            source_pkgs = json.loads((cloud / 'cloud.json').read_text())['capability_packages']
+            self.assertEqual(rendered['capability_packages'], source_pkgs)
+            self.assertNotIn('single_host_flags', rendered['capability_packages'])
+            release.validate_config(rendered, contract, {})
+
     def test_monitor_access_check_requires_unauthorized_response_for_each_write(self):
         probe = {'uid': 10002, 'caps': '0', 'docker_socket': False, 'internal_key': False,
                  'data_writable': False, 'snapshot': 200, 'denied': [401, 401, 401, 401, 401]}
@@ -49,8 +163,11 @@ class ReleaseStorageTests(unittest.TestCase):
         for path in (old, candidate): (path / '.release').mkdir(parents=True)
         (root / 'current').symlink_to(old)
         (old / '.release/accepted.json').write_text(json.dumps({'commit': 'a' * 40}))
+        roles = json.loads((ROOT / 'deploy/cloud/release-contract.json').read_text())['service_roles']
         cloud = candidate / 'deploy/cloud'; cloud.mkdir(parents=True)
-        (cloud / 'release-contract.json').write_text(json.dumps(contract))
+        (cloud / 'release-contract.json').write_text(json.dumps({'service_roles': roles, **contract}))
+        old_cloud = old / 'deploy/cloud'; old_cloud.mkdir(parents=True)
+        (old_cloud / 'release-contract.json').write_text(json.dumps({'service_roles': roles}))
         if contract.get('required_capability_packages'):
             build = cloud / '.build'; build.mkdir()
             packages = contract['required_capability_packages']
@@ -165,11 +282,13 @@ class ReleaseStorageTests(unittest.TestCase):
                              budget['filesystem']['inodes_free'] >= budget['required_inodes'])
 
     def fixture(self, root):
-        for name in ('prepare-build.py', 'staging_config.py', 'cloud.json', 'front.conf.in',
+        for name in ('prepare-build.py', 'release_migrations.py', 'staging_config.py', 'cloud.json', 'front.conf.in',
                      'paios-staging-snapshot.timer', 'paios_roaming_guard.js.in', 'release_storage.py'):
             target = root / 'deploy/cloud' / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / 'deploy/cloud' / name, target)
+        roles = json.loads((ROOT / 'deploy/cloud/release-contract.json').read_text())['service_roles']
+        (root / 'deploy/cloud/release-contract.json').write_text(json.dumps({'service_roles': roles}))
         authority = root / SNAPSHOT_AUTHORITY
         authority.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / SNAPSHOT_AUTHORITY, authority)

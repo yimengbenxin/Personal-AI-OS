@@ -28,6 +28,8 @@ import {parsePaymentConfig} from '../../../services/personal-aios-integration/sr
 import {handlePaymentExecutor} from '../../../services/personal-aios-integration/src/payment/executor-api.ts';
 import type {RegisteredDevice} from '../../../services/personal-aios-integration/src/source-authority.ts';
 import {dispatchPayment,paymentWire} from '../src/personal-aios-payment-wire.ts';
+import {decideSend} from '../../../services/personal-aios-integration/src/capability/send-consent.ts';
+import {nativeApprovalId} from '../../../services/personal-aios-integration/src/voiceprint/confirmation.ts';
 
 /** Server orchestration harness: synthetic PCM, native runs and verifier verdicts;
  * HTTP executor observations/results are posted manually, not produced by a driver.
@@ -230,8 +232,11 @@ async function controls(t:test.TestContext,config:Record<string,unknown>={},port
 
 test('I1 merged typed effect consent grants no payment; lost signed decision receipt replays after relock without a second grant',async t=>{
   const f=await controls(t),c=await f.open();
-  assert.equal((await f.runtime.effectConsent({...c.run,tool_call_id:'effect'},
-    {kind:'external',task_type:'purchase',requested:true},true,true)).status,'allowed');
+  const sendCtx={...c.run,tool_call_id:'effect'},entry=f.runtime.admission.find(c.run.run_id,c.run.session_id)!;
+  assert.equal((await decideSend({admission:f.runtime.admission,storage:(f.runtime as any).storage,ownerOrigin:d=>(f.runtime as any).ownerOrigin(d)},
+    entry,sendCtx,{recipient:'email:fixture@example.com',task_type:'message.text'},true,'send-1',{
+      confirmation_id:nativeApprovalId(entry.d.principal_id,c.run.run_id,'send-1'),confirmed_by:entry.d.principal_id,
+      surface:{device_id:'phone',device_type:'phone'},confirmed_at:new Date().toISOString()})).status,'allowed');
   assert.equal((await f.status(c.payment_id)).state,'awaiting_owner');
   assert.equal((await f.status(c.payment_id)).grant,undefined);
   const first=await f.pay(c.payment_id),grant=(await f.status(c.payment_id)).grant as Record<string,unknown>;

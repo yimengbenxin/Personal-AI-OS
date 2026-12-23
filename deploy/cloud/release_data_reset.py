@@ -27,7 +27,7 @@ import data_reset_host
 import data_reset_manifest as journal
 import release_notice
 from data_reset_policy import RESET_ID, declined, require
-from staging_snapshot_stack import WRITERS
+from staging_snapshot_stack import writers
 
 
 def state_dir(host):
@@ -104,12 +104,18 @@ def inspect(container):
                                       '{{json .Created}}}', container], check=True, capture_output=True, text=True).stdout)
 
 
+def writer_services(host):
+    release = host.release('current')
+    return writers(release, host.definition(release)['services'], suffix=host.suffix)
+
+
 def writer_records(host, run):
     """Every writer container's Docker record, or None for a writer whose container does not exist."""
     rows = {}
-    for name in WRITERS:
-        found = run(['ps', '-aq', name + host.suffix], capture_output=True, text=True).stdout.strip()
-        rows[name] = inspect(found) if found else None
+    for service in writer_services(host):
+        found = run(['ps', '-aq', service], capture_output=True, text=True).stdout.strip()
+        key = service.removesuffix(host.suffix) if host.suffix else service
+        rows[key] = inspect(found) if found else None
     return rows
 
 
@@ -133,7 +139,7 @@ def writers_ran(host, run, value):
 
 def stopped(host, run):
     active = run(['ps', '--status', 'running', '--services'], capture_output=True, text=True).stdout.split()
-    require(not set(active) & {name + host.suffix for name in WRITERS}, 'RESET_WRITERS_NOT_STOPPED')
+    require(not set(active) & set(writer_services(host)), 'RESET_WRITERS_NOT_STOPPED')
     # Also reject a forced/failed exit; a partially flushed native WAL is not an acceptable cut.
     for row in writer_records(host, run).values():
         if row is not None:
@@ -363,7 +369,7 @@ def command(host, args, *, capacity_check=None):
             active = set(run(['ps', '--status', 'running', '--services'], capture_output=True, text=True).stdout.split()) \
                 if recovering else set()
             # A fenced operation stopped its writers; live ones after the last stage still need the release drain.
-            if not recovering or active & {name + host.suffix for name in WRITERS}:
+            if not recovering or active & set(writer_services(host)):
                 require(drain(run, host.suffix)['passed'], 'RESET_DRAIN_FAILED')
             stopped_writers = stop_writers(host, run, stop_watchdog=True)
             if recovering:

@@ -11,7 +11,7 @@ let kAXRoleAttribute = "role", kAXTextAreaRole = "AXTextArea"
 let kAXTitleAttribute = "title", kAXValueAttribute = "value", kAXNumberOfCharactersAttribute = "character-count"
 let kAXSubroleAttribute = "subrole", kAXCloseButtonSubrole = "AXCloseButton"
 let kAXChildrenAttribute = "children", kAXButtonRole = "AXButton"
-let kAXEnabledAttribute = "enabled", kAXPressAction = "press"
+let kAXEnabledAttribute = "enabled", kAXPressAction = "press", kAXFocusedAttribute = "focused"
 let kAXPositionAttribute = "position", kAXSizeAttribute = "size"
 let kAXDescriptionAttribute = "description", kAXProgressIndicatorRole = "AXProgressIndicator"
 let kAXBusyIndicatorRole = "AXBusyIndicator"
@@ -114,6 +114,11 @@ func AXUIElementPerformAction(_ node: AXUIElement, _ action: CFString) -> AXErro
     return .success
 }
 func AXUIElementSetAttributeValue(_ node: AXUIElement, _ key: CFString, _ value: CFTypeRef) -> AXError {
+    if key as String == kAXFocusedAttribute {
+        actionLog.append("focus")
+        node.values[key as String] = value
+        return .success
+    }
     actionLog.append(node === searchInput ? "search" : "write")
     if node === searchInput {
         if value as? String == "" { setChildren(chatWindow, [chatInput, sendButton, messageList, searchInput, titleNode()]) }
@@ -388,10 +393,13 @@ func lifecycleProbe(_ path: String) throws -> [String: Any] {
     try Data("wrong-bytes".utf8).write(to: URL(fileURLWithPath: replacement))
     let replaceRefused = rename(replacement, consumedURL.path) != 0
     let unlinkRefused = unlink(consumedURL.path) != 0
-    var sealed = stat(); _ = lstat(consumedURL.path, &sealed)
+    var sealedFile = stat(), sealedFolder = stat()
+    _ = lstat(consumedURL.path, &sealedFile)
+    _ = lstat(consumedURL.deletingLastPathComponent().path, &sealedFolder)
     let snapshot: [String: Any] = ["bytes": String(decoding: try Data(contentsOf: consumedURL), as: UTF8.self),
                     "uses_source_path": consumedURL.path == path,
-                    "sealed": sealed.st_flags & UInt32(UF_IMMUTABLE) != 0,
+                    "sealed": sealedFolder.st_flags & UInt32(UF_IMMUTABLE) != 0,
+                    "file_not_immutable": sealedFile.st_flags & UInt32(UF_IMMUTABLE) == 0,
                     "write_refused": writeFD < 0, "replace_refused": replaceRefused,
                     "unlink_refused": unlinkRefused]
     var pending: [AttachmentApproval] = []
@@ -609,8 +617,29 @@ func expiryProbe(_ path: String) throws -> [String: Any] {
         reset()
         wechatWindows = [wechatWindow(2, "A", 560, 720), wechatWindow(1, "微信", 937, 640)]
         let other: [String: Any] = ["result": sendTransaction(request, NativeSend()), "actions": actionLog]
+        // WeChat 4.0.3.80 AX-first match: ignores noisy OCR ("十"), verifies title via AXTextArea, and focuses before paste.
+        reset()
+        visionMismatch = true
+        chatWindow.values[kAXTitleAttribute] = "微信" as NSString
+        chatWindow.values[kAXPositionAttribute] = AXValue(point: CGPoint(x: 111, y: 126))
+        chatWindow.values[kAXSizeAttribute] = AXValue(size: CGSize(width: 989, height: 725))
+        wechatWindows = [[kCGWindowLayer: 0, kCGWindowNumber: CGWindowID(1), kCGWindowName: "微信",
+                          kCGWindowBounds: ["X": CGFloat(111), "Y": CGFloat(126), "Width": CGFloat(989), "Height": CGFloat(725)]]]
+        let axSendResult = sendTransaction(request, NativeSend())
+        let axMatchedSend: [String: Any] = ["result": axSendResult, "actions": actionLog]
+        reset()
+        visionMismatch = true
+        chatInput.values[kAXTitleAttribute] = "B" as NSString
+        chatWindow.values[kAXTitleAttribute] = "微信" as NSString
+        chatWindow.values[kAXPositionAttribute] = AXValue(point: CGPoint(x: 111, y: 126))
+        chatWindow.values[kAXSizeAttribute] = AXValue(size: CGSize(width: 989, height: 725))
+        wechatWindows = [[kCGWindowLayer: 0, kCGWindowNumber: CGWindowID(1), kCGWindowName: "微信",
+                          kCGWindowBounds: ["X": CGFloat(111), "Y": CGFloat(126), "Width": CGFloat(989), "Height": CGFloat(725)]]]
+        let axMismatchResult = sendTransaction(request, NativeSend())
+        let axMatchedMismatch: [String: Any] = ["result": axMismatchResult, "actions": actionLog]
         try identity.release()
         let cases: [String: Any] = ["file": file, "title_mismatch": mismatchCase, "larger_window_behind": larger, "other_window_front": other,
+            "ax_matched_send": axMatchedSend, "ax_matched_mismatch": axMatchedMismatch,
             "lifecycle": try lifecycleProbe(path), "release": try releaseProbe(path), "settled": settledProbe(identity),
             "quota": try quotaProbe(path), "concurrent_quota": try concurrentQuotaProbe(path), "expiry": try expiryProbe(path)]
         print(String(data: try JSONSerialization.data(withJSONObject: cases, options: [.sortedKeys]), encoding: .utf8)!)

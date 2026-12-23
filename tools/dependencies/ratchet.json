@@ -1,0 +1,17 @@
+{
+  "runtime_ts_lines": 5328,
+  "hermes_client_lines": 445,
+  "kernel_patch_added_lines": 1920,
+  "kernel_python_lines": 5877,
+  "dependency_exceptions": 159,
+  "unreachable_lines": 874,
+  "ai_spec_pending_entries": 162,
+  "adapter_legacy_cap_groups": {
+    "activity-cards": 541,
+    "hermes-plugin": 3695,
+    "messaging-bridge": 1377,
+    "mijia-bridge": 343,
+    "owner-mac-bridge": 578,
+    "phone-bridge": 634
+  }
+}

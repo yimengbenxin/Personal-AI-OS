@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {scope} from './support/harness.ts';
 import assert from 'node:assert/strict';
 import {CompanionOutreach} from '../src/voice/companion-outreach.ts';
 import {DashScopeTts} from '../src/tts.ts';
@@ -34,7 +35,7 @@ test('real OUT authority distinguishes accepted, rendered and played using the s
   const ctx={principal_id:'owner',run_id:'run',session_id:'session',tool_call_id:'call',d,speech_role:'call' as const,target:{device_id:'glasses',device_type:'glasses' as const,route_version:'route',output_modes:['text','voice']}};
   const tts=new DashScopeTts({...fakeQwenConfiguration(),call:{model:'existing-call',voice:'existing-call-voice'}},fakeTtsConfiguration),out=new OutputAuthority(f.storage,{tts});
   const done=Promise.withResolvers<void>();out.setVoiceOwner(async context=>{if((await out.readFinalized(context)).result.voice_status==='ready')done.resolve();});
-  t.after(async()=>{await out.close();tts.close();});await out.openAdmittedPrompt(ctx,'text_and_voice');
+  scope(t).defer(async()=>{await out.close();tts.close();});await out.openAdmittedPrompt(ctx,{mode:'text_and_voice'});
   await out.seal(ctx,{run_id:'run',session_id:'session',conversation_session_id:'session',status:'completed',output:'好，我在后台改。'});await done.promise;
   let value=await out.readFinalized(ctx);const text=value.chunks[0]!,voice=value.voice_chunks[0]!;
   const ack=(chunk:any,status:'accepted'|'rendered'|'played')=>({output_id:chunk.output_id,reply_id:chunk.reply_id,reply_epoch:chunk.reply_epoch,target_device_id:chunk.target_device_id,route_version:chunk.route_version,highest_contiguous_seq:1,status,observed_at:at});

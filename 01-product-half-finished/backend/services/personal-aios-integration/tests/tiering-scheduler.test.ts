@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {promises as fs} from 'node:fs';
@@ -27,7 +28,7 @@ async function fixture(t:test.TestContext,configured=false){
     t.mock.method(assembly.runtime,'monitorCapabilities',async()=>{});
     owners.push({assembly,storage});return {assembly,storage,archive};
   };
-  t.after(async()=>{for(const owner of owners){await owner.assembly.close();await owner.storage.close();}await fs.rm(root,{recursive:true,force:true});});
+  scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{for(const owner of owners){await owner.assembly.close();await owner.storage.close();}});
   return {...make(),make};
 }
 
@@ -47,8 +48,8 @@ test('unconfigured tiering still monitors reserves every 60 seconds and raises t
 test('configured tiering reports failures, skips overlapping ticks, and close joins stalled work',async t=>{
   t.mock.timers.enable({apis:['Date','setTimeout'],now:1000000});
   const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
-  t.after(()=>release.resolve());
   const {assembly,storage,archive}=await fixture(t,true),reasons:string[]=[];
+  scope(t).defer(()=>release.resolve());
   let moves=0,checks=0;
   t.mock.method(console,'error',()=>{});
   t.mock.method(storage,'monitorReserve',async()=>{checks++;return true;});
@@ -88,7 +89,7 @@ test('the same maintenance clock resumes immediately after a pack overruns its m
   t.mock.timers.enable({apis:['Date','setTimeout'],now:1000000});
   let clock=0,moves=0;t.mock.method(performance,'now',()=>clock);
   const {assembly,storage,archive}=await fixture(t,true),release=Promise.withResolvers<void>();
-  t.after(()=>release.resolve());
+  scope(t).defer(()=>release.resolve());
   t.mock.method(storage,'monitorReserve',async()=>true);
   t.mock.method(archive,'maintenance',async()=>{if(++moves===1)clock=65000;else await release.promise;});
   assembly.server.emit('listening');await turn();assert.equal(moves,1);
@@ -111,8 +112,9 @@ test('a throwing capability monitor cannot skip reserves or archive maintenance 
 
 test('a pending health probe does not hold the maintenance clock or overlap another probe; close joins it',async t=>{
   t.mock.timers.enable({apis:['setTimeout']});
-  const release=Promise.withResolvers<void>();t.after(()=>release.resolve());
+  const release=Promise.withResolvers<void>();
   const {assembly,storage,archive}=await fixture(t,true);let probes=0,reserves=0,moves=0;
+  scope(t).defer(()=>release.resolve());
   t.mock.method(assembly.runtime,'monitorCapabilities',async()=>{probes++;await release.promise;});
   t.mock.method(storage,'monitorReserve',async()=>{reserves++;return true;});
   t.mock.method(archive,'maintenance',async()=>{moves++;});

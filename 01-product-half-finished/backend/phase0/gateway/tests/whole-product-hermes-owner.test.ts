@@ -24,7 +24,6 @@ import type { NativeClient, NativeRun } from '../../../services/personal-aios-in
 import type { RealtimeBootstrapConnectedInput } from '../src/realtime-public-control-runtime.ts';
 import { startDemoRoamingGateway } from '../src/main.ts';
 import { GATEWAY_HOST_HEADER, GATEWAY_PORT } from '../src/gateway-binding.ts';
-import { QWEN38_ORCAROUTER_CANARY_PROFILE } from '../src/qwen38-provider-adapter.ts';
 import { makePublicControl } from './whole-product-public-owner-fixture.ts';
 
 const SECRET = Buffer.alloc(32, 1).toString('base64url');
@@ -68,13 +67,10 @@ test('whole-product constructor selects Hermes before FinalTranscript/SourceMedi
   const calls:string[]=[];
   const central={} as CentralTextResources;
   const pool={end:async()=>{calls.push('pool.close');}} as never;
-  const forbidden=()=>{throw new Error('LEGACY_RESOURCE_ALLOCATED');};
   const ports:Partial<WholeProductOwnerPorts>={
     createPool:()=>{calls.push('pool');return pool;},inspectPostgres:async()=>{calls.push('pg.probe');return true;},
-    createSourceMedia:forbidden,createFinalTranscript:forbidden,
     createPublicOwner:async input=>{calls.push('public.owner');assert.equal(input.executionOwner,'hermes_text');
       assert.equal(input.central,central);assert.equal(input.inputReadiness,inputReadiness);
-      assert.equal(input.finalTranscriptEvidence,undefined);assert.equal(input.sourceMedia,undefined);
       return makePublicControl().handoff;},
   };
   const result=await createRayneoPersistentProductionHandoff({executionOwner:'hermes_text',product_resources:resources.config,central,inputReadiness},ports);

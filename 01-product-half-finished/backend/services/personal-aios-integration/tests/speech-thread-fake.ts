@@ -10,13 +10,16 @@ channel.postMessage({kind:config.speaker_only?'speaker_started':config.call_only
 const hold=new Int32Array(new SharedArrayBuffer(4)),vads=new Map<number,{tail:number;speech:boolean}>(),spots=new Map<number,number>();
 let next=1;
 port.on('message',(request:ThreadRequest)=>{
-  channel.postMessage({kind:'dispatched',op:request.op,...('samples' in request?{length:request.samples.length,buffer_bytes:request.samples.buffer.byteLength}:{})});
+  channel.postMessage({kind:'dispatched',op:request.op,...('samples' in request?{length:request.samples.length,buffer_bytes:request.samples.buffer.byteLength}:{}),...(request.op==='embed'?{denoise:Boolean(request.denoise),speaker_only:Boolean(config.speaker_only)}:{})});
   let value:unknown=null;
   if(request.op==='transcribe'){
     if(request.samples[0]===-1)Atomics.wait(hold,0,0,request.samples.length);
     if(request.samples[0]===-2)process.exit(3);
     value={text:`fake:${request.samples.length}`};
-  } else if(request.op==='embed')value=new Float32Array(4).fill(request.samples.length);
+  } else if(request.op==='embed'){
+    if(request.denoise&&(!config.speaker_only||!config.denoiser))return port.postMessage({id:request.id,ok:false,code:'SPEECH_DENOISER_NOT_CONFIGURED',status:503} satisfies ThreadReply);
+    value=new Float32Array(4).fill(request.denoise?-request.samples.length:request.samples.length);
+  }
   else if(request.op==='vad_open'||request.op==='kws_open'){value=next++;request.op==='vad_open'?vads.set(value as number,{tail:0,speech:false}):spots.set(value as number,0);}
   else if(request.op==='vad_write'){
     if(config.call_only&&request.samples[0]===-1)Atomics.wait(hold,0,0,200);

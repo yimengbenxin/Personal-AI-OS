@@ -2,6 +2,8 @@ package com.personalaios.glasses
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.MediaPlayer
 import io.livekit.android.room.datastream.incoming.ByteStreamReceiver
 import kotlinx.coroutines.CancellationException
@@ -32,7 +34,7 @@ internal fun cancelPlaybackControl(packet: JSONObject): JSONObject =
 class VoicePlayback(private val context: Context, private val scope: CoroutineScope,
     private val replies: () -> FormalReplies?, private val send: (JSONObject) -> Unit,
     private val onError: (Exception) -> Unit,
-    private val onPlayback: (JSONObject, Boolean) -> Unit = { _, _ -> }) {
+    private val onPlayback: (JSONObject, Boolean, Boolean) -> Unit = { _, _, _ -> }) {
     private val queued = mutableListOf<Pair<JSONObject, File>>()
     private val receiving = mutableMapOf<Job, JSONObject>()
     private val cancellation = Mutex()
@@ -77,10 +79,12 @@ class VoicePlayback(private val context: Context, private val scope: CoroutineSc
                 while (!this@VoicePlayback.inCall) {
                     val item = queued.firstOrNull { authority.canPlay(it.first) } ?: break
                     queued.remove(item); playing = item.first
+                    var played = false
                     try {
-                        play(item.second, item.first)
-                        if (replies() === authority && authority.canPlay(item.first)) send(authority.played(item.first))
-                    } finally { authority.releaseVoice(item.first); onPlayback(item.first, false); playing = null }
+                        val completed = play(item.second, item.first)
+                        played = completed && !this@VoicePlayback.inCall && replies() === authority && authority.canPlay(item.first)
+                        if (played) send(authority.played(item.first))
+                    } finally { authority.releaseVoice(item.first); onPlayback(item.first, false, played); playing = null }
                 }
             } catch (error: CancellationException) { throw error }
             catch (error: Exception) { onError(error) }
@@ -149,29 +153,45 @@ class VoicePlayback(private val context: Context, private val scope: CoroutineSc
         }
     }
 
-    private suspend fun play(file: File, packet: JSONObject) {
+    private suspend fun play(file: File, packet: JSONObject): Boolean {
         try {
-            withContext(Dispatchers.Main) {
-                val player = MediaPlayer()
+            return withContext(Dispatchers.Main) {
+                if (inCall) return@withContext false
+                val audioManager = context.getSystemService(AudioManager::class.java)
+                val attributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
+                val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                    .setAudioAttributes(attributes)
+                    .setOnAudioFocusChangeListener({ change ->
+                        if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                            voice?.cancel()
+                        }
+                    }, android.os.Handler(android.os.Looper.getMainLooper())).build()
+                if (audioManager?.requestAudioFocus(focusRequest) == AudioManager.AUDIOFOCUS_REQUEST_FAILED)
+                    return@withContext false
                 try {
-                    player.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
-                    player.setDataSource(file.path)
-                    suspendCancellableCoroutine<Unit> { done ->
-                        player.setOnPreparedListener {
-                            if (done.isActive) {
-                                try { it.start(); onPlayback(packet, true) }
-                                catch (error: Exception) { done.resumeWithException(error) }
+                    val player = MediaPlayer()
+                    try {
+                        player.setAudioAttributes(attributes)
+                        player.setDataSource(file.path)
+                        suspendCancellableCoroutine<Boolean> { done ->
+                            done.invokeOnCancellation { try { player.stop() } catch (_: Exception) {} }
+                            player.setOnPreparedListener {
+                                if (done.isActive) {
+                                    if (inCall) { done.resume(false); return@setOnPreparedListener }
+                                    try { it.start(); onPlayback(packet, true, false) }
+                                    catch (error: Exception) { done.resumeWithException(error) }
+                                }
                             }
+                            player.setOnCompletionListener { if (done.isActive) done.resume(true) }
+                            player.setOnErrorListener { _, what, extra ->
+                                if (done.isActive) done.resumeWithException(IllegalStateException("Voice playback failed $what/$extra"))
+                                true
+                            }
+                            player.prepareAsync()
                         }
-                        player.setOnCompletionListener { if (done.isActive) done.resume(Unit) }
-                        player.setOnErrorListener { _, what, extra ->
-                            if (done.isActive) done.resumeWithException(IllegalStateException("Voice playback failed $what/$extra"))
-                            true
-                        }
-                        player.prepareAsync()
-                    }
-                } finally { player.release() }
+                    } finally { player.release() }
+                } finally { audioManager?.abandonAudioFocusRequest(focusRequest) }
             }
         } finally { file.delete() }
     }

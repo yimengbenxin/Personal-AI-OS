@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -34,7 +35,7 @@ async function legacy(t:test.TestContext){
   const ctx={principal_id:'owner',run_id:completed.run_id,session_id:'session',tool_call_id:'final-buffer',d,
     target:{device_id:'mac',device_type:'mac' as const,route_version:'fixture',output_modes:['text']}};
   const runtimes=[first];
-  t.after(async()=>{for(const runtime of runtimes)await runtime.close();await storage.close();await rm(root,{recursive:true,force:true});});
+  scope(t).defer(()=>rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{for(const runtime of runtimes)await runtime.close();await storage.close();});
   return {root,storage,d,key,completed,ctx,output,runtimes};
 }
 
@@ -63,7 +64,7 @@ test('retained legacy terminal snapshot completes delivery after restart without
 // on a device that is not connected, and the owner's other terminals up but unable to take it.
 async function glasses(t:test.TestContext,aged:boolean,say:boolean){
   const root=await mkdtemp(join(tmpdir(),'paios-glasses-output-')),storage=new PosixStorage(root),session='session',skill='fixed',run='wake-run';
-  t.after(async()=>{await storage.close();await rm(root,{recursive:true,force:true});});
+  scope(t).defer(()=>rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{await storage.close();});
   const text=await new UnifiedIngress(new RawArchive(storage,8192)).accept({schema_version:EVENT_SCHEMA,event_id:'wake-skeleton',device_id:'mac',device_type:'mac',
     captured_at:'2026-10-18T14:16:00.000Z',source:{channel:'text'},media_type:'text',mime:'text/plain;charset=utf-8',representation:'uploaded_original',payload:Buffer.from('skeleton')},
     {principal_id:'owner',device_id:'mac',device_type:'mac',consent_ref:'fixture',channel:'text',submission:'explicit_text'});
@@ -95,9 +96,9 @@ test(`a recovered glasses reply ${state==='retry'?'with say is retried inside th
   const admission=new RunAdmission(f.storage,native,policy);
   const runtime=new PersonalAIOSRuntime({storage:f.storage,native,admission,output:f.output,archive:new RawArchive(f.storage,8192),
     devices:[{...device,capabilities:['display','chat_ui'] as const}],skill:'fixed',max_read_bytes:8192,automatic_output:{onError:error=>errors.push(error)}});
-  t.after(()=>runtime.close());await runtime.configureTimeline({directory:join(f.root,'timeline')});
+  scope(t).defer(()=>runtime.close());await runtime.configureTimeline({directory:join(f.root,'timeline')});
   // The phone and Mac are up but cannot take a reply that belongs to the glasses' voice session.
-  let shown=0;t.after(await runtime.watchCare(await runtime.authenticate('fixture-token'),async()=>{shown++;return false;}));
+  let shown=0;scope(t).defer(await runtime.watchCare(await runtime.authenticate('fixture-token'),async()=>{shown++;return false;}));
   await admission.recover();
   if(state==='expired'){
     await until(async()=>!(await f.storage.list('admission-inputs')).includes(f.key));

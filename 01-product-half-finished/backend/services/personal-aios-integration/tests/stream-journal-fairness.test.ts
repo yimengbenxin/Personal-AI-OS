@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {promises as fs} from 'node:fs';
@@ -17,7 +18,7 @@ const chunk=(seq:number):TrackChunk=>({track_id:'mic',stream_epoch:'epoch',seq,m
   source_range:{kind:'interval',timebase_id:'samples',stream_epoch:'epoch',start_ms:seq*100,end_ms:(seq+1)*100}});
 async function fixture(t:test.TestContext,count:number){
   const root=await fs.mkdtemp(join(tmpdir(),'stream-journal-fairness-')),storage=new PosixStorage(root,{layout:'records',min_free_bytes:1,min_free_inodes:1});
-  t.after(async()=>{await storage.close();await fs.rm(root,{recursive:true,force:true});});
+  scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{await storage.close();});
   const writer=new StreamArchive(storage,budget);let saved:Awaited<ReturnType<StreamArchive['append']>>|undefined;
   for(let start=0;start<count;start+=64){const inputs=Array.from({length:Math.min(64,count-start)},(_,n)=>({event:raw(),trusted,received_at:at,chunk:chunk(start+n)}));
     saved=(await writer.appendBatch(inputs,{max_chunks:64,max_bytes:12800})).at(-1);}
@@ -82,7 +83,7 @@ test('journal admission budget remains global across independent sessions',async
 
 test('same-session durable ingress is recoverable while a cold read delays its published receipt',async t=>{
   const {storage,saved}=await fixture(t,128),archive=new RawArchive(storage,1000000,()=>at,budget),read=storage.read.bind(storage);
-  t.after(()=>archive.close());
+  scope(t).defer(()=>archive.close());
   const first=digest([saved.event.raw_ref,1]),entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
   let firstReads=0,published=false;
   t.mock.method(storage,'read',async(namespace:string,key:string)=>{

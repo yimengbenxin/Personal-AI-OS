@@ -2,6 +2,7 @@ import {promises as fs} from 'node:fs';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {canonical, check, ContractError, digest} from '../contracts.ts';
+import type {PlatformOperation} from '../platform-operation.ts';
 import type {StoragePort} from '../memory/storage-entry.ts';
 import {receipt, to_mcp_result} from '../../../../../../capability/sdk/ts/receipt.ts';
 import {PERSONALITY_LIMIT, preferenceHeading, preferenceFrame, validatePreferences} from './preferences.ts';
@@ -75,6 +76,19 @@ export class PersonalityZone {
       } finally {await fs.rm(temporary, {force: true});}
     });
   }
+}
+
+export function operations({zone, memoryProfile}: {
+  zone: PersonalityZone;
+  memoryProfile: (principal_id: string) => string | undefined;
+}): PlatformOperation[] {
+  return [{id: 'platform:personality_zone', owner_scope: true, invalid_code: 'PERSONALITY_ARGUMENT_INVALID',
+    async run(args, {principal_id, call_key}) {
+      const result = await zone.call(principal_id, args, call_key);
+      const home = memoryProfile(principal_id);
+      if (result.status === 'committed' && home) await zone.project(principal_id, home);
+      return result;
+    }}];
 }
 
 /** The existing self_change authority recognizes only this built-in ordinary preference tool. All other releases keep their gate. */

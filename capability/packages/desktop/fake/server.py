@@ -15,8 +15,6 @@ fixtures = json.loads((directory / 'tests/contract.yaml').read_text())['cases']
 
 
 async def listing(context, params):
-    for tool in tools:
-        tool['inputSchema']['properties']['owner_requested'] = {'type': 'boolean'}
     return ListToolsResult(tools=[Tool.model_validate(tool) for tool in tools])
 
 

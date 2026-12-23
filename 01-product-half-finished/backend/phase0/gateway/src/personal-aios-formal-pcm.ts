@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: core
+ * responsibility: Capture formal microphone audio and resolve archived voice windows.
+ * invariants: Input is mono 16 kHz Int16 PCM and voiceprint windows are audit-only.
+ * forbidden: Do not route voiceprint samples as ordinary voice requests.
+ * entry_usage: Call createFormalPcmIngress(options) and use voice, wake and finishSession for the bound session.
+ */
 import {DurableCaptureDetached} from '../../../services/personal-aios-integration/src/memory/archive-entry.ts';
 import {SourceMediaAdmissionError} from './source-media-admission.ts';
 import {SourceClockUnavailableError,sourceStorageUnavailable,type SealedSourceSpan} from './source-media-clock.ts';
@@ -43,7 +50,7 @@ type PcmCallTrack={call_id:string;track:'pre_call_ambient'|'microphone'};
 type PcmLane = {epoch: string; eventId: string; samples: number; seq: number; archived?: number; voice?: string; purpose?: VoiceWindowPurpose;context?:number;microphone_id?:string|undefined;reported?:{captured_at_ms:number;received_at_ms:number};processingGap?:boolean;admissionGap?:boolean;captureGap?:boolean};
 type WakePcm={context?:PcmCaptureContext;ready:Promise<void>;release?:Promise<void>;closing:boolean;call:string;seq:number;samples:number;lastEnd?:number;controller:ReadableStreamDefaultController<PcmFrame>;stream:ReadableStream<PcmFrame>};
 type ActivePcm = {track?: RemoteTrack;wire?:WakePcm; reader?: ReadableStreamDefaultReader<PcmFrame>;
-  admitted?:Promise<void>; stopped: boolean; cancellation?: Promise<void>; done?: Promise<void>;
+  admitted?:Promise<void>; stopped: boolean; stopReason?: string; cancellation?: Promise<void>; done?: Promise<void>;
   lane?: PcmLane; baseEpoch?: string; continuity?: string; durable?: Map<string, PcmArchiveSnapshot>; unpublished?:Map<string,string>;settle?: () => Promise<void>;
   /** Lanes whose archived input was reported exhausted; endLane queues that report behind the lane's own appends. */
   groups?:Map<string,PcmCallTrack>;bound?:Set<string>;principal?:string;finished?: Map<string,Promise<void>>; endLane?: (eventId: string,endedBy:string) => void};
@@ -66,6 +73,8 @@ export function createFormalPcmIngress(options: {
   max_archive_chunk_bytes?:number;
   /** A wake attempt releases this source-owned archive only after directed owner speech. */
   captureDecision?():Promise<boolean>|undefined;
+  /** Defer 5-minute ambient lane rollover while a live call utterance is active. */
+  deferRollover?:()=>boolean;
 }) {
   const {archive_batch:batch,...captureBudget}=options.budget;
   if(batch)check(Object.values(batch).every(n=>Number.isSafeInteger(n)&&n>0)&&batch.max_delay_ms<=1000&&batch.max_frames<=Math.min(64,options.budget.max_pending_frames)&&batch.max_bytes<=options.budget.max_pending_bytes&&batch.max_bytes>=options.budget.max_frame_samples*2,'FORMAL_PCM_BATCH_BUDGET');
@@ -128,6 +137,7 @@ export function createFormalPcmIngress(options: {
     const current = active;
     if (current) {
       current.stopped = true;
+      current.stopReason ??= reason;
       await cancelReader(current);
     }
   };
@@ -167,20 +177,25 @@ export function createFormalPcmIngress(options: {
     if(closed||revision!==setupRevision)return;
     options.onSource?.(source);
     const binding=canonical(input.currentBinding),roomPort=options.participant.roomPort;
+    let reattachingWire = false;
     if(wire?.context){
-      check(active?.wire===wire&&!active.stopped,'WAKE_PCM_SOURCE_REQUIRED',409);
       const original=wire.context.capture;
       check(capture.binding.userId===original.binding.userId&&capture.binding.deviceId===original.binding.deviceId&&
         capture.binding.continuityId===original.binding.continuityId&&source.device_type===original.trusted.device_type,
         'WAKE_PCM_SOURCE_CHANGED',403);
-      if(registration?.room!==roomPort){
-        check(roomPort?.on&&roomPort.off&&roomPort.isConnected!==false,'FORMAL_PCM_ROOM_REQUIRED',503);
-        detach?.();const disconnected=()=>{void stop('room_disconnected').catch(options.onError);};
-        roomPort.on(RoomEvent.Disconnected,disconnected);detach=()=>roomPort.off!(RoomEvent.Disconnected,disconnected);
+      if(active?.wire===wire&&!active.stopped){
+        if(registration?.room!==roomPort){
+          check(roomPort?.on&&roomPort.off&&roomPort.isConnected!==false,'FORMAL_PCM_ROOM_REQUIRED',503);
+          detach?.();const disconnected=()=>{void stop('room_disconnected').catch(options.onError);};
+          roomPort.on(RoomEvent.Disconnected,disconnected);detach=()=>roomPort.off!(RoomEvent.Disconnected,disconnected);
+        }
+        wire.context={credential:nextCredential,capture,revision};credential=nextCredential;currentSourceRoute=source.route_version;
+        registration={binding,audio:input.enabledMedia.audio,room:roomPort,transport:'wire'};
+        return;
       }
-      wire.context={credential:nextCredential,capture,revision};credential=nextCredential;currentSourceRoute=source.route_version;
-      registration={binding,audio:input.enabledMedia.audio,room:roomPort,transport:'wire'};
-      return;
+      check(active?.wire===wire&&active.stopped&&active.stopReason==='room_disconnected'&&!wire.closing&&failure===undefined,'WAKE_PCM_SOURCE_REQUIRED',409);
+      check(roomPort?.on&&roomPort.off&&roomPort.remoteParticipants&&roomPort.isConnected!==false,'FORMAL_PCM_ROOM_REQUIRED',503);
+      reattachingWire=true;
     }
     if(registration?.binding===binding&&(wire||registration.audio===input.enabledMedia.audio)&&registration.room===roomPort&&registration.transport===(wire?'wire':'rtp')){
       if(failure!==undefined)throw failure;
@@ -221,6 +236,7 @@ export function createFormalPcmIngress(options: {
       const admission=options.participant.admission;
         check(!active,'FORMAL_PCM_TRACK_ACTIVE',409);
         const reader=makeReader();
+        const wireStream=wire?.stream;
         const current:ActivePcm = {reader,stopped:false,...(track?{track}:{}),...(wire?{wire}:{})};
         const admitted=Promise.withResolvers<void>();current.admitted=admitted.promise;
         const ownsCurrent=()=>active===current&&generation===expected;
@@ -343,7 +359,9 @@ export function createFormalPcmIngress(options: {
               }
               const full=!wire&&!callFrame&&((voiceFrame?voiceFrames:frames)>=options.budget.max_pending_frames||(voiceFrame?voiceBytes:queuedBytes)+bytes>options.budget.max_pending_bytes);
               // max_samples bounds one archived event; a long capture rolls to a fresh ambient lane.
-              if (current.lane!.samples + frame.samplesPerChannel > ambientSamples && !current.lane!.voice)
+              const exceedsAmbient = current.lane!.samples + frame.samplesPerChannel > ambientSamples;
+              const exceedsHardCap = current.lane!.samples + frame.samplesPerChannel > options.budget.max_samples;
+              if (!current.lane!.voice && (exceedsHardCap || exceedsAmbient && !options.deferRollover?.()))
                 switchLane(current, 'ambient', `rollover:${total}`);
               check(current.lane!.samples + frame.samplesPerChannel <= options.budget.max_samples, 'FORMAL_PCM_SAMPLE_BUDGET', 413);
               const lane = current.lane!, eventId = lane.eventId, samples = lane.samples;
@@ -373,7 +391,7 @@ export function createFormalPcmIngress(options: {
               const acknowledged=Promise.withResolvers<void>();let released=false,sourceRaw:RawEvent|undefined;
               const admitted=()=>{if(released)return;released=true;
                 payload.fill(0);payload=Buffer.alloc(0);if(sourceRaw)sourceRaw.payload=new Uint8Array();
-                frames--;queuedBytes-=bytes;if(wire)wire.samples-=frame.samplesPerChannel;if(voiceFrame){voiceFrames--;voiceBytes-=bytes;}acknowledged.resolve();};
+                frames--;queuedBytes-=bytes;if(wire&&wire.stream===wireStream)wire.samples-=frame.samplesPerChannel;if(voiceFrame){voiceFrames--;voiceBytes-=bytes;}acknowledged.resolve();};
               // Operation failures are reported by their capture/archive owner; this set owns draining.
               const retained=Promise.allSettled([completion.promise,heard]);
               pendingAppends.add(retained);void retained.then(()=>pendingAppends.delete(retained),()=>pendingAppends.delete(retained));
@@ -504,7 +522,17 @@ export function createFormalPcmIngress(options: {
     for (const [event,listener] of listeners) room.on(event,listener);
     detach = () => {for (const [event,listener] of listeners) room.off!(event,listener);};
     registration={binding,audio:input.enabledMedia.audio,room:roomPort,transport:wire?'wire':'rtp'};
-    if(wire){if(!wire.closing)attachReader(()=>wire.stream.getReader(),`wake:${wire.call}`);}else rescan();
+    if(wire){
+      if(!wire.closing){
+        if(reattachingWire){
+          let controller!:ReadableStreamDefaultController<PcmFrame>;
+          wire.stream=new ReadableStream<PcmFrame>({start:value=>{controller=value;}});
+          wire.controller=controller;
+          wire.samples=0;
+        }
+        attachReader(()=>wire.stream.getReader(),`wake:${wire.call}`);
+      }
+    }else rescan();
   };
   const bindCall=async(current:ActivePcm,eventId:string,rawRef:string)=>{
     const group=current.groups?.get(eventId);if(group&&!current.bound?.has(eventId)){await options.runtime.existingArchive().bindCallTrack(rawRef,{...group,principal_id:current.principal!});current.bound?.add(eventId);}
@@ -608,7 +636,7 @@ export function createFormalPcmIngress(options: {
     },
     append:async(call:string,frame:{seq:number;captured_at_ms:number;sample_rate:16000;pcm_s16le_base64:string;microphone_id?:string})=>{
       const wire=wakeInput;check(wire?.call===call&&!wire.closing&&!closed&&
-        !(active?.wire===wire&&active.stopped),'WAKE_PCM_CALL_REQUIRED',409);
+        (wire.context?active?.wire===wire&&!active.stopped:!(active?.wire===wire&&active.stopped)),'WAKE_PCM_CALL_REQUIRED',409);
       check(Number.isSafeInteger(frame.seq)&&frame.seq===wire.seq,'WAKE_PCM_SEQUENCE_INVALID',409);
       check(frame.sample_rate===16000&&Number.isFinite(frame.captured_at_ms)&&typeof frame.pcm_s16le_base64==='string'&&frame.pcm_s16le_base64.length<=4268&&
         /^[A-Za-z0-9+/]+={0,2}$/u.test(frame.pcm_s16le_base64),'WAKE_PCM_FRAME_INVALID',422);
@@ -639,11 +667,26 @@ export function createFormalPcmIngress(options: {
       })();
     },
   };
-  return {voice,wake,route,finishSession,capturing:()=>!!active&&!active.stopped,tap:(listener:(pcm:Int16Array,archive?:Promise<PcmArchiveSnapshot|undefined>,microphone_id?:string)=>void|Promise<void>)=>{taps.add(listener);return()=>{taps.delete(listener);};},onBootstrapConnected:(input:RealtimeBootstrapConnectedInput)=>{
-      lastInput=input;
-      const work=setup(input).catch(error=>{throw error instanceof Error&&/^[A-Z][A-Z0-9_]*$/.test(error.message)?error:new Error('FORMAL_PCM_SOURCE_SETUP_FAILED',{cause:error});});pending.add(work);
-      void work.then(()=>pending.delete(work),()=>pending.delete(work));return work;
-    },stop,close,
+  const onBootstrapConnected = (input: RealtimeBootstrapConnectedInput) => {
+    lastInput = input;
+    const work = setup(input).catch(error => {
+      throw error instanceof Error && /^[A-Z][A-Z0-9_]*$/.test(error.message)
+        ? error : new Error('FORMAL_PCM_SOURCE_SETUP_FAILED', {cause: error});
+    });
+    pending.add(work);
+    void work.then(() => pending.delete(work), () => pending.delete(work));
+    return work;
+  };
+  const onCredentialRefreshed = (input: RealtimeBootstrapConnectedInput): Promise<void> => {
+    if (!closed && !wakeInput?.context && registration?.binding === canonical(input.currentBinding) &&
+      registration.room === options.participant.roomPort && registration.audio === input.enabledMedia.audio &&
+      registration.transport === 'rtp' && failure === undefined) {
+      lastInput = input;
+      return Promise.resolve();
+    }
+    return onBootstrapConnected(input);
+  };
+  return {voice,wake,route,finishSession,capturing:()=>!!active&&!active.stopped,tap:(listener:(pcm:Int16Array,archive?:Promise<PcmArchiveSnapshot|undefined>,microphone_id?:string)=>void|Promise<void>)=>{taps.add(listener);return()=>{taps.delete(listener);};},onBootstrapConnected,onCredentialRefreshed,stop,close,
     drain:async()=>{await Promise.allSettled([active?.done,...pendingAppends]);},
     source:async()=>{check(credential,'FORMAL_PCM_SOURCE_NOT_CONNECTED',503);return options.runtime.authenticate(credential);},
     capture:async()=>{check(credential,'FORMAL_PCM_SOURCE_NOT_CONNECTED',503);return options.authority.capture(credential);},

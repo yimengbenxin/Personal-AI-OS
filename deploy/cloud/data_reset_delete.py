@@ -1,3 +1,9 @@
+# AI_NATIVE_SPEC
+# role: infra
+# responsibility: Execute the RQ-102 forward-only deletion state machine after writers stop and surviving copies are verified.
+# invariants: Deletes nothing before verified cold coverage or validated offsite receipt; fences service start via durable journal and resumes forward only.
+# forbidden: Do not restore cleared history onto the host or swallow post-deletion local verification failures.
+# entry_usage: Imported by data_reset.py and reset tests to drive the staged deletion and finishing verification phases.
 """RQ-102 delete: plan with writers stopped, verify the surviving copy, then delete forward.
 
 Before verified complete cold coverage or a validated offsite copy receipt nothing is deleted. A failure discards

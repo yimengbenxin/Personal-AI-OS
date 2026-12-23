@@ -3,7 +3,7 @@ name: owner-mac
 description: 在已经授权的主人 Mac 运行命令、读写与传输文件，并通过 mcp__owner_mac__computer_use 和 CuaDriver 操作应用。
 ---
 
-用 `mcp__owner_mac__exec/read/write/fetch/put/computer_use`。设备必须在线并配对，所有调用绑定当前主人运行；多台在线时指定准确 `device_id`。`owner_requested` 只在主人明确要求本次操作时为真，网关消费它；不要传 `effect` 或自行提供身份字段。
+用 `mcp__owner_mac__exec/read/write/fetch/put/computer_use`。设备必须在线并配对，所有调用绑定当前主人运行；多台在线时指定准确 `device_id`。不要传 `effect` 或自行提供身份字段。
 
 `exec` 沿用主人 Mac SSH 模式。`fetch`、`put` 沿用现有 25 MiB 文件传输，不把二进制数据放进对话。文件读取与操作不扩大已有授权。
 

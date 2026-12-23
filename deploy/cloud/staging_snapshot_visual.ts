@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: infra
+ * responsibility: Cut and verify staging-only visual memory catalogues against L5 inventories without mutating source SQLite databases.
+ * invariants: Validates paios.visual-memory.v2 and paios.staging.visual.v1 schemas, rejects symlinks and unsafe frame paths via O_NOFOLLOW, and checks native L5 stream references.
+ * forbidden: Do not open source visual.sqlite read-write, follow symlinks under frames/, or accept mismatched frame counts or missing L5 refs.
+ * entry_usage: Invoked by staging snapshot pipelines and verified by visual snapshot tests.
+ */
 /** Staging-only visual catalogue cut. Never opens the source SQLite database. */
 import {constants,promises as fs} from 'node:fs';
 import {join,resolve} from 'node:path';

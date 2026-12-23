@@ -55,6 +55,8 @@ def product(tmp_path, monkeypatch):
                            release=lambda name: tmp_path, runner=lambda path: run, definition=lambda path: {'services': services},
                            lock_path=lambda: state / 'release.lock', locked=locked)
     write(tmp_path, 'deploy/cloud/.build/production.json', json.dumps(host.config))
+    write(tmp_path, 'deploy/cloud/release-contract.json',
+          json.dumps({'service_roles': json.loads((ROOT / 'deploy/cloud/release-contract.json').read_text())['service_roles']}))
     contexts = []
     def context(host, release_dir, cold=True):
         contexts.append({'writers_active': bool({'gateway', 'hermes', 'workshop', 'workshop-link', 'release-watchdog'} & active),
@@ -110,11 +112,12 @@ def test_delete_stops_migrates_backs_up_deletes_then_starts_and_holds_the_releas
     assert 'synthetic-private-history-marker' not in output and 'synthetic-credential-never-print' not in output
     calls = product.calls
     stop = index(calls, lambda c: c[0] == 'stop' and 'gateway' in c)
-    assert index(calls, lambda c: c == ['drain']) < stop < index(calls, lambda c: 'migrate' in c) < calls.index(['reset'])
+    assert index(calls, lambda c: c == ['drain']) < stop < index(calls, lambda c: c[0] == 'up' and 'postgres' in c) < calls.index(['reset'])
+    assert not any('migrate' in c for c in calls)
     assert calls.index(['reset']) < index(calls, lambda c: c[0] == 'up' and 'gateway' in c)
     assert index(calls, lambda c: c[0] == 'stop' and 'release-watchdog' in c) < calls.index(['reset'])
     assert 'release-watchdog' in product.active and 'gateway' in product.active
-    assert product.contexts == [{'writers_active': False, 'migrated': True}]
+    assert product.contexts == [{'writers_active': False, 'migrated': False}]
 
 
 def test_failure_before_the_receipt_restarts_services_on_unchanged_data(product):

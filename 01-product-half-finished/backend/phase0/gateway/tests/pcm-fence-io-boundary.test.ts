@@ -87,3 +87,20 @@ test('real fence without borrowed-client reader fails before archive, never uses
  const f=fixture();const permission=createSourceMediaPermission({readCurrentBinding:async()=>f.current,equality:createProductionStructuralEquality(),credentialFence:f.fence,now:()=>at});
  await assert.rejects(permission.withPermission(binding,'audio',async()=>assert.fail()),/MEDIA_ADMISSION_READER_REQUIRED/);assert.equal(f.borrowed,0);
 });
+
+test('withPermission reuses an outer managed transaction client on a max1 pool without nesting',async()=>{
+ const f=fixture();let inspected=0;const modes:(boolean|undefined)[]=[];
+ const p=createSourceMediaPermission({
+  readCurrentBinding:async()=>assert.fail('outer client must not open pooled read'),
+  readCurrentBindingInAdmission:async(c,_lookup,readOptions)=>{assert.equal(c,f.client);assert.equal(isManagedTransactionClient(c),true);modes.push(readOptions?.readOnly);return f.current;},
+  equality:createProductionStructuralEquality(),credentialFence:f.fence,now:()=>at,
+ });
+ const result=await withTransaction(f.pool as never,async outerClient=>{
+  assert.equal(f.borrowed,1);
+  return p.withPermission(binding,'audio',async()=> 'ok',async client=>{
+   assert.strictEqual(client,outerClient);inspected++;
+  },outerClient);
+ });
+ assert.equal(result,'ok');assert.equal(inspected,1);assert.deepEqual(modes,[true,undefined]);assert.equal(f.borrowed,0);
+ assert.equal(f.statements.filter(s=>s==='BEGIN').length,1);
+});

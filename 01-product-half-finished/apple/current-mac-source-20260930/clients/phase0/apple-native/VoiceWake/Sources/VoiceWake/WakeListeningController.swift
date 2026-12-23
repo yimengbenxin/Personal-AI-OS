@@ -52,7 +52,7 @@ public final class WakeListeningController: @unchecked Sendable {
         self.init(factory: {
             guard let modelID else { throw WakeWordError.missingAsset("authority startup snapshot") }
             return try WakeWordDetector(modelID: modelID)
-        }, onWake: onWake, onState: onState)
+        }, onWake: onWake, onState: onState, initialModelSelection: modelID ?? "")
     }
     public func selectModel(_ modelID: String?) {
         let changed = locked { () -> Bool in
@@ -94,19 +94,15 @@ public final class WakeListeningController: @unchecked Sendable {
          onWake: @escaping @Sendable (UInt64) -> Void,
          onState: @escaping @Sendable (WakeListeningPhase, String?) -> Void,
          captureTimeout: TimeInterval = 2,
-         now: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+         now: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+         initialModelSelection: String? = nil) {
         self.onWake = onWake
         self.onState = onState
         self.captureTimeout = captureTimeout
         self.now = now
-        worker.async { [weak self] in
-            guard let self else { return }
-            do {
-                self.detector = try factory()
-                self.locked { self.loaded = true }
-            } catch { self.locked { self.error = error.localizedDescription } }
-            self.notify()
-        }
+        self.modelSelection = initialModelSelection
+        self.pendingFactory = factory
+        loadPendingDetector()
     }
 
     deinit { captureTimer?.cancel() }
@@ -219,17 +215,17 @@ public final class WakeListeningController: @unchecked Sendable {
 
     private func drain() {
         while true {
-            let batch = locked { () -> ([Float], Int, UInt64)? in
-                guard currentPhase == .localReady, !pending.isEmpty else {
+            let batch = locked { () -> ([Float], Int, UInt64, WakeDetecting)? in
+                guard currentPhase == .localReady, !pending.isEmpty, let detector else {
                     draining = false
                     return nil
                 }
                 let samples = pending
                 pending = []
                 inFlightSeconds = Double(samples.count) / Double(rate)
-                return (samples, rate, epoch)
+                return (samples, rate, epoch, detector)
             }
-            guard let (samples, sampleRate, generation) = batch, let detector else { return }
+            guard let (samples, sampleRate, generation, detector) = batch else { return }
             if detectorEpoch != generation { detector.reset(); detectorEpoch = generation }
             let heard = detector.accept(samples: samples, sampleRate: sampleRate)
             let valid = locked { () -> Bool in

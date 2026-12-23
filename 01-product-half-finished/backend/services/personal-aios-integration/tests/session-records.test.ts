@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {promises as fs} from 'node:fs';
@@ -12,7 +13,7 @@ import type {FinalSession} from '../src/session-records.ts';
 
 async function fixture(t:test.TestContext){
   const root=await fs.mkdtemp(join(tmpdir(),'paios-session-records-')),storage=new PosixStorage(root);
-  t.after(async()=>{await storage.close();await fs.rm(root,{recursive:true,force:true});});
+  scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{await storage.close();});
   const chunks=[Buffer.from('first pcm block'),Buffer.from('second pcm block')],whole=Buffer.concat(chunks);
   const metadata=Buffer.from(canonical({schema:'journal',revision:2})),key=sha256(metadata),alias=digest({slot:1});
   const record:FinalSession={schema:'paios.session.final.v1',raw_ref:`l5:${digest({session:1})}`,object_hash:sha256(whole),bytes:whole.length,
@@ -99,7 +100,7 @@ test('ownership and incomplete cleanup survive restart; final conflicts roll bac
 
 test('folded raw reads use cold whole objects and verify the original slice hash',async t=>{
   const f=await fixture(t),storage=new PosixStorage(f.root,{cold:{url:'http://127.0.0.1:1',username:'test',password_file:'/unused'}});
-  t.after(()=>storage.close());await storage.publishFinal(f.record);let calls=0;
+  scope(t).defer(()=>storage.close());await storage.publishFinal(f.record);let calls=0;
   storage.cold!.read=async(namespace,key)=>{calls++;assert.equal(namespace,'objects');assert.equal(key,f.record.object_hash);return f.whole;};
   assert.deepEqual(await storage.read('objects',sha256(f.chunks[1]!)),f.chunks[1]);assert.equal(calls,1);
   storage.cold!.read=async()=>Buffer.alloc(f.whole.length);
@@ -160,7 +161,7 @@ test('read-only storage reads folded sessions without changing files and rejects
 test('read-only reads a closed store from a private copy and never creates sidecars',async t=>{
   const f=await fixture(t);await f.storage.publishFinal(f.record);await f.storage.close();
   const before=(await fs.readdir(f.root)).sort(),storage=new PosixStorage(f.root,{read_only:true});
-  t.after(()=>storage.close());
+  scope(t).defer(()=>storage.close());
   assert.deepEqual(await storage.readFinal(f.record.raw_ref),f.record);
   assert.deepEqual((await fs.readdir(f.root)).sort(),before);
 });
@@ -172,7 +173,7 @@ test('read-only sees a live writer\'s committed WAL; missing stores remain absen
   assert.equal(await empty.readFinal(f.record.raw_ref),null);await empty.close();
   await assert.rejects(fs.lstat(missing),/ENOENT/);
   await f.storage.publishFinal(f.record);const storage=new PosixStorage(f.root,{read_only:true});
-  t.after(()=>storage.close());
+  scope(t).defer(()=>storage.close());
   assert.deepEqual(await storage.readFinal(f.record.raw_ref),f.record);
 });
 

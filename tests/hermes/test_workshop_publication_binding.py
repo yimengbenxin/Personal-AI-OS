@@ -24,7 +24,7 @@ def bridge(tmp_path, monkeypatch):
     def remote(path, body, service):
         assert get_hermes_home().resolve() == build.resolve(), 'remote calls must run in the isolated build profile'
         calls.append((path, body))
-        if path == '/build':
+        if path == '/hub':
             return {'name': 'bound-fixture', 'files': files, 'run_id': 'builder-result', 'output': 'Synthetic build'}
         assert path == '/test'
         assert body == files
@@ -43,8 +43,8 @@ def bridge(tmp_path, monkeypatch):
         reset_hermes_home_override(token)
 
 
-def test_named_build_stages_tests_and_publishes_using_the_exact_platform_path(bridge):
-    staged = bridge.hub('build', 'Build a synthetic reusable skill', name='bound-fixture')
+def test_named_install_stages_tests_and_publishes_using_the_exact_platform_path(bridge):
+    staged = bridge.hub('install', 'fixture/bound-fixture')
     assert staged['status'] == 'ready'
     assert staged['run_id'] == 'builder-result'
     assert bridge.current().resolve() == bridge.build.resolve()
@@ -55,7 +55,7 @@ def test_named_build_stages_tests_and_publishes_using_the_exact_platform_path(br
     assert (installed / 'scripts/run.py').read_text() == bridge.files['scripts/run.py']
     assert not (bridge.build.parent / 'skills').exists()
     assert not (bridge.build / 'skills/workshop/bound-fixture').exists()
-    assert [path for path, _ in bridge.calls] == ['/build', '/test']
+    assert [path for path, _ in bridge.calls] == ['/hub', '/test']
     assert bridge.current().resolve() == bridge.build.resolve()
 
 
@@ -66,7 +66,7 @@ def test_publication_refuses_missing_or_mismatched_profile_binding_before_writes
     else:
         bridge.binding['workshop']['build_home'] = str(bridge.build.parent / 'another-profile')
     with pytest.raises(ValueError, match='WORKSHOP_PROFILE_BINDING_REQUIRED'):
-        bridge.hub('build', 'Build fixture', name='bound-fixture')
+        bridge.hub('install', 'fixture/bound-fixture')
     assert bridge.calls == []
     assert list(bridge.publication.iterdir()) == []
     assert bridge.current().resolve() == bridge.build.resolve()
@@ -81,7 +81,7 @@ def test_remote_builder_failure_keeps_the_current_profile_and_published_skill_un
 
     monkeypatch.setattr(bridge.workshop, 'builder_request', remote)
     with pytest.raises(RuntimeError) as caught:
-        bridge.hub('build', 'Build fixture', name='bound-fixture')
+        bridge.hub('install', 'fixture/bound-fixture')
     assert caught.value is failure
     assert list(bridge.publication.iterdir()) == []
     assert bridge.current().resolve() == bridge.build.resolve()

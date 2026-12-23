@@ -67,9 +67,7 @@ class HudCardsContractTest {
             assertThrows(IllegalArgumentException::class.java) { hud.accept(caption("user", turn), 1001) }
         }
         assertThrows(IllegalArgumentException::class.java) { hud.accept(caption("unknown"), 1001) }
-        assertThrows(IllegalArgumentException::class.java) {
-            hud.accept(caption("user").apply { getJSONObject("caption").put("extra", true) }, 1001)
-        }
+        hud.accept(caption("user").apply { getJSONObject("caption").put("extra", true) }, 1001)
         assertEquals("user", hud.captions().first().text)
     }
     @Test fun transcriptLikeCardsAndDeliveredCaptionsKeepVisibleRenderingReceipts() {

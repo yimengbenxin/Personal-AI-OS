@@ -1,18 +1,14 @@
 """Observe decoded HTTP response streams and complete usage attempts."""
 import asyncio
 import time
-
 import httpx
-
 
 class _ObservedResponse(httpx.SyncByteStream, httpx.AsyncByteStream):
     def __init__(self, response, attempt, status, owner=None):
-        self.attempt, self.status = attempt, status
-        self.owner = owner
+        self.attempt, self.status, self.owner = attempt, status, owner
         self.bytes, self.async_bytes = response.iter_bytes, response.aiter_bytes
         self.stream, self.exhausted = response.stream, False
         self.sse = 'text/event-stream' in response.headers.get('content-type', '')
-        # Observe HTTPX's public decoded iterators, leaving transport bytes and headers intact.
         response.iter_bytes, response.aiter_bytes = self.iter_bytes, self.aiter_bytes
         response.stream = self
 
@@ -39,10 +35,7 @@ class _ObservedResponse(httpx.SyncByteStream, httpx.AsyncByteStream):
                 self.feed(chunk)
                 yield chunk
         except httpx.HTTPError as error:
-            if self.status == 'cancelled':
-                self.attempt.finish('cancelled')
-            else:
-                self.attempt.fail(error)
+            self.attempt.finish('cancelled') if self.status == 'cancelled' else self.attempt.fail(error)
             raise
         self.attempt.finish(self.status)
 
@@ -52,7 +45,6 @@ class _ObservedResponse(httpx.SyncByteStream, httpx.AsyncByteStream):
         self.stream.close()
         if self.owner:
             self.owner.close()
-        # iter_raw closes at EOF before the content decoder flushes its last bytes.
         if not self.exhausted or self.attempt.complete or self.status == 'cancelled':
             self.attempt.finish(self.status)
 
@@ -62,10 +54,8 @@ class _ObservedResponse(httpx.SyncByteStream, httpx.AsyncByteStream):
                 self.feed(chunk)
                 yield chunk
         except httpx.HTTPError as error:
-            if self.status == 'cancelled':
-                await asyncio.to_thread(self.attempt.finish, 'cancelled')
-            else:
-                await asyncio.to_thread(self.attempt.fail, error)
+            await (asyncio.to_thread(self.attempt.finish, 'cancelled') if self.status == 'cancelled'
+                   else asyncio.to_thread(self.attempt.fail, error))
             raise
         await asyncio.to_thread(self.attempt.finish, self.status)
 
@@ -79,15 +69,27 @@ class _ObservedResponse(httpx.SyncByteStream, httpx.AsyncByteStream):
             await asyncio.to_thread(self.attempt.finish, self.status)
 
 
-def completed(response, attempt, owner=None):
+def _prepare_completion(response, attempt):
     status = 'failed' if response.status_code >= 400 else 'completed'
     reason = {401: 'authentication_error', 403: 'authentication_error', 404: 'model_not_found', 429: 'rate_limit'}.get(response.status_code)
     if reason or response.status_code >= 500:
         attempt.fact['fallback_reason'] = reason or 'provider_error'
     if response.is_stream_consumed:
-        parse = attempt.feed if 'text/event-stream' in response.headers.get('content-type', '') else attempt.parse
-        parse(response.content)
+        (attempt.feed if 'text/event-stream' in response.headers.get('content-type', '') else attempt.parse)(response.content)
+    return status
+
+def completed(response, attempt, owner=None):
+    status = _prepare_completion(response, attempt)
+    if response.is_stream_consumed:
         attempt.finish(status)
+    else:
+        _ObservedResponse(response, attempt, status, owner)
+    return response
+
+async def acompleted(response, attempt, owner=None):
+    status = _prepare_completion(response, attempt)
+    if response.is_stream_consumed:
+        await asyncio.to_thread(attempt.finish, status)
     else:
         _ObservedResponse(response, attempt, status, owner)
     return response

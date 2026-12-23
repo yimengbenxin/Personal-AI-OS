@@ -3241,10 +3241,16 @@
           },
           "state": {
             "enum": [
+              "started",
               "arrived",
               "cancelled",
               "off_route"
             ]
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
           },
           "at": {
             "type": "string",

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
-import { T03_APPLE_CYCLING_PURPOSE } from '../../../phase0/gateway/src/t03-apple-cycling-lease-authority.ts';
+import { DEVICE_SESSION_PURPOSE } from '../../../phase0/gateway/src/paired-device-authority.ts';
 import { createApplePhysicalCanaryBindingPostgres } from '../src/apple-physical-canary-binding-postgres.ts';
 import { createProductionRealtimeCanonicalDeviceIdentityIssuer } from '../src/realtime-canonical-device-issuer.ts';
 import {
@@ -26,7 +26,7 @@ test('formal Watch pairing survives a real primary-session rotation', { skip: !w
     const deviceId = identity.createConnectionId({ deviceId: 'fixture', requestId: 'rotation-primary' });
     const userId = identity.createConnectionId({ deviceId: deviceId as never, requestId: 'rotation-user' });
     const auth = { userId, deviceId, principalRef: userId, expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
-      purpose: T03_APPLE_CYCLING_PURPOSE, policyDecisionRef: { ref: randomUUID() }, capabilities: ['audio', 'data'] };
+      purpose: DEVICE_SESSION_PURPOSE, policyDecisionRef: { ref: randomUUID() }, capabilities: ['audio', 'data'] };
     const continuityId = identity.createContinuityId({ userId, requestId: 'rotation-continuity' });
     await seedPairedIphone(pool, auth);
     const source = createApplePhysicalCanaryBindingPostgres({ pool, identity,

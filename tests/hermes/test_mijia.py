@@ -557,3 +557,148 @@ def test_offline_device_rejects_entire_plan_before_any_write(tmp_path, monkeypat
         assert not dispatched
         assert (await invoke(server, 'read_device', device='空调'))['properties'][0]['code'] == 0
     asyncio.run(run())
+
+
+from requests.adapters import HTTPAdapter
+
+
+def test_expired_session_with_valid_pass_token_silently_refreshes_on_ready(tmp_path, monkeypatch, offline):
+    session_path = tmp_path / 'session.json'
+    secret = 'eHl6eHl6eHl6eHl6eHl6eA=='
+    session_path.write_text(json.dumps({
+        'expireTime': int((time.time() - 120) * 1000),
+        'passToken': 'valid-30d-pass-token',
+        'ssecurity': secret,
+        'userId': 'user-1',
+        'cUserId': 'cuser-1',
+        'serviceToken': 'expired-service-token',
+        'deviceId': 'dev-1',
+        'pass_o': '0123456789abcdef',
+        'ua': 'Android-15-Test',
+    }))
+    session_path.chmod(0o600)
+    api = mijiaAPI(str(session_path))
+    fixture = fake.FakeAPI()
+    monkeypatch.setattr(api, 'get_homes_list', fixture.get_homes_list)
+    monkeypatch.setattr(api, 'get_devices_list', fixture.get_devices_list)
+    seen_cookies, sent_urls = [], []
+    def send(adapter, request, **kwargs):
+        sent_urls.append((request.url, kwargs['timeout']))
+        response = requests.Response()
+        response.status_code = 200
+        if request.url == api.service_login_url:
+            seen_cookies.append(request.headers.get('Cookie', ''))
+            response._content = json.dumps({'code': 0, 'location': 'https://example.invalid/callback', 'ssecurity': secret}).encode()
+        elif request.url == 'https://example.invalid/callback':
+            api.session.cookies.set('serviceToken', 'silently-refreshed-token')
+            response._content = b'ok'
+        else:
+            assert request.url.endswith('/miotspec/prop/set')
+            response._content = json.dumps({'code': 0, 'result': [{'code': 0}]}).encode()
+        return response
+    monkeypatch.setattr(requests.sessions.Session, 'request', offline)
+    monkeypatch.setattr(HTTPAdapter, 'send', send)
+    server = create_server(api, fake.load_spec, tmp_path)
+    async def run():
+        discovery = await invoke(server, 'refresh_devices')
+        assert len(discovery['devices']) == 5
+        write = await invoke(server, 'control_device', device='客厅灯', service='light', property='on', value=True)
+        assert write['status'] == 'succeeded'
+    asyncio.run(run())
+    assert seen_cookies and 'passToken=valid-30d-pass-token' in seen_cookies[0]
+    assert all(timeout == (5, 30) for _, timeout in sent_urls)
+    assert session_path.exists() and (session_path.stat().st_mode & 0o777) == 0o600
+    saved = json.loads(session_path.read_text())
+    assert saved['serviceToken'] == 'silently-refreshed-token'
+    assert saved['passToken'] == 'valid-30d-pass-token'
+    assert saved['expireTime'] > (time.time() + 29 * 86400) * 1000
+
+
+def test_prepare_login_short_circuits_when_expired_pass_token_refreshes(tmp_path, monkeypatch, offline):
+    session_path = tmp_path / 'session.json'
+    secret = 'eHl6eHl6eHl6eHl6eHl6eA=='
+    session_path.write_text(json.dumps({
+        'expireTime': int((time.time() - 60) * 1000),
+        'passToken': 'valid-30d-pass-token',
+        'ssecurity': secret,
+        'userId': 'user-1',
+        'cUserId': 'cuser-1',
+        'serviceToken': 'expired-service-token',
+    }))
+    session_path.chmod(0o600)
+    api = mijiaAPI(str(session_path))
+    def send(adapter, request, **kwargs):
+        response = requests.Response()
+        response.status_code = 200
+        if request.url == api.service_login_url:
+            assert 'passToken=valid-30d-pass-token' in request.headers.get('Cookie', '')
+            response._content = json.dumps({'code': 0, 'location': 'https://example.invalid/callback', 'ssecurity': secret}).encode()
+        elif request.url == 'https://example.invalid/callback':
+            api.session.cookies.set('serviceToken', 'qr-bypassed-token')
+            response._content = b'ok'
+        else:
+            pytest.fail(f'Unexpected request during silent prepare_login refresh: {request.url}')
+        return response
+    monkeypatch.setattr(requests.sessions.Session, 'request', offline)
+    monkeypatch.setattr(HTTPAdapter, 'send', send)
+    monkeypatch.setattr(api, '_complete_qr_login', lambda data: pytest.fail('QR polling must not start when passToken refreshes'))
+    server = create_server(api, fake.load_spec, tmp_path)
+    async def run():
+        assert await invoke(server, 'prepare_login') == {'status': 'connected'}
+        assert await invoke(server, 'get_login_status') == {'status': 'connected'}
+    asyncio.run(run())
+    saved = json.loads(session_path.read_text())
+    assert saved['serviceToken'] == 'qr-bypassed-token'
+    assert saved['expireTime'] > (time.time() + 29 * 86400) * 1000
+
+
+def test_expired_rejected_pass_token_falls_back_to_login_required_and_qr(tmp_path, monkeypatch, offline):
+    session_path = tmp_path / 'session.json'
+    expired_payload = {
+        'expireTime': int((time.time() - 60) * 1000),
+        'passToken': 'revoked-pass-token',
+        'ssecurity': 'eHl6eHl6eHl6eHl6eHl6eA==',
+        'userId': 'user-1',
+        'cUserId': 'cuser-1',
+        'serviceToken': 'expired-service-token',
+    }
+    session_path.write_text(json.dumps(expired_payload))
+    api = mijiaAPI(str(session_path))
+    poll_gate = threading.Event()
+    def send(adapter, request, **kwargs):
+        response = requests.Response()
+        response.status_code = 200
+        if request.url == api.service_login_url:
+            response._content = json.dumps({
+                'code': 70016,
+                'location': 'https://example.invalid/challenge?_sign=sig1&qs=qs1&callback=cb1',
+            }).encode()
+        elif request.url.startswith(api.login_url):
+            response._content = json.dumps({
+                'code': 0,
+                'loginUrl': 'https://example.invalid/relogin-scan',
+                'lp': 'https://example.invalid/lp',
+            }).encode()
+        else:
+            pytest.fail(f'Unexpected URL: {request.url}')
+        return response
+    monkeypatch.setattr(requests.sessions.Session, 'request', offline)
+    monkeypatch.setattr(HTTPAdapter, 'send', send)
+    monkeypatch.setattr(api, '_complete_qr_login', lambda data: poll_gate.wait(0.05) or {})
+    server = create_server(api, fake.load_spec, tmp_path)
+    async def run():
+        denied = await invoke(server, 'refresh_devices')
+        assert denied['status'] == 'login_required' and 'instruction' in denied
+        assert not session_path.exists()
+        api.auth_data.update(expired_payload)
+        qr = await invoke(server, 'prepare_login')
+        assert qr == {'status': 'waiting_for_scan', 'qr_markdown': '![米家登录二维码](qr:https://example.invalid/relogin-scan)'}
+        assert 'passToken' not in api.auth_data
+        poll_gate.set()
+    asyncio.run(run())
+
+
+def test_plugin_manifest_declares_api_mijia_tech_egress():
+    manifest = json.loads((ROOT / 'capability/packages/mijia/plugin.json').read_text())
+    egress = manifest['extensions']['ai.yimi.capability']['network']['egress']
+    assert 'api.mijia.tech' in egress

@@ -4,12 +4,24 @@ import assert from 'node:assert/strict';
 import { AudioSource, LocalAudioTrack, dispose } from '@livekit/rtc-node';
 import {createCallPlayout,CallPcmBudget,CALL_PCM_LIMITS} from '../src/call-playout.ts';
 import { createVoiceCallSession, FIRST_AUDIO_CONFIRM_MS, PICKUP_EVENT, frontInstructions, type CallStateExtra, type CallTurn } from '../src/voice-call-session.ts';
+import { createCallTurnManager } from '../src/call-turn-manager.ts';
 
 after(() => dispose()); // the native audio source keeps the FFI loop alive otherwise
 
 test('interrupted replies record only the recognized played prefix, or unknown, and never delay the cut', async t => {
   t.mock.timers.enable({apis:['setTimeout']});
-  for (const [generated,recognized,heard,reportedBuffer] of [['今天天气不错，明天去公园。','今天天气不错','今天天气不错',undefined],['今天天气不错，明天去公园。','明天见','',500],['helloWorld','hello','',undefined],['今天天气不错，明天去公园。',new Error('ASR unavailable'),'',undefined]] as const) {
+  for (const [generated,recognized,heard,reportedBuffer] of [
+    ['今天天气不错，明天去公园。','今天天气不错','今天天气不错',undefined],
+    ['今天天气不错，明天去公园。','明天见','',500],
+    ['helloWorld','hello','',undefined],
+    ['今天天气不错，明天去公园。',new Error('ASR unavailable'),'',undefined],
+    ['行，我这就去帮你看看这周末北京有哪些值得去的展览。这周末北京有五个展可以看。国博的古代中国常设展免费但需预约，UCCA徐冰个展门票一百元，中国美术馆齐白石特展免费，今日美术馆沉浸式光影展门票一百二十八元，798的新年版画展也免费。','行，我这就去帮你看看这周末北京有哪些值得去的展览。这周末北京有5个。','行，我这就去帮你看看这周末北京有哪些值得去的展览。这周末北京有五个',undefined],
+    ['好嘞，我这就去帮你看看这周末北京有啥值得逛的展览。这周末北京有五个展，国博古代中国、UCCA徐冰个展、中国美术馆齐白石特展、今日美术馆光影展和798版画展。其中三个免费但要预约，另两个要买票。','好嘞，我这就去帮你看看这周末北京有啥值得逛的展览。这周末北京有5个展，国博。','好嘞，我这就去帮你看看这周末北京有啥值得逛的展览。这周末北京有五个展，国博',undefined],
+    ['我来查查这周末北京有哪些值得逛的展览。\n\n正在为你搜索这周末北京的展览信息。这周末北京有五个展值得去。国博的古代中国常设展免费但需预约，UCCA 的徐冰个展门票一百元。中国美术馆的齐白石特展和七九八的新年版画展都免费，今日美术馆的沉浸式光影展要一百二十八元。','我来查查这周末北京有哪些值得逛的展览，正在为您搜索这周末北京的展览信息。这周末北京有5个展值。','我来查查这周末北京有哪些值得逛的展览。\n\n正在为你搜索这周末北京的展览信息。这周末北京有五个展值',undefined],
+    ['我来帮你查查这周末北京有哪些值得去的展览。这周末北京有五个展可以看。国博的“古代中国”和中国美术馆的齐白石特展都免费，记得预约；UCCA 徐冰个展一百元，今日美术馆光影展一百二十八元，798 的新年版画展也是免费的。','我来帮你查查这周末北京有哪些值得去的展览。这周末北京有5个展可以看国博的古代中国和中国美术馆的棋白石特展都免费，记得预约。','我来帮你查查这周末北京有哪些值得去的展览。这周末北京有五个展可以看。国博的“古代中国”和中国美术馆的齐白石特展都免费，记得预约',undefined],
+    ['我这就帮你查查这周末北京有哪些值得去的展览。这周末北京有五个展值得去。国博的“古代中国”常设展和中国美术馆的齐白石特展都免费，记得提前预约；UCCA 是徐冰个展，门票一百元；今日美术馆的沉浸式光影展要一百二十八元；798 还有新版画展，也是免费的。','我这就帮你查查这周末北京有哪些值得去的展览。这周末北京有5个展值得去国博的古代中国长社展和中国美术馆的齐白石特展都免费，记得提前预约。UCCA是徐斌各展。','我这就帮你查查这周末北京有哪些值得去的展览。这周末北京有五个展值得去。国博的“古代中国”常设展和中国美术馆的齐白石特展都免费，记得提前预约；UCCA 是徐冰个展',undefined],
+    ['我来看看这周末北京有什么值得去的展览，稍等。这周末北京有五个展：国博的古代中国、UCCA 徐冰个展、中国美术馆齐白石特展、今日美术馆光影展，还有798的新年版画展。你更想看哪种风格的？','我来看看这周末北京有什么值得去的展览，稍等。这周末北京有5个展，国博的古代中国CCA徐冰。','我来看看这周末北京有什么值得去的展览，稍等。这周末北京有五个展：国博的古代中国、UCCA 徐冰',undefined],
+  ] as const) {
     const turns: CallTurn[] = [], input: Float32Array[] = [], pending = Promise.withResolvers<string>();
     let emit!: (event: Record<string, unknown>) => void, cuts = 0;
     const call = createVoiceCallSession({room:()=>({}),greeting:{enabled:false},
@@ -474,12 +486,11 @@ test('greeting goes before silent buffered audio; speech already said while conn
 });
 
 function ownerSpeech() {
-  let samples=0,active=false;
   const asset={path:'/synthetic',sha256:'0'.repeat(64)};
   return {turns:{config:{enabled:true,model:asset},score:async()=>1},classifySpeech:async()=>({stop:false,guests:'unchanged' as const}),identifySpeech:async()=>true,transcribeSpeech:async()=>"停",
-    openVad:async()=>({write:async(pcm:Float32Array)=>{const before=samples;samples+=pcm.length;
+    openVad:async()=>{let samples=0,active=false;return {write:async(pcm:Float32Array)=>{const before=samples;samples+=pcm.length;
       const speech=pcm.some(v=>v!==0),changed=speech!==active;active=speech;
-      return changed?[speech?{at:samples,start:before}:{at:samples,end:before}]:[];},close:async()=>{}})};
+      return changed?[speech?{at:samples,start:before}:{at:samples,end:before}]:[];},close:async()=>{}};}};
 }
 
 
@@ -493,11 +504,29 @@ test('managed playout capability rejection releases the output and pending call'
   assert.equal(released,1);assert.equal(call.pending(),undefined);assert.equal(states.filter(state=>state==='failed').length,1);assert.equal(states.at(-1),'closed');
 });
 
-const ownerInterrupt=async(call:ReturnType<typeof createVoiceCallSession>)=>{
+const ownerInterrupt=async(call:ReturnType<typeof createVoiceCallSession>,frames=42)=>{
   call.pushPcm(new Int16Array(512));await new Promise(r=>setImmediate(r));
-  for(let i=0;i<42;i++){call.pushPcm(new Int16Array(512).fill(1000));await new Promise(r=>setImmediate(r));}
+  for(let i=0;i<frames;i++){call.pushPcm(new Int16Array(512).fill(1000));await new Promise(r=>setImmediate(r));}
   call.pushPcm(new Int16Array(512));await new Promise(r=>setImmediate(r));
 };
+
+test('a continuous front receives the heard prefix after an owner interruption',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const heard:{prefix?:string;rest?:string}[]=[];
+  let emit!:(event:Record<string,unknown>)=>void;
+  const call=createVoiceCallSession({...ownerSpeech(),room:()=>({}),greeting:{enabled:false},
+    transcribeSpeech:async samples=>samples.some(sample=>sample>0.06)?'听到的部分':'停',
+    createFront:callbacks=>{emit=callbacks.onEvent;return {continuous:true,connect:async()=>{},appendAudio:()=>{},
+      respond:async()=>{},context:async()=>{},close:()=>{},cancel:()=>{},heard:async cut=>{heard.push(cut);}};},
+    createPlayout:()=>({open:async()=>{},push:()=>{},playedSamples:()=>48000,interrupt:()=>{},drain:async()=>{},close:async()=>{}}),
+    onState:()=>{},onTranscript:()=>{},onTurn:()=>{},onError:error=>{throw error;}});
+  t.after(()=>call.closeAll());await call.open('continuous-heard');await ownerInterrupt(call,64);
+  emit({type:'response.created',response:{id:'r'}});
+  emit({type:'response.audio_transcript.delta',response_id:'r',delta:'听到的部分和接下来这句'});
+  emit({type:'response.audio.delta',response_id:'r',delta:Buffer.from(new Int16Array(48000).fill(3000).buffer).toString('base64')});
+  t.mock.timers.tick(0);await ownerInterrupt(call);
+  assert.deepEqual(heard,[{prefix:'听到的部分',rest:'和接下来这句'}]);
+});
 
 test('only owner dial wires unknown speech to the existing paired-device biometric confirmation',async()=>{
   for(const intent of ['dial','automatic'] as const){
@@ -653,6 +682,31 @@ test('ambient and manual prewarm stay restricted and silent; scoped adoption reu
   for(const mode of ['ambient','manual'] as const){await measure(false,mode);await measure(true,mode);}
 });
 
+test('settings changes retire stale legacy prewarm and keep each call factory pinned through reconnect',async()=>{
+  for(const nextRole of ['call.qwen','call.voice'] as const){
+    let revision=1,role:'call.qwen'|'call.voice'='call.qwen';
+    const connected:string[]=[],closed:string[]=[],callbacks:{onClose?:()=>void}[]=[];
+    const call=createVoiceCallSession({room:()=>({}),greeting:{enabled:false},
+      createFront:()=>{throw Error('UNBOUND_FACTORY');},resolveCallFront:()=>{
+        const selected=role,version=revision,key=`${version}:${selected}`;
+        return {revision:version,role:selected,vision:selected==='call.qwen',create:cb=>{
+          callbacks.push(cb);return {continuous:selected==='call.voice',vision:selected==='call.qwen',instructionsMutable:true,replaceOnModeChange:false,soundVoice:{model:key,voice:key},
+            connect:async()=>{connected.push(key);return {};},appendAudio:()=>{},respond:async()=>({completed:true}),context:async()=>{},
+            note:async()=>{},heard:async()=>{},hear:async()=>{},greet:async()=>{},cancel:()=>{},audioSent:async()=>{},ready:()=>true,
+            setInstructions:async()=>{},close:()=>{closed.push(key);}};
+        }};
+      },createPlayout:()=>({open:async()=>{},push:()=>{},interrupt:()=>{},drain:async()=>{},close:async()=>{}}),
+      onState:()=>{},onTranscript:()=>{},onTurn:()=>{},onError:error=>{throw error;}});
+    call.prepare();await until(()=>connected.length===1);
+    revision=2;role=nextRole;await call.open('settings-switch',{enrollment_instructions:'Fixture enrollment'});
+    assert.ok(closed.includes('1:call.qwen'));assert.equal(connected.at(-1),`2:${nextRole}`);
+    revision=3;role=nextRole==='call.voice'?'call.qwen':'call.voice';callbacks.at(-1)!.onClose!();
+    await until(()=>connected.length===3);assert.equal(connected.at(-1),`2:${nextRole}`,'reconnect uses the call revision');
+    await call.closeAll();await call.open('next-call',{enrollment_instructions:'Fixture enrollment'});
+    assert.equal(connected.at(-1),`3:${role}`,'the next call adopts current effective settings');await call.closeAll();
+  }
+});
+
 test('manual prepared scope waits for owner context and instruction ACK; hangup at either boundary cannot resurrect it',async()=>{
   for(const cancelAt of ['none','context','ack'] as const){
     const context=Promise.withResolvers<string>(),ack=Promise.withResolvers<void>();
@@ -789,7 +843,7 @@ test('false wakes expire while verified owner speech renews the automatic 25 sec
     transcribeSpeech:async()=> '帮我查一下天气',classifySpeech:async()=>({stop:false,guests:'unchanged',directed:true,hangup:false}),
     createPlayout:()=>({open:async()=>{},push:()=>{},playedSamples:()=>0,interrupt:()=>{},drain:async()=>{},close:async()=>{}}),
     createFront:()=>({connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},respond:async()=>{},context:async()=>{},close:()=>{},clearInput:()=>{},commitInput:()=>{},requestReply:async()=>({completed:true})}),
-    onState:(_id,state,extra)=>{states.push({state,reason:extra?.reason});},onTranscript:()=>{},onTurn:turn=>{mirrored.push(turn.user);},onError:()=>{}});
+    onState:(_id,state,extra)=>{states.push({state,...(extra?.reason!==undefined?{reason:extra.reason}:{})});},onTranscript:()=>{},onTurn:turn=>{mirrored.push(turn.user);},onError:()=>{}});
   t.after(()=>call.closeAll());await call.open('confirmed',{wake_word:true});
   call.pushPcm(new Int16Array(512));await new Promise(r=>setImmediate(r));
   for(let i=0;i<42;i++){call.pushPcm(new Int16Array(512).fill(1000));await new Promise(r=>setImmediate(r));}
@@ -1139,7 +1193,7 @@ test(`a neutral explicit dial replaces a ${phase} call without granting owner id
     createPlayout:(_room,id)=>({open:async()=>{if(id==='old'&&phase==='opening'){entered.resolve();await opening.promise;}},push:()=>{},interrupt:()=>{},drain:async()=>{},close:async()=>{
       if(id==='old'&&phase==='closing'){retiring.resolve();await retirement.promise;}}}),
     createFront:options=>{instructions.push(options.instructions);return {connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},respond:async()=>{},context:async()=>{},close:()=>{}};},
-    onState:(id,state,extra)=>{states.push({id,state,mode:extra?.mode});},onTranscript:()=>{},onTurn:()=>{},onError:error=>errors.push(error)});
+    onState:(id,state,extra)=>{states.push({id,state,...(extra?.mode!==undefined?{mode:extra.mode}:{})});},onTranscript:()=>{},onTurn:()=>{},onError:error=>errors.push(error)});
   const old=call.open('old',dial).catch(error=>error);
   let closing:Promise<boolean>|undefined,replacement:Promise<unknown>|undefined;
   try{
@@ -1338,8 +1392,9 @@ test('thinking pickup ignores retired platform text while explicit say retains e
   const spoken:string[]=[],messageIds:(string|undefined)[]=[];
   const call=createVoiceCallSession({room:()=>({}),greeting:{enabled:true},thinking_mode:{...thinkingConfig,status_text:{...thinkingConfig.status_text,greeting:'配置问候'}},
     createPlayout:()=>({open:async()=>{},push:()=>{},interrupt:()=>{},drain:async()=>{},close:async()=>{}}),
-    createFront:()=>({connect:async()=>{},appendAudio:()=>{},context:async()=>{},close:()=>{},greet:async()=>{assert.fail('thinking pickup uses literal respond');},
-      respond:async(text,_current,context)=>{spoken.push(text);messageIds.push(context?.message_id);return {completed:true};}}),
+    createFront:callbacks=>{assert.equal(callbacks.reader_instructions,thinkingConfig.reader_instructions);return {connect:async()=>{},appendAudio:()=>{},context:async()=>{},close:()=>{},greet:async()=>{assert.fail('thinking pickup uses literal respond');},
+      note:async()=>{assert.fail('thinking results use literal respond');},
+      respond:async(text,_current,context)=>{spoken.push(text);messageIds.push(context?.message_id);return {completed:true};}};},
     onState:()=>{},onTranscript:()=>{},onTurn:()=>{},onError:()=>{}});
   t.after(()=>call.closeAll());const retired={say:'ARBITRARY_PLATFORM_TEXT',say_message_id:'retired-message'};
   assert.equal(await call.open('ambient-thinking',{mode:'ambient',conversation_mode:'thinking',...retired}),undefined);
@@ -1382,4 +1437,229 @@ test('a rejected persisted mode preference restores the acknowledged front befor
   assert.equal(updates.length,2);assert.equal(updates[0]?.mode,'thinking');assert.ok(updates[0]?.tools?.length);
   assert.equal(updates[1]?.mode,'chat');assert.equal(updates[1]?.instructions,frontInstructions({identity:'owner',vision:true,expressive:true}));
   assert.ok(updates[1]?.tools?.length);await call.closeAll();
+});
+
+test('only the verified target Mac can yield live audio, video and continuous notes, then resume with context',async t=>{
+  const seen:string[]=[];let continuous=false;
+  const call=createVoiceCallSession({...ownerSpeech(),room:()=>({}),greeting:{enabled:false},
+    createFront:()=>({continuous,connect:async()=>{},appendAudio:()=>{seen.push('pcm');},appendImage:()=>{seen.push('image');},
+      note:async()=>{seen.push('note');},respond:async()=>{},context:async text=>{seen.push(text);},cancel:()=>{seen.push('cancel');},close:()=>{}}),
+    createPlayout:()=>({open:async()=>{},playedSamples:()=>0,push:()=>{},interrupt:()=>{},drain:async()=>{},close:async()=>{}}),
+    onSkyHarnessCallClosed:(id,s)=>seen.push(id+':'+s),onState:()=>{},onTranscript:()=>{},onTurn:()=>{},onError:error=>{throw error;}});
+  t.after(()=>call.closeAll());
+  const port=call.skyHarnessCallPort,source={principal_id:'owner',device_type:'mac',device_id:'mac'};
+  await call.open('phone',{source:{...source,device_type:'phone'} as never});
+  assert.equal(port.snapshot('owner','mac'),null);
+  await call.closeAll();
+  await call.open('pending',{mode:'ambient',source:source as never});
+  assert.equal(port.snapshot('owner','mac'),null);
+  assert.ok(await call.identify('pending','guest'));
+  assert.equal(port.snapshot('owner','mac'),null);
+  continuous=true;
+  await call.open('live',{source:source as never,continuity:'chat'});
+  await ownerInterrupt(call,64);
+  assert.equal(port.snapshot('owner','other'),null);
+  assert.equal(port.snapshot('other','mac'),null);
+  assert.equal(port.snapshot('owner','mac')?.owner_verified,true);
+  seen.length=0;
+  assert.ok(await port.yieldCallFloor('live','sky'));
+  await port.resumeCallFloor('live','wrong','wrong');
+  call.pushPcm(new Int16Array(320));call.pushImage('frame');
+  assert.equal(await call.respond('overlap'),false);
+  assert.deepEqual(seen,['cancel']);
+  await port.resumeCallFloor('live','sky','done');
+  assert.equal(await call.respond('continue'),true);
+  assert.deepEqual(seen,['cancel','done','note']);
+  await port.yieldCallFloor('live','again');await call.closeAll();
+  assert.equal(seen.at(-1),'live:again');
+});
+
+test('call-turn-manager close terminates across active utterance, identityChanged, transportChanged, and pending permissions', async () => {
+  const speech = (ms = 1200) => {
+    const samples = new Float32Array(ms * 16);
+    return { samples, asr_samples: samples, speech_ms: ms, reason: 'end' as const, references: [] };
+  };
+  const bounded = async (work: Promise<void>, label: string) => {
+    let timer!: ReturnType<typeof setTimeout>;
+    await Promise.race([
+      work,
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`CLOSE_HUNG:${label}`)), 1000); }),
+    ]).finally(() => clearTimeout(timer));
+  };
+
+  // 1) Active utterance left open on hangup + guestAllowed candidate queued.
+  {
+    const committed: boolean[] = [];
+    const manager = createCallTurnManager({
+      config: { enabled: true, threshold: 0.45, max_wait_ms: 1500, thinking_reply_ms: 2000, interrupt_min_speech_ms: 300 },
+      callIdentity: () => 'owner',
+      identify: async (_s, _ms, _sig) => guestReady ? { verdict: 'guest', score: 0.1 } : { verdict: 'owner', score: 0.9 },
+      transcribe: async () => '允许旁人说话',
+      classify: async () => ({ stop: false, guests: 'allow' }),
+      score: async () => 0.9,
+      commit: async (_s, owner) => { committed.push(owner); },
+      context: async () => {},
+      interrupt: () => {},
+      onError: error => { throw error; },
+    });
+    let guestReady = false;
+    manager.start(0); manager.speech(speech());
+    await until(() => manager.guestsAllowed());
+    guestReady = true;
+    manager.start(2000); manager.speech(speech());
+    await new Promise(setImmediate);
+    // Simulate vad.finish() without speech(..., 'end'): current.active stays true.
+    manager.start(4000);
+    await bounded(manager.close(), 'active_current_with_guest');
+    assert.deepEqual(committed, [true, false]);
+  }
+
+  // 2) identityChanged() leaves no cross-generation zombies in queue, finalizing, or stagedEnds.
+  {
+    const hold = Promise.withResolvers<void>();
+    const manager = createCallTurnManager({
+      config: { enabled: true, threshold: 0.45, max_wait_ms: 1500, thinking_reply_ms: 2000, interrupt_min_speech_ms: 300 },
+      callIdentity: () => 'owner',
+      identify: async () => { await hold.promise; return { verdict: 'owner', score: 0.9 }; },
+      transcribe: async () => '测试一句话',
+      score: async () => 0.9,
+      commit: async () => {},
+      context: async () => {},
+      interrupt: () => {},
+      onError: () => {},
+    });
+    for (let i = 0; i < 5; i++) { manager.start(i * 100); manager.speech(speech()); }
+    manager.identityChanged();
+    manager.transportReady();
+    await bounded(manager.close(), 'identity_changed_zombies');
+    hold.resolve();
+  }
+
+  // 3) transportChanged() sets connected=false mid-close.
+  {
+    const hold = Promise.withResolvers<void>();
+    const manager = createCallTurnManager({
+      config: { enabled: true, threshold: 0.45, max_wait_ms: 1500, thinking_reply_ms: 2000, interrupt_min_speech_ms: 300 },
+      callIdentity: () => 'owner',
+      identify: async () => { await hold.promise; return { verdict: 'owner', score: 0.9 }; },
+      transcribe: async () => '断连测试',
+      score: async () => 0.9,
+      commit: async () => {},
+      context: async () => {},
+      interrupt: () => {},
+      onError: () => {},
+    });
+    manager.start(0); manager.speech(speech());
+    const closing = manager.close();
+    manager.transportChanged();
+    hold.resolve();
+    await bounded(closing, 'transport_changed_during_close');
+  }
+
+  // 4) permissionsPending > 0 (owner analyze still running via async I/O) + guestAllowed candidate queued.
+  {
+    const classifyGate = Promise.withResolvers<void>();
+    let classifyCalls = 0;
+    const committed: boolean[] = [];
+    const manager = createCallTurnManager({
+      config: { enabled: true, threshold: 0.45, max_wait_ms: 1500, thinking_reply_ms: 2000, interrupt_min_speech_ms: 300 },
+      callIdentity: () => 'owner',
+      identify: async (_samples, _ms, _sig, observedAt) =>
+        observedAt === new Date(4200).toISOString() ? { verdict: 'guest', score: 0.1 } : { verdict: 'owner', score: 0.9 },
+      transcribe: async () => '你好世界',
+      classify: async () => {
+        if (++classifyCalls === 1) return { stop: false, guests: 'allow' };
+        await classifyGate.promise;
+        return { stop: false, guests: 'unchanged' };
+      },
+      score: async () => 0.1,
+      commit: async (_s, owner) => { committed.push(owner); },
+      context: async () => {},
+      interrupt: () => {},
+      onError: error => { throw error; },
+    });
+    manager.start(0); manager.speech(speech());
+    await until(() => manager.guestsAllowed());
+    // Second owner utterance holds permissionsPending via classifyGate; third (observedAt=4200ms) is guestAllowed.
+    manager.start(1000); manager.speech(speech());
+    manager.start(3000); manager.speech(speech());
+    await until(() => classifyCalls >= 2);
+    const timer = setTimeout(() => classifyGate.resolve(), 25);
+    try {
+      await bounded(manager.close(), 'permissions_pending_io');
+    } finally {
+      clearTimeout(timer);
+    }
+    assert.ok(committed.includes(false), 'guestAllowed candidate commits once owner intents finish');
+  }
+
+  // 5) Rejected staged identity during close() settles cleanly with zero unhandled rejection.
+  {
+    const gates = Array.from({ length: 5 }, () => Promise.withResolvers<void>());
+    let identifyCalls = 0;
+    const errors: unknown[] = [];
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const manager = createCallTurnManager({
+        config: { enabled: true, threshold: 0.45, max_wait_ms: 1500, thinking_reply_ms: 2000, interrupt_min_speech_ms: 300 },
+        callIdentity: () => 'owner',
+        identify: async () => {
+          const index = identifyCalls++;
+          await gates[index]!.promise;
+          return { verdict: 'owner', score: 0.9 };
+        },
+        transcribe: async () => '分段语音',
+        score: async () => 0.1,
+        commit: async () => {},
+        context: async () => {},
+        interrupt: () => {},
+        onError: error => { errors.push(error); },
+      });
+      for (let i = 0; i < 5; i++) { manager.start(i * 100); manager.speech(speech()); }
+      const closing = manager.close();
+      await new Promise(setImmediate);
+      gates[4]!.reject(new Error('SPEECH_WORKER_TIMEOUT'));
+      for (let i = 0; i < 4; i++) gates[i]!.resolve();
+      await bounded(closing, 'rejected_staged_identity');
+      await new Promise(setImmediate);
+      assert.deepEqual(unhandled, []);
+      assert.ok(errors.some(error => String(error).includes('SPEECH_WORKER_TIMEOUT')));
+      assert.equal(manager.snapshot().closed, true);
+      assert.equal(manager.snapshot().pending_identity_jobs, 0);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  }
+});
+
+test('announceRejoin preserves thinking conversation_mode, thinking_status, processed_event_id, and intent without rejoin_deadline', async t => {
+  const states: { value: string; extra: CallStateExtra | undefined }[] = [];
+  const source = { principal_id: 'owner', device_id: 'phone-1', device_type: 'phone' as const };
+  const room1 = { localParticipant: { publishTrack: async () => ({ sid: 't1', waitForSubscription: async () => {} }), unpublishTrack: async () => {} } };
+  const call = createVoiceCallSession({
+    room: () => room1 as never,
+    greeting: { enabled: false },
+    thinking_mode: thinkingConfig,
+    createPlayout: () => ({ open: async () => {}, push: () => {}, interrupt: () => {}, drain: async () => {}, close: async () => {}, rebindRoom: async () => {} }),
+    createFront: () => ({ connect: async () => {}, appendAudio: () => {}, appendImage: () => {}, respond: async () => ({ completed: true }), context: async () => {}, close: () => {} }),
+    onState: (_id, value, extra) => { states.push({ value, extra }); },
+    onTranscript: () => {},
+    onTurn: () => {},
+    onError: error => { throw error; },
+  });
+  t.after(() => call.closeAll());
+  await call.open('rejoin-thinking', { source: source as never, continuity: 'c-1', conversation_mode: 'thinking', intent: 'dial' });
+  await call.thinkingStatus('rejoin-thinking', 'waiting', 'ev-42');
+  call.peerLost(source as never, 'c-1');
+  states.length = 0;
+  await call.rejoin(source as never, 'c-1');
+  assert.equal(states.length, 1);
+  assert.equal(states[0]!.value, 'live');
+  assert.equal(states[0]!.extra?.conversation_mode, 'thinking');
+  assert.equal(states[0]!.extra?.thinking_status?.state, 'waiting');
+  assert.equal(states[0]!.extra?.processed_event_id, 'ev-42');
+  assert.equal(states[0]!.extra?.intent, 'dial');
+  assert.equal(states[0]!.extra?.rejoin_deadline, undefined);
 });

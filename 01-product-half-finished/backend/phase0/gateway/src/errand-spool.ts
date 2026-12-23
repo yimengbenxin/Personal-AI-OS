@@ -4,8 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ContractError, DeliveryStageError, digest, utc, isIdentifier, id as identifier } from '../../../services/personal-aios-integration/src/contracts.ts';
 import spoolContract from '../../../../../integrations/contracts/errand-spool.v1.json' with {type:'json'};
-import type { PosixStorage } from '../../../services/personal-aios-integration/src/memory/storage-entry.ts';
-import { ActivityJournal } from '../../../services/personal-aios-integration/src/activity-journal-entry.ts';
+import type { WorkRecords } from '../../../services/personal-aios-integration/src/activity-journal-entry.ts';
 import type { Notify } from './bark-notifier.ts';
 import { admitReceipt } from '../../../services/personal-aios-integration/src/capability/receipt.ts';
 import { statusText } from '../../../services/personal-aios-integration/src/capability/activity-entry.ts';
@@ -102,11 +101,10 @@ export function errandNotice(result: ErrandResult) {
  *  the next connection. Report failures keep their cause until the main agent accepts a failure observation, then
  *  are quarantined. A malformed record is quarantined without guessing its owner. */
 export function createErrandSpool(dir: string, onError: (error: unknown) => void,
-  options: {originStorage?:PosixStorage;intervalMs?: number; notify?: Notify;deliver?:(result:ErrandResult)=>Promise<boolean|'pending'|'absorbed'>;
+  options: {work?:Pick<WorkRecords,'principals'>;intervalMs?: number; notify?: Notify;deliver?:(result:ErrandResult)=>Promise<boolean|'pending'|'absorbed'>;
     failed?:(result:ErrandResult,error_code:string,failed_at:string,cause?:{stage:string;reason:string})=>Promise<boolean>;progress?:(principal:string,running:ErrandProgress[],observations:ProgressSnapshot['observations'])=>Promise<void>} = {}) {
   // One callback in flight plus one replaceable snapshot per principal. Never retain a chain of sweeps.
   const publications = new Map<string,{busy:boolean;latest?:ProgressSnapshot;work?:Promise<void>}>();
-  let originJournal:ActivityJournal|undefined;
   let principals = new Set<string>(), closed = false;
   const publish = (principal:string, snapshot:ProgressSnapshot) => {
     if(closed || !options.progress)return;
@@ -154,15 +152,10 @@ export function createErrandSpool(dir: string, onError: (error: unknown) => void
         let raw:Record<string,unknown>,result:ErrandResult;
         try {raw=JSON.parse(await readFile(path,'utf8'));}
         catch(error){await quarantine(error);continue;}
-        if(raw && raw.principal_id === undefined && raw.job_id === name.slice(0,-state.length) && options.originStorage) {
+        if(raw && raw.principal_id === undefined && raw.job_id === name.slice(0,-state.length) && options.work) {
           let owners:string[];
           try {
-            if(!originJournal){
-              const journal=new ActivityJournal({directory:join(options.originStorage.root,'activity-journal'),storage:options.originStorage});
-              try{await journal.work.importOrigins(options.originStorage);}catch(error){journal.close();throw error;}
-              originJournal=journal;
-            }
-            owners=originJournal.work.principals(raw.job_id as string);
+            owners=options.work.principals(raw.job_id as string);
           }catch(error){onError(error);continue;}
           if(owners.length===1) {
             const recovered={...raw,principal_id:owners[0]};
@@ -328,7 +321,6 @@ export function createErrandSpool(dir: string, onError: (error: unknown) => void
       if (timer) clearInterval(timer);
 
       await sweeping;
-      originJournal?.close();originJournal=undefined;
     },
     sweep,
     async refresh():Promise<void> {

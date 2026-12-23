@@ -66,6 +66,8 @@ map "$server_protocol:$request_method:$request_uri" $paios_roaming_protocol_admi
     "HTTP/2.0:POST:/v1/place/upload" 1;
     "HTTP/2.0:POST:/v1/place/credential" 1;
     "HTTP/2.0:POST:/v1/terminals/capabilities" 1;
+    "HTTP/2.0:POST:/v1/sky-harness/events" 1;
+    "HTTP/2.0:POST:/v1/media/chunks" 1;
     "HTTP/2.0:POST:/v1/realtime/bootstrap" 1;
     "HTTP/2.0:POST:/v1/realtime/e2ee/key/resolve" 1;
     "HTTP/2.0:POST:/v1/realtime/credentials/refresh" 1;
@@ -170,6 +172,7 @@ server {
     proxy_set_header Content-Length $http_content_length;
     proxy_set_header Idempotency-Key $http_idempotency_key;
     proxy_set_header Authorization $http_authorization;
+    proxy_set_header X-Client-Commit $http_x_client_commit;
     proxy_set_header X-Watch-Turn-ID $http_x_watch_turn_id;
     proxy_set_header X-Watch-Codec $http_x_watch_codec;
     proxy_set_header X-Watch-Sample-Rate-Hz $http_x_watch_sample_rate_hz;
@@ -359,6 +362,19 @@ server {
         client_max_body_size 131072;
         client_body_buffer_size 131072;
         proxy_request_buffering on;
+        proxy_pass http://@GATEWAY_UPSTREAM@;
+    }
+
+    location ~ ^/v1/(sky-harness/events|media/chunks)$ {
+        set $paios_roaming_route_class sky_upload;
+        if ($request_method != POST) { return 404 '{"error":"ROUTE_NOT_FOUND"}'; }
+        if ($request_uri != $uri) { return 404 '{"error":"ROUTE_NOT_FOUND"}'; }
+        if ($http_content_length !~ "^(0|[1-9][0-9]*)$") { return 400 '{"error":"INVALID_REQUEST"}'; }
+        if ($http_transfer_encoding != "") { return 400 '{"error":"INVALID_REQUEST"}'; }
+        if ($http_content_encoding != "") { return 400 '{"error":"INVALID_REQUEST"}'; }
+        if ($http_upgrade != "") { return 400 '{"error":"INVALID_REQUEST"}'; }
+        client_max_body_size 24m;
+        proxy_request_buffering off;
         proxy_pass http://@GATEWAY_UPSTREAM@;
     }
 

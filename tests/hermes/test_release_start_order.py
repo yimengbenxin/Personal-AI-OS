@@ -52,8 +52,8 @@ def stack(services):
 
 
 @pytest.mark.parametrize('hermes_first', [False, True])
-@pytest.mark.parametrize('send_after_native', [False, True])
-def test_release_start_brings_up_the_authority_before_the_service_that_needs_it(tmp_path, monkeypatch, hermes_first, send_after_native):
+@pytest.mark.parametrize('migrate', [False, True])
+def test_release_start_brings_up_the_authority_before_the_service_that_needs_it(tmp_path, monkeypatch, hermes_first, migrate):
     services = compose_services(hermes_first)
     run, healthy, calls = stack(services)
     monkeypatch.setattr(release_checks.time, 'sleep', lambda seconds: None)
@@ -64,21 +64,116 @@ def test_release_start_brings_up_the_authority_before_the_service_that_needs_it(
                            definition=lambda target: {'services': services})
     build = tmp_path / 'deploy/cloud/.build'
     build.mkdir(parents=True)
+    (build.parent / 'release-contract.json').write_text(
+        json.dumps({'service_roles': json.loads((ROOT / 'deploy/cloud/release-contract.json').read_text())['service_roles']}))
     (build / 'production.json').write_text('{}')  # historical config has no records-writer contract
-    if send_after_native:
-        (build.parent / 'release-hooks.json').write_text(json.dumps({'send_consents_after_native': True}))
     receipt = {}
-    release.start(host, tmp_path, run, receipt)
+    if migrate:
+        release.start(host, tmp_path, run, receipt, migrate=True)
+    else:
+        release.start(host, tmp_path, run, receipt)
     assert receipt['native_ready']['official_native_ready'] and receipt['core_postcheck']['passed']
     order = [next(name for name in ('gateway', 'hermes') if name in call)
              for call in calls if call[0] == 'up' and ({'gateway', 'hermes'} & set(call))]
     assert order[:2] == (['hermes', 'gateway'] if hermes_first else ['gateway', 'hermes'])
     migrations = [(index, call) for index, call in enumerate(calls) if 'mac-product-provision.ts' in ' '.join(call)]
-    assert len(migrations) == (2 if send_after_native else 1)
-    assert ('migrate-offline' if send_after_native else 'migrate') in migrations[0][1]
-    if send_after_native:
-        assert 'send-consents' in migrations[1][1]
-        assert migrations[1][0] > next(index for index, call in enumerate(calls) if call[0] == 'up' and 'hermes' in call)
+    if not migrate:
+        assert migrations == []
+        assert receipt['migration'] == {'skipped': 'NOT_FORWARD_SWITCH'}
+        return
+    assert len(migrations) == 1
+    assert 'migrate' in migrations[0][1]
+
+
+def test_only_forward_switch_runs_migration_unit_while_rollback_and_switch_failure_restart_skip(tmp_path, monkeypatch):
+    from watchdog_platform import point
+    host = release.Host({'root': str(tmp_path), 'stage': 'production', 'project': 'fixture', 'profiles': ['production']})
+    host.state = tmp_path / 'state'
+    host.state.mkdir()
+    roles = json.loads((ROOT / 'deploy/cloud/release-contract.json').read_text())['service_roles']
+    images = {role: 'sha256:' + str(i) * 64 for i, role in enumerate(('gateway', 'hermes', 'workshop', 'watchdog'), 1)}
+    old, cand = host.releases / 'old', host.releases / 'cand'
+    for target in (old, cand):
+        (target / '.release').mkdir(parents=True)
+        (target / '.release/env').write_text('')
+        build = target / 'deploy/cloud/.build'
+        build.mkdir(parents=True)
+        (build / 'production.json').write_text('{}')
+        (build.parent / 'release-contract.json').write_text(json.dumps({'service_roles': roles}))
+    release.release_build.write(cand / '.release/accepted.json', {'commit': 'a' * 40, 'images': images})
+    point(tmp_path, 'current', old)
+    definition = {'services': {
+        'postgres': {'command': ['postgres', '-p', '5432'], 'environment': {'POSTGRES_USER': 'u', 'POSTGRES_DB': 'd'}},
+        'gateway': {'image': images['gateway']},
+        'hermes': {'image': images['hermes'], 'depends_on': {'gateway': {}}},
+        'workshop': {'image': images['workshop']},
+        'workshop-link': {'image': images['workshop']},
+    }}
+    calls, fail_postcheck = [], [False]
+
+    def runner(target):
+        def run(args, **options):
+            calls.append((target.name, args))
+            if 'mac-product-provision.ts' in ' '.join(args):
+                return SimpleNamespace(stdout=json.dumps({'step': 'migrate'}).encode())
+            return SimpleNamespace(stdout=b'')
+        return run
+
+    monkeypatch.setattr(host, 'definition', lambda target: definition)
+    monkeypatch.setattr(host, 'runner', runner)
+    monkeypatch.setattr(release.release_build, 'image_id', lambda image: image)
+    monkeypatch.setattr(release.release_compose, 'image_id', lambda image: image)
+    monkeypatch.setattr(release, 'candidate_env', lambda *a: None)
+    monkeypatch.setattr(release, 'render', lambda *a: None)
+    monkeypatch.setattr(release, 'front', lambda *a: {'changed': False})
+    monkeypatch.setattr(release, 'watchdog_record', lambda *a: None)
+    monkeypatch.setattr(release_checks, 'drain', lambda *a, **k: {'passed': True})
+    monkeypatch.setattr(release_checks, 'wait_health', lambda *a: {'gateway_healthy': True})
+    monkeypatch.setattr(release_checks, 'native_ready', lambda *a: {'official_native_ready': True})
+    monkeypatch.setattr(release_checks, 'postcheck', lambda run, suffix, **k: {'passed': not (fail_postcheck[0] and not k.get('core_only'))})
+
+    def provision(target_name=None):
+        return [(i, name, args) for i, (name, args) in enumerate(calls)
+                if 'mac-product-provision.ts' in ' '.join(args) and (target_name is None or name == target_name)]
+
+    # 1. Forward switch runs the migration unit once before services.
+    with (tmp_path / 'lock').open('a') as lock:
+        switched = release.switch(host, cand, lock)
+    cand_migrations = provision('cand')
+    assert len(cand_migrations) == 1
+    assert 'migrate' in cand_migrations[0][2]
+    hermes_up = next(i for i, (n, a) in enumerate(calls) if n == 'cand' and a[0] == 'up' and 'hermes' in a)
+    assert cand_migrations[0][0] < hermes_up
+    assert switched['migration'] == {'step': 'migrate'}
+
+    # 2. Manual rollback skips migration and records the skip.
+    calls.clear()
+    rolled = release.rollback(host, 'manual')
+    assert host.release('current') == old and provision() == []
+    assert any(n == 'old' and a[0] == 'up' and 'hermes' in a for n, a in calls)
+    assert rolled['migration'] == {'skipped': 'NOT_FORWARD_SWITCH'}
+
+    # 3. Post-flip switch failure triggers immediate rollback without running migration on old.
+    calls.clear()
+    before = set((cand / '.release').glob('switch-*.json'))
+    fail_postcheck[0] = True
+    with (tmp_path / 'lock').open('a') as lock, pytest.raises(RuntimeError, match='POSTCHECK_FAILED'):
+        release.switch(host, cand, lock)
+    assert host.release('current') == old and len(provision('cand')) == 1 and provision('old') == []
+    (failed_post,) = set((cand / '.release').glob('switch-*.json')) - before
+    assert json.loads(failed_post.read_text())['immediate_rollback']['migration'] == {'skipped': 'NOT_FORWARD_SWITCH'}
+
+    # 4. Pre-flip switch failure restarts old without running either migration part and records the skip.
+    calls.clear()
+    before = set((cand / '.release').glob('switch-*.json'))
+    fail_postcheck[0] = False
+    monkeypatch.setattr(release, 'stop_writers', lambda *a: (_ for _ in ()).throw(RuntimeError('STOP_INTERRUPTED')))
+    with (tmp_path / 'lock').open('a') as lock, pytest.raises(RuntimeError, match='STOP_INTERRUPTED'):
+        release.switch(host, cand, lock)
+    assert host.release('current') == old and provision() == []
+    assert any(n == 'old' and a[0] == 'up' and 'hermes' in a for n, a in calls)
+    (failed_pre,) = set((cand / '.release').glob('switch-*.json')) - before
+    assert json.loads(failed_pre.read_text())['restart']['migration'] == {'skipped': 'NOT_FORWARD_SWITCH'}
 
 
 def test_monitor_must_be_isolated_and_pass_its_live_authorization_check(tmp_path, monkeypatch):
@@ -96,6 +191,8 @@ def test_monitor_must_be_isolated_and_pass_its_live_authorization_check(tmp_path
                            definition=lambda target: {'services': services})
     build = tmp_path / 'deploy/cloud/.build'
     build.mkdir(parents=True)
+    (build.parent / 'release-contract.json').write_text(
+        json.dumps({'service_roles': json.loads((ROOT / 'deploy/cloud/release-contract.json').read_text())['service_roles']}))
     (build / 'production.json').write_text('{}')
     with pytest.raises(RuntimeError, match='TASK_WATCHDOG_CHECK_FAILED'):
         release.start(host, tmp_path, run, {})
@@ -117,7 +214,8 @@ def test_release_start_requires_registered_capabilities(tmp_path, monkeypatch, r
     cloud = tmp_path / 'deploy/cloud'
     (cloud / '.build').mkdir(parents=True)
     required = ['messaging', 'phone', 'wechat-mac', 'owner-mac', 'ts-delivery', 'yimi']
-    (cloud / 'release-contract.json').write_text(json.dumps({'required_capability_packages': required}))
+    roles = json.loads((ROOT / 'deploy/cloud/release-contract.json').read_text())['service_roles']
+    (cloud / 'release-contract.json').write_text(json.dumps({'required_capability_packages': required, 'service_roles': roles}))
     (cloud / '.build/production.json').write_text(json.dumps({'session_folding': False, 'desktop': {'enabled': True},
         'capability_packages': {'enabled': required, 'gateway': required}}))
     if registered:
@@ -154,6 +252,8 @@ def test_capability_gate_requires_the_container_python_path(tmp_path):
         directory.mkdir(parents=True, exist_ok=True)
         config = {'plugins': {'enabled': ['personal_aios', 'yimi-gateway'], 'entries': {'yimi-gateway': {'settings': {'profile': profile}}}},
                   'memory': {'provider': 'personal_aios/memory'},
+                  'tools': {'tool_search': {'enabled': 'on', 'listing': 'off'}
+                            if profile in ('default', 'yimi-build') else {'enabled': 'off'}},
                   'personal_aios': {'capability_registry': True, 'capability_tools': tools},
                   'mcp_servers': {'platform_ts': {}},
                   'platform_toolsets': {'api_server': ['platform_ts']}}
@@ -173,6 +273,14 @@ def test_capability_gate_requires_the_container_python_path(tmp_path):
                               check=True, capture_output=True, text=True)
 
     assert release_checks.capabilities(run, ['ts-delivery', 'yimi'])['passed']
+    for directory, field in [(home, 'listing'), (home, 'enabled'), (home / 'profiles/yimi-care', 'enabled')]:
+        path = directory / 'config.yaml'
+        original = path.read_text()
+        config = json.loads(original)
+        config['tools']['tool_search'][field] = 'auto'
+        path.write_text(json.dumps(config))
+        assert not release_checks.capabilities(run, ['ts-delivery', 'yimi'])['passed']
+        path.write_text(original)
     for directory in (home, home / 'profiles/yimi-build'):
         path = directory / 'config.yaml'
         config = json.loads(path.read_text())

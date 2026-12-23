@@ -131,4 +131,15 @@ class PaymentHudTest {
         assertThrows(IllegalArgumentException::class.java) { cards.accept(notice(reason = "TERMINAL_LOCKED"), 1) }
         assertThrows(IllegalArgumentException::class.java) { cards.accept(JSONObject().put("operation", "payment_notice"), 1) }
     }
+
+    @Test fun unknownReasonFallsBackSafelyAndTerminalFailureClearsPayingBanner() {
+        val cards = HudCards("glasses")
+        cards.accept(notice(state = "awaiting_owner", reason = "FUTURE_POLICY_REASON"), 0)
+        assertEquals("请在手机上点「付款」", cards.payment(0)!!.hint)
+        cards.accept(notice(state = "paying"), 1)
+        assertEquals("付款中", cards.payment(1)!!.title)
+        cards.accept(notice(state = "failed", reason = "FUTURE_FAILURE_CODE"), 2)
+        assertEquals("没有付款 · 请在手机上查看", cards.payment(2)!!.title)
+        assertEquals("请在手机上查看原因", cards.payment(2)!!.hint)
+    }
 }

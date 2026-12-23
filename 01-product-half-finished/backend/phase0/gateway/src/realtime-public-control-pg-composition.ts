@@ -67,6 +67,7 @@ import {
   type RealtimeE2eeCiphertextResolverPort,
   type RealtimeGovernancePort,
   type RealtimeBootstrapConnectedInput,
+  type RealtimeCredentialRefreshedInput,
   type RealtimeKeyResolverPort,
   type RealtimeBootstrapConnectedPort,
   type RealtimeDeviceCredentialPort,
@@ -181,13 +182,21 @@ export function createProductionBootstrapConnectedOwner(t04Owner:T04ProductionOw
       if(t04Owner!==undefined)await t04Owner.onBootstrapConnected(input);
       await assistant?.onBootstrapConnected?.(input);
     },
+    onCredentialRefreshed:async(input:RealtimeCredentialRefreshedInput)=>{
+      // 10-minute credential refresh must never replay the initial bootstrap T04 activity event.
+      if(assistant?.onCredentialRefreshed!==undefined){
+        await assistant.onCredentialRefreshed(input);
+      }else if(input.transportReconnected){
+        await assistant?.onBootstrapConnected?.(input);
+      }
+    },
     ...(assistant?.close === undefined ? {} : {close:()=>assistant.close!()}),
   });
 }
 // `bootstrapConnected` is not forwarded: this composition requires the assistant's onBootstrapConnected.
 type BootstrapMembersHandled<Unhandled extends never> = Unhandled;
 export type ProductionBootstrapMembersHandled = BootstrapMembersHandled<Exclude<keyof RealtimeBootstrapConnectedPort,
-  'assertBootstrapRequest'|'centralTextTransport'|'centralTextTransportForDevice'|'callRejoinForDevice'|'onBootstrapConnected'|'bootstrapConnected'|'close'|'ownsClose'>>;
+  'assertBootstrapRequest'|'centralTextTransport'|'centralTextTransportForDevice'|'callRejoinForDevice'|'onBootstrapConnected'|'onCredentialRefreshed'|'bootstrapConnected'|'close'|'ownsClose'>>;
 
 interface RealtimePublicControlPgCompositionCommonOptions {
   /** This V2 composition is enabled-only; disabling it is a configuration error. */
@@ -199,8 +208,10 @@ interface RealtimePublicControlPgCompositionCommonOptions {
   readonly edge: RealtimePublicControlEdgePort;
   readonly bearer: RealtimePublicControlBearerPort;
   readonly canonicalApiOrigin?: string;
+  readonly clientBuilds?: import('./paired-device-authority.ts').ClientBuildRecorder;
   readonly glassesEnrollment?: import('./realtime-public-control-controller.ts').RealtimePublicControlControllerOptions['glassesEnrollment'];
   readonly capabilityUpgrade?: import('./realtime-public-control-controller.ts').RealtimePublicControlControllerOptions['capabilityUpgrade'];
+  readonly skyUpload?:import('./realtime-public-control-controller.ts').RealtimePublicControlControllerOptions['skyUpload'];
   readonly wechatPreviews?: import('./realtime-public-control-controller.ts').RealtimePublicControlControllerOptions['wechatPreviews'];
   readonly ownerMac?: import('./realtime-public-control-controller.ts').RealtimePublicControlControllerOptions['ownerMac'];
   readonly appearanceImages?: import('./realtime-public-control-controller.ts').RealtimePublicControlControllerOptions['appearanceImages'];
@@ -988,11 +999,13 @@ export function createRealtimePublicControlPgComposition(
       bearer: options.bearer,
       ...(options.glassesEnrollment ? {glassesEnrollment:options.glassesEnrollment} : {}),
       ...(options.capabilityUpgrade ? {capabilityUpgrade:options.capabilityUpgrade} : {}),
+      ...(options.skyUpload?{skyUpload:options.skyUpload}:{}),
       ...(options.wechatPreviews ? {wechatPreviews:options.wechatPreviews} : {}),
       ...(options.ownerMac ? {ownerMac:options.ownerMac} : {}),
       ...(options.appearanceImages ? {appearanceImages:options.appearanceImages} : {}),
       ...(options.place ? {place:options.place} : {}),
       ...(options.watch ? {watch:options.watch} : {}),
+      ...(options.clientBuilds ? {clientBuilds:options.clientBuilds} : {}),
       ...(options.viduRetrieval ? {viduRetrieval:options.viduRetrieval} : {}),
       runtime,
       schemaRegistry: options.schemaRegistry ?? createRealtimeSchemaRegistry(),

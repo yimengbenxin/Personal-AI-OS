@@ -50,7 +50,7 @@ def test_builder_consumes_only_revisioned_authority(tmp_path, monkeypatch, autho
     assert not {'max_turns', 'background_max_turns', 'run_budget_seconds'} & config['agent'].keys()
     key = home / 'workshop-ssh/id_ed25519'
     assert (access / 'authorized_keys').read_bytes() == (
-        b'restrict,command="/usr/local/bin/workshop-scope" ' + key.with_suffix('.pub').read_bytes())
+        b'restrict,command="/usr/local/bin/workshop-scope --capability-sandbox" ' + key.with_suffix('.pub').read_bytes())
     public_key = key.with_suffix('.pub').read_bytes()
     assert initializer.prepare_builder_home(home, access) == config
     assert key.with_suffix('.pub').read_bytes() == public_key
@@ -71,45 +71,45 @@ def test_standalone_builder_has_no_owner_volumes_or_external_coding_cli():
     compose = yaml.safe_load((CLOUD / 'compose.workshop-build.yaml').read_text())
     assert set(compose['services']) == {'builder', 'workshop'}
     builder, workshop = compose['services']['builder'], compose['services']['workshop']
-    assert builder['ports'] == ['${PAIOS_BUILDER_BIND:-127.0.0.1}:${PAIOS_BUILDER_PORT:-18664}:18664']
+    assert builder['ports'] == ['127.0.0.1:${PAIOS_BUILDER_PORT:-18664}:18664']
     # Docker forwards to the container interface; the host publication stays loopback-only.
     assert builder['environment']['PAIOS_BUILDER_BIND'] == '0.0.0.0'
-    assert 'PAIOS_BUILDER_BIND=127.0.0.1' in (CLOUD / 'workshop-build.env.example').read_text().splitlines()
+    assert 'PAIOS_BUILDER_URL=http://127.0.0.1:18664' in (CLOUD / 'workshop-build.env.example').read_text()
     assert 'PAIOS_BUILDER_MODEL' not in builder['environment']
     assert 'PAIOS_BUILDER_REPAIR_MODEL' not in builder['environment']
     assert builder['entrypoint'] == ['/opt/hermes/.venv/bin/python']
     assert builder['command'] == ['/opt/paios/integrations/hermes/personal_aios/workshop_builder.py']
     assert builder['volumes'] == ['workshop-access:/run/workshop-access',
+        'workshop-trust:/run/workshop-trust:ro',
         '${PAIOS_MODEL_SETTINGS_PROJECTION_DIR:?}:/etc/paios/model-settings:ro',
         '${PAIOS_SECRET_ROOT:?}/model-settings-service.key:/run/secrets/model-settings-service.key:ro',
         '${PAIOS_SECRET_ROOT:?}/workshop-builder.key:/run/secrets/workshop-builder.key:ro',
-        '${PAIOS_SECRET_ROOT:?}/workshop-builder.crt:/run/secrets/workshop-builder.crt:ro',
-        '${PAIOS_SECRET_ROOT:?}/workshop-builder.tls.key:/run/secrets/workshop-builder.tls.key:ro',
         '${PAIOS_RELEASE_REQUESTS:?}:/srv/release-requests']
     # Product repair reads the build host's source store; it never receives owner data, secrets or Docker.
     assert workshop['volumes'] == ['workshop-access:/run/workshop-access:ro',
+        'workshop-trust:/run/workshop-trust',
         '${PAIOS_BUILDER_PUBLIC_IPV4_FILE:?}:/run/workshop-public-ipv4:ro', '${PAIOS_RELEASE_REPO:?}:/srv/source.git:ro']
+    assert 'workshop-trust' in compose['volumes']
     assert '/workshop' in workshop['tmpfs']
     assert '/srv/owner' in workshop['tmpfs']
     assert "'{}' > /srv/owner/config.json" in workshop['command'][0]
     assert 'PAIOS_BUILDER_PROVIDER' not in builder['environment']
 
 
-def test_builder_and_both_clients_share_pinned_tls_certificate():
+def test_builder_and_both_clients_use_loopback_contract_without_dead_tls_mounts():
     builder = yaml.safe_load((CLOUD / 'compose.workshop-build.yaml').read_text())['services']['builder']
-    cert = '/run/secrets/workshop-builder.crt'
-    key = '/run/secrets/workshop-builder.tls.key'
-    assert builder['environment']['PAIOS_BUILDER_TLS_CERT_FILE'] == cert
-    assert builder['environment']['PAIOS_BUILDER_TLS_KEY_FILE'] == key
+    assert 'PAIOS_BUILDER_TLS_CERT_FILE' not in builder['environment']
+    assert 'PAIOS_BUILDER_TLS_KEY_FILE' not in builder['environment']
+    assert all('workshop-builder.crt' not in mount and 'workshop-builder.tls.key' not in mount
+               for mount in builder['volumes'])
     clients = yaml.safe_load((CLOUD / 'compose.workshop-client.yaml').read_text())['services']
     for name, secret_dir in [('hermes', 'PAIOS_SECRETS_DIR'),
                              ('hermes-staging', 'PAIOS_STAGING_SECRETS_DIR')]:
         client = clients[name]
-        assert client['environment']['PAIOS_BUILDER_CA_FILE'] == cert
+        assert 'PAIOS_BUILDER_CA_FILE' not in client['environment']
+        assert 'http://127.0.0.1:<port>' in client['environment']['PAIOS_BUILDER_URL']
         assert client['volumes'] == [
-            '${' + secret_dir + ':?}/workshop-builder.key:/run/secrets/workshop-builder.key:ro',
-            '${' + secret_dir + ':?}/workshop-builder.crt:' + cert + ':ro']
-        assert all('workshop-builder.tls.key' not in mount for mount in client['volumes'])
+            '${' + secret_dir + ':?}/workshop-builder.key:/run/secrets/workshop-builder.key:ro']
 
 
 def test_root_hands_each_directory_over_after_its_contents(tmp_path, monkeypatch):

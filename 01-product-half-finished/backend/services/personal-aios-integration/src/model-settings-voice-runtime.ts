@@ -1,24 +1,11 @@
 import {check} from './contracts.ts';
 import type {ModelSettingsAuthority} from './model-settings.ts';
 import type {TtsSelection} from './tts.ts';
-import {createQwenVoiceResources,type DashScopeDialect,type QwenVoiceConfiguration} from './voice/qwen-resources.mjs';
+import {createQwenVoiceResources,type QwenVoiceConfiguration} from './voice/qwen-resources.mjs';
 
-type VoiceRole='call.qwen'|'voice.frontend'|'reply.tts';
-/** Routes and credentials come from the same effective owner revision. No deployment route argument. */
-export function resolveDashScopeVoice(authority:ModelSettingsAuthority,role:VoiceRole,revision=authority.read().groups.brain.effective){
-  const resolved=authority.resolve(authority.environment_id,'owner',role,revision);
-  const protocol=role==='reply.tts'?'dashscope_tts':'dashscope_realtime';
-  check(!resolved.disabled&&resolved.provider?.wire_protocol===protocol&&!resolved.ordered_fallbacks.length,
-    'MODEL_SETTINGS_VOICE_ROUTE_UNSUPPORTED',409);
-  const provider=resolved.provider!,options=resolved.parameters.extra_body!;
-  const apiKey=authority.credential({environment_id:authority.environment_id,profile:'owner',revision,
-    handle:resolved.credential_handle!});
-  return {revision,model:resolved.model_id!,voice:resolved.parameters.voice!,endpoint:provider.base_url,apiKey,
-    region:provider.region as QwenVoiceConfiguration['region'],
-    dialect:resolved.dialect as DashScopeDialect|undefined,
-    transcription_model:resolved.transcription_model,
-    sample_rate:options?.sample_rate as number|undefined};
-}
+import {resolveCallFront,resolveDashScopeVoice} from './voice/model-selection.ts';
+import {selectedCallRole} from './model-settings-contract-entry.ts';
+export {resolveDashScopeVoice} from './voice/model-selection.ts';
 
 /** Policy input deliberately has no provider/model/endpoint/voice/key fields. */
 export function dashScopeVoiceConfiguration(authority:ModelSettingsAuthority,role:'call.qwen'|'voice.frontend',
@@ -34,13 +21,18 @@ export function dashScopeVoiceConfiguration(authority:ModelSettingsAuthority,rol
 /** Factories bind one owner generation per session; the existing Qwen provider owns transport and Live selection. */
 export function createAuthorityVoiceResources(authority:ModelSettingsAuthority,
   policy:Parameters<typeof dashScopeVoiceConfiguration>[2],options:Omit<Parameters<typeof createQwenVoiceResources>[0],'configuration'>){
-  const resource=(role:'call.qwen'|'voice.frontend')=>createQwenVoiceResources({...options,
-    configuration:dashScopeVoiceConfiguration(authority,role,policy)});
-  const front=resource('voice.frontend'),call=resource('call.qwen');
-  return {...front,...call,
-    create:(callbacks:Parameters<typeof front.create>[0])=>resource('voice.frontend').create(callbacks),
-    createFront:(callbacks:Parameters<typeof call.createFront>[0])=>resource('call.qwen').createFront(callbacks),
-    get frontVision(){return resource('call.qwen').frontVision;},
+  const resource=()=>createQwenVoiceResources({...options,
+    configuration:dashScopeVoiceConfiguration(authority,'voice.frontend',policy)});
+  const front=resource();
+  return {...front,
+    create:(callbacks:Parameters<typeof front.create>[0])=>resource().create(callbacks),
+    resolveCallFront:()=>resolveCallFront(authority,policy),
+    createFront:(callbacks:Parameters<typeof front.createFront>[0])=>resolveCallFront(authority,policy).create(callbacks),
+    get frontVision(){return resolveCallFront(authority,policy).vision;},
+    frontExpressive:policy.call?.expressive!==false,
+    ambientSilenceMs:policy.call?.ambient_silence_ms??25000,
+    ...(policy.call?.thinking_mode?{thinkingMode:policy.call.thinking_mode}:{}),
+    ...(policy.call?.greeting?{frontGreeting:policy.call.greeting}:{}),
   };
 }
 
@@ -65,7 +57,8 @@ export function authorityTtsSelection(authority:ModelSettingsAuthority,instructi
         ...(instruction?{instruction}:{})}};
   }
   const route=resolveDashScopeVoice(authority,'reply.tts',revision);
-  const voice=forCall?resolveDashScopeVoice(authority,'call.qwen',revision).voice:route.voice;
+  const role=forCall&&revision?selectedCallRole(authority.readRevision(revision).snapshot):undefined;
+  const voice=role?.id==='call.qwen'?resolveDashScopeVoice(authority,'call.qwen',revision).voice:route.voice;
   return {generation:revision,configuration:{usable:true,provider:'dashscope',model:route.model,
     voice,endpoint:route.endpoint,region:route.region,apiKey:route.apiKey,instructions},
     synthesis:{model:route.model,voice,sample_rate:route.sample_rate!,endpoint:route.endpoint,...(instruction?{instruction}:{})}};

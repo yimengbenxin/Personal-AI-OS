@@ -125,4 +125,19 @@ class NavigationWireTest {
         assertEquals("MAP_DECLINE", reduceHud(screen, HudGesture.DoubleClick, HudState(), 0).action)
         assertEquals("MAP_AGREE", reduceHud(screen.copy(focus = 1), HudGesture.Click, HudState(), 0).action)
     }
+
+    @Test fun emptyRouteIsRejectedWhileSinglePointRouteAndUnknownManeuverStaySafe() {
+        val empty = JSONObject("""{"operation":"nav_route","coordinate_system":"wgs84","nav_id":"n","revision":1,"steps":[{"polyline":[]}]}""")
+        assertThrows(IllegalArgumentException::class.java) { NavigationRoute.fromWire(empty) }
+        val single = JSONObject("""{"operation":"nav_route","coordinate_system":"wgs84","nav_id":"n","revision":1,"steps":[{"polyline":[{"lat":31.23,"lng":121.47}]}]}""")
+        val singleRoute = NavigationRoute.fromWire(single)
+        assertEquals(1, singleRoute.overviewMap().route.size)
+        val unknownFix = fix().apply {
+            getJSONObject("nav").put("maneuver", "future_roundabout").put("route_segment_index", 5)
+        }
+        val parsed = NavigationFix.fromWire(unknownFix)
+        assertEquals(NavTurn.STRAIGHT, parsed.maneuver.turn)
+        val map = parsed.mapState(singleRoute, heading, MiniMapStyle.ROUTE_ONLY)!!
+        assertEquals(0.0, map.routeProgressMeters!!, 0.0)
+    }
 }

@@ -1,14 +1,25 @@
+/* AI_NATIVE_SPEC
+ * role: test
+ * responsibility: Compute static multi-language module dependency graphs, changed-file impact/test selection, structure ratchets, and boundary checks (ownership, citations, interfaces, cycles, adapter 200-line cap_group limits, and entry AI_NATIVE_SPEC headers).
+ * invariants: modules.json, exceptions.json and ratchet.json govern boundaries. Only adapter caps use countCodeLines,
+ * excluding tests and fakes declared by load.py --staging-fakes. Script literals yield automatic cli-subprocess edges.
+ * dependency_exceptions excludes pending_ai_spec|* entries. Inspected checkouts remain read-only.
+ * forbidden: Do not modify repository files, bypass failed checks, count test files toward adapter caps, or mix pending_ai_spec|* entries into dependency_exceptions.
+ * entry_usage: NODE_PATH=<node_modules> node tools/dependencies/graph.mjs [--root <checkout>] graph|impact <files...>|stats <from> <to>|--check; or import {measures, scan, graph, impact, stats, check} from './graph.mjs'.
+ */
 import {createRequire} from 'node:module';
 import {execFileSync} from 'node:child_process';
 import {existsSync, readFileSync, readdirSync, realpathSync, statSync} from 'node:fs';
 import {dirname, join, matchesGlob, relative, resolve} from 'node:path';
-import {fileURLToPath} from 'node:url';
+import {fileURLToPath, pathToFileURL} from 'node:url';
 
 const toolRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const argv = process.argv.slice(2);
 const root = argv[0] === '--root' && argv[1] ? resolve(argv.splice(0, 2)[1]) : toolRoot;
+const configRootFor = base => existsSync(join(base, 'tools/dependencies/modules.json')) ? base : toolRoot;
+const configRoot = configRootFor(root);
 const ts = createRequire(join(root, '01-product-half-finished/backend/services/personal-aios-integration/package.json'))('typescript');
-const config = JSON.parse(readFileSync(join(toolRoot, 'tools/dependencies/modules.json'), 'utf8'));
+const config = JSON.parse(readFileSync(join(configRoot, 'tools/dependencies/modules.json'), 'utf8'));
 const roots = [
   'capability', 'integrations/hermes', 'integrations/connectors', 'deploy/cloud', 'deploy/pc1-avatar',
   '01-product-half-finished/backend/services', '01-product-half-finished/backend/phase0/gateway',
@@ -28,41 +39,60 @@ const harnessSources = new Set([
   'integrations/connectors/phone_executor/test_payment_plugin.py'
 ]);
 const script = fileURLToPath(new URL('./python-imports.py', import.meta.url));
+const VALID_ROLES = new Set(['core', 'adapter', 'infra', 'test']);
+const ADAPTER_CAP_LIMIT = 200;
+const SOURCE_EXT = /\.(?:ts|tsx|js|mjs|cjs|py|swift|kt|sh|rs|go)$/;
+const AI_SPEC_PREFIX = 'pending_ai_spec|';
+const AI_SPEC_KEYS = ['role', 'responsibility', 'invariants', 'forbidden', 'entry_usage'];
+function missingAiSpecKeys(head) {
+  const lines = head.split('\n');
+  return AI_SPEC_KEYS.filter(key => {
+    const re = new RegExp(`^\\s*(?:#|//|/\\*|\\*+|"""|''')?\\s*${key}\\s*:(.*)$`);
+    const idx = lines.findIndex(line => re.test(line));
+    if (idx < 0) return true;
+    if (lines[idx].match(re)[1].trim().length > 0) return false;
+    return !/^(?:(?:#|\/\/|\*+)\s*)?-\s+\S/.test((lines[idx + 1] || '').trim());
+  });
+}
 const slash = p => p.split('\\').join('/');
 const compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
-const paths = config.modules.flatMap(module => module.paths.map(path => {
-  const wildcard = path.search(/[?*[]/);
-  return {id: module.id, path, prefix: wildcard < 0 ? path : path.slice(0, wildcard),
-    score: path.replace(/[?*\[\]]/g, '').length, glob: wildcard >= 0};
-}));
 
-function filesAt(base, path = '') {
+function filesAt(base, path = '', required = false) {
   let entries;
   try { entries = readdirSync(join(base, path), {withFileTypes: true}); }
-  catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+  catch (error) { if (error.code === 'ENOENT' && !required) return []; throw error; }
   return entries.sort((a,b) => compare(a.name,b.name)).flatMap(entry => {
     if (excluded.has(entry.name) || (entry.isDirectory() && entry.name.startsWith('.'))) return [];
     const next = join(path, entry.name);
-    if (entry.isDirectory()) return filesAt(base, next);
+    if (entry.isDirectory()) return filesAt(base, next, required);
     return entry.isFile() ? [slash(next)] : [];
   });
 }
 
-function owners(file) {
-  let score = -1, result = new Set();
-  for (const p of paths) {
-    if (p.score < score || !file.startsWith(p.prefix)) continue;
-    if (p.glob ? !matchesGlob(file, p.path) : p.path.endsWith('/') ? !file.startsWith(p.path) : file !== p.path) continue;
-    if (p.score > score) { score = p.score; result = new Set(); }
-    result.add(p.id);
-  }
-  return [...result].sort(compare);
+function buildOwners(modules) {
+  const entries = modules.flatMap(module => module.paths.map(path => {
+    const wildcard = path.search(/[?*[]/);
+    return {id: module.id, path, prefix: wildcard < 0 ? path : path.slice(0, wildcard),
+      score: path.replace(/[?*\[\]]/g, '').length, glob: wildcard >= 0};
+  }));
+  const cache = new Map();
+  const ownersOf = file => {
+    let score = -1, result = new Set();
+    for (const p of entries) {
+      if (p.score < score || !file.startsWith(p.prefix)) continue;
+      if (p.glob ? !matchesGlob(file, p.path) : p.path.endsWith('/') ? !file.startsWith(p.path) : file !== p.path) continue;
+      if (p.score > score) { score = p.score; result = new Set(); }
+      result.add(p.id);
+    }
+    return [...result].sort(compare);
+  };
+  const ownerOf = file => {
+    if (!cache.has(file)) cache.set(file, ownersOf(file)[0] || null);
+    return cache.get(file);
+  };
+  return {owners: ownersOf, owner: ownerOf};
 }
-const ownerCache = new Map();
-function owner(file) {
-  if (!ownerCache.has(file)) ownerCache.set(file, owners(file)[0] || null);
-  return ownerCache.get(file);
-}
+const {owners, owner} = buildOwners(config.modules);
 const interfaces = new Map(config.modules.filter(m => m.interface).map(m => [m.id, m.interface]));
 const interfaceFiles = value => [...value.entries, ...value.contracts, ...value.tests];
 const pendingFiles = id => Object.keys(interfaces.get(id)?.pending || {});
@@ -73,10 +103,54 @@ const guarded = (id, base = root) => {
     interfaceFiles(value).every(file => existsSync(join(base, file)) && statSync(join(base, file)).isFile());
 };
 
-function typescriptImports(base, file, testReferences, schemes) {
+function typescriptSource(base, file) {
   const source = ts.createSourceFile(file, readFileSync(join(base, file), 'utf8'), ts.ScriptTarget.Latest, true);
   if (source.parseDiagnostics.length) throw new Error(`Cannot parse ${file}: ${ts.flattenDiagnosticMessageText(source.parseDiagnostics[0].messageText, ' ')}`);
-  const found = [], testSource = isTest(file) || isTestFile(file), testRoots = new Map();
+  return source;
+}
+
+const typeOnlyExport = node => node.isTypeOnly || node.exportClause && ts.isNamedExports(node.exportClause) &&
+  node.exportClause.elements.length > 0 && node.exportClause.elements.every(item => item.isTypeOnly);
+
+function typeOnlyStatement(node) {
+  // Inline type specifiers can leave an empty import or re-export that evaluates the target module.
+  if (ts.isImportDeclaration(node)) return node.importClause?.isTypeOnly;
+  if (ts.isExportDeclaration(node)) return node.isTypeOnly || !node.moduleSpecifier && typeOnlyExport(node);
+  if (ts.isImportEqualsDeclaration(node)) return node.isTypeOnly;
+  return ts.isTypeAliasDeclaration(node) || ts.isInterfaceDeclaration(node) || ts.isEmptyStatement(node);
+}
+
+function typescriptImports(base, file, testReferences, schemes, valuesOnly = false) {
+  const source = typescriptSource(base, file);
+  const usedImports = new Set();
+  if (valuesOnly) {
+    const options = {noLib: true, noResolve: true};
+    const checker = ts.createProgram([source.fileName], options, {
+      ...ts.createCompilerHost(options), getSourceFile: name => name === source.fileName ? source : undefined
+    }).getTypeChecker();
+    function visitValue(node) {
+      if (ts.isImportDeclaration(node) || ts.isImportEqualsDeclaration(node) || ts.isPartOfTypeNode(node)) return;
+      if (ts.isIdentifier(node)) {
+        const parent = node.parent;
+        let symbol;
+        if (ts.isExportSpecifier(parent)) {
+          const declaration = parent.parent.parent;
+          if (!declaration.moduleSpecifier && !declaration.isTypeOnly && !parent.isTypeOnly)
+            symbol = checker.getExportSpecifierLocalTargetSymbol(parent);
+        } else if (ts.isShorthandPropertyAssignment(parent) || ts.isExportAssignment(parent) ||
+            ts.isExpressionNode(node) && !ts.isDeclarationName(node) && (!ts.isIdentifierName(node) || parent.tagName === node)) {
+          symbol = checker.resolveName(node.text, node, ts.SymbolFlags.Value | ts.SymbolFlags.Alias, false);
+        }
+        const binding = symbol?.declarations?.[0];
+        if (binding && !binding.isTypeOnly && (ts.isImportClause(binding) || ts.isImportSpecifier(binding) ||
+            ts.isNamespaceImport(binding) || ts.isImportEqualsDeclaration(binding)))
+          usedImports.add(ts.findAncestor(binding, item => ts.isImportDeclaration(item) || ts.isImportEqualsDeclaration(item)));
+      }
+      ts.forEachChild(node, visitValue);
+    }
+    visitValue(source);
+  }
+  const found = [], testSource = !valuesOnly && (isTest(file) || isTestFile(file)), testRoots = new Map();
   const localExports = new Map();
   for (const node of source.statements) if (ts.isExportDeclaration(node) && !node.moduleSpecifier && node.exportClause && ts.isNamedExports(node.exportClause)) {
     for (const item of node.exportClause.elements) {
@@ -105,9 +179,9 @@ function typescriptImports(base, file, testReferences, schemes) {
   }
   function visit(node) {
     let literal, reference;
-    if (testSource && ts.isNewExpression(node) && node.expression.getText(source) === 'URL' &&
-        node.arguments?.[0] && ts.isStringLiteralLike(node.arguments[0]) && node.arguments?.[1]?.getText(source) === 'import.meta.url')
-      reference = resolve(dirname(join(base, file)), node.arguments[0].text);
+    const url = (testSource || valuesOnly) && ts.isNewExpression(node) && node.expression.getText(source) === 'URL' &&
+      node.arguments?.[0] && ts.isStringLiteralLike(node.arguments[0]) && node.arguments[1]?.getText(source) === 'import.meta.url';
+    if (url && testSource) reference = resolve(dirname(join(base, file)), node.arguments[0].text);
     else if (testSource && ts.isCallExpression(node) && node.expression.getText(source) === 'join' &&
         node.arguments.length > 1 && ts.isIdentifier(node.arguments[0]) && testRoots.has(node.arguments[0].text) &&
         node.arguments.slice(1).every(ts.isStringLiteralLike))
@@ -117,13 +191,36 @@ function typescriptImports(base, file, testReferences, schemes) {
       if (!target.startsWith('../') && isTest(target) && existsSync(join(base, target)) && statSync(join(base, target)).isFile())
         testReferences.push({source: file, target});
     }
+    if (!valuesOnly && ts.isCallExpression(node) && /(?:^|\.)(?:execFileSync|spawnSync)$/.test(node.expression.getText(source))) {
+      const [command, args] = node.arguments;
+      // Only the executable or first positional argument can be the script (not e.g. git archive inputs).
+      const scriptArg = args && ts.isArrayLiteralExpression(args) &&
+        args.elements.find(arg => !ts.isStringLiteralLike(arg) || !arg.text.startsWith('-'));
+      for (const arg of [command, scriptArg]) {
+        if (!arg || !ts.isStringLiteralLike(arg) || !/\.(?:py|[cm]?[jt]s|sh)$/.test(arg.text)) continue;
+        const target = slash(relative(base, resolve(base, arg.text)));
+        if (target.startsWith('../') || !statSync(join(base, target), {throwIfNoEntry: false})?.isFile()) continue;
+        found.push({source: file, line: source.getLineAndCharacterOfPosition(arg.getStart(source)).line + 1,
+          specifier: arg.text, target, how: 'cli-subprocess'});
+        break;
+      }
+    }
     if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) literal = node.moduleSpecifier;
     else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) literal = node.moduleReference.expression;
     else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) literal = node.argument.literal;
-    else if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword || node.expression.getText(source) === 'require')) {
+    else if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword || !valuesOnly && node.expression.getText(source) === 'require')) {
       literal = node.arguments[0];
       if (literal && ts.isPropertyAccessExpression(literal) && literal.name.text === 'href' && ts.isNewExpression(literal.expression) && literal.expression.expression.getText(source) === 'URL' && literal.expression.arguments?.[1]?.getText(source) === 'import.meta.url') literal = literal.expression.arguments[0];
       if (literal && !ts.isStringLiteralLike(literal)) found.push({source: file, line: source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1, specifier: '<dynamic JS import>', target: null, binding: literal.getText(source), dynamic: true});
+    }
+    if (valuesOnly) {
+      if (url) literal = node.arguments[0];
+      else if (ts.isImportDeclaration(node) && node.importClause) {
+        const {name, namedBindings, isTypeOnly} = node.importClause;
+        const empty = !name && namedBindings && ts.isNamedImports(namedBindings) && !namedBindings.elements.length;
+        if (isTypeOnly || !empty && !usedImports.has(node)) literal = undefined;
+      } else if (ts.isImportEqualsDeclaration(node) && !usedImports.has(node) || ts.isImportTypeNode(node) ||
+          ts.isExportDeclaration(node) && typeOnlyExport(node)) literal = undefined;
     }
     if (literal && ts.isStringLiteralLike(literal)) {
       const specifier = literal.text;
@@ -142,17 +239,25 @@ function typescriptImports(base, file, testReferences, schemes) {
           clause.elements.map(item => [(item.propertyName || item.name).text, item.name.text]);
         reexports = symbols;
       }
-      const resolved = ts.resolveModuleName(specifier, join(base, file), {moduleResolution: ts.ModuleResolutionKind.NodeNext, module: ts.ModuleKind.NodeNext, allowImportingTsExtensions: true}, ts.sys).resolvedModule?.resolvedFileName;
+      let local;
+      if (valuesOnly && url) {
+        const address = new URL(specifier, pathToFileURL(join(base, file)));
+        if (address.protocol === 'file:' && !address.hostname) local = fileURLToPath(address);
+      } else if (valuesOnly && /^\.\.?\//.test(specifier)) local = resolve(base, dirname(file), specifier);
+      // Runtime imports can resolve to the executable .mjs alongside a .d.mts declaration.
+      const localPath = local && slash(relative(base, local));
+      const resolved = localPath && !localPath.startsWith('../') && statSync(local, {throwIfNoEntry: false})?.isFile() ? local : valuesOnly && url ? null :
+        ts.resolveModuleName(specifier, join(base, file), {moduleResolution: ts.ModuleResolutionKind.NodeNext, module: ts.ModuleKind.NodeNext, allowImportingTsExtensions: true}, ts.sys).resolvedModule?.resolvedFileName;
       const path = resolved ? slash(relative(base, resolved)) : null;
       const target = path?.startsWith('../') || path?.includes('/node_modules/') ? null : path;
       found.push({source: file, line: source.getLineAndCharacterOfPosition(literal.getStart(source)).line + 1, specifier, target,
         ...(binding ? {binding: binding.replace(/\s+/g, ' ')} : {}), ...(symbols ? {symbols} : {}), ...(reexports?.length ? {reexports} : {})});
     }
-    if (!isTest(file) && (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) || node.kind === ts.SyntaxKind.TemplateHead)) {
+    if (!valuesOnly && !isTest(file) && (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) || node.kind === ts.SyntaxKind.TemplateHead)) {
       const endpoint = node.text.match(/\/v1\/(?:paios|runs)(?:[/?#]|$)/)?.[0];
       if (endpoint) found.push({source: file, line: source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1, specifier: endpoint, target: null, endpoint: true});
     }
-    if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) || node.kind === ts.SyntaxKind.TemplateHead) {
+    if (!valuesOnly && (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) || node.kind === ts.SyntaxKind.TemplateHead)) {
       for (const match of node.text.matchAll(/\b([a-z][a-z0-9+.-]*):\/\//gi)) for (const target of schemes[match[1].toLowerCase()] || [])
         found.push({source: file, line: source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1,
           specifier: match[0], target, url_scheme: true});
@@ -250,6 +355,146 @@ const isTestFile = file => /(^|\/)(test_[^/]*\.py|[^/]*_test\.py|[^/]*\.(test|sp
 const isPlatform = file => /^(01-product-half-finished\/backend\/|integrations\/|deploy\/)/.test(file);
 const hermesExternal = spec => /^(?:(?:@[^/]+\/)?hermes(?:[-_.\/]|$)|integrations[./]hermes(?:[./]|$)|personal_aios(?:\.|$)|run_agent(?:\.|$)|gateway\.platforms(?:\.|$)|tools\.(?:computer_use|environments|mcp_tool_schema)(?:\.|$))/.test(spec);
 
+function countCodeLines(text, file) {
+  const hashComments = /\.(py|sh)$/.test(file);
+  let count = 0, block = false;
+  for (const raw of text.split('\n')) {
+    let line = raw.trim();
+    if (hashComments) {
+      if (line && !line.startsWith('#')) count++;
+      continue;
+    }
+    while (block || line.startsWith('/*')) {
+      const end = line.indexOf('*/', block ? 0 : 2);
+      block = end < 0;
+      if (block) break;
+      line = line.slice(end + 2).trimStart();
+    }
+    if (!block && line && !line.startsWith('//')) count++;
+  }
+  return count;
+}
+
+function adapterCapGroups(base, modulesConfig, scannedFiles = null, ownerOf = owner) {
+  const groupByModule = new Map(), groups = new Map();
+  for (const module of modulesConfig.modules) {
+    if (module.role !== 'adapter' || typeof module.cap_group !== 'string' || !module.cap_group.trim()) continue;
+    const group = module.cap_group.trim();
+    groupByModule.set(module.id, group);
+    if (!groups.has(group)) groups.set(group, {lines: 0, modules: []});
+    groups.get(group).modules.push(module.id);
+  }
+  const fileSet = new Set(scannedFiles || roots.flatMap(path => filesAt(base, path)));
+  for (const module of modulesConfig.modules) {
+    if (!groupByModule.has(module.id)) continue;
+    for (const p of module.paths) {
+      if (roots.some(r => p === r || p.startsWith(r + '/'))) continue;
+      const wildcard = p.search(/[?*[]/);
+      if (wildcard >= 0) {
+        const prefix = p.slice(0, wildcard);
+        const dir = prefix.endsWith('/') ? prefix.slice(0, -1) : dirname(prefix);
+        for (const f of filesAt(base, dir === '.' ? '' : dir)) fileSet.add(f);
+      } else if (p.endsWith('/')) {
+        for (const f of filesAt(base, p.slice(0, -1))) fileSet.add(f);
+      } else if (statSync(join(base, p), {throwIfNoEntry: false})?.isFile()) {
+        fileSet.add(slash(p));
+      }
+    }
+  }
+  let output;
+  try {
+    output = execFileSync('python3', ['-I', 'capability/packages/load.py', '--staging-fakes', '--root', resolve(base), '--json'],
+      {cwd: toolRoot, encoding: 'utf8'});
+  } catch (error) {
+    if (error.status !== 1 || !error.stdout) throw error;
+    const result = JSON.parse(error.stdout);
+    throw Object.assign(new Error(JSON.stringify(result.error)), {result});
+  }
+  const result = JSON.parse(output);
+  if (result.schema_version !== 'paios.capability-staging-fakes.v1' || result.ok !== true || !Array.isArray(result.fakes)) {
+    throw new Error('Unexpected load.py --staging-fakes response');
+  }
+  const fakes = new Set(result.fakes);
+  for (const file of fileSet) {
+    if (!SOURCE_EXT.test(file) || isTest(file) || isTestFile(file) || fakes.has(file)) continue;
+    const modId = ownerOf(file), group = modId && groupByModule.get(modId);
+    if (!group) continue;
+    groups.get(group).lines += countCodeLines(readFileSync(join(base, file), 'utf8'), file);
+  }
+  for (const entry of groups.values()) entry.modules.sort(compare);
+  return groups;
+}
+
+const legacyCapMap = groups => Object.fromEntries(
+  [...groups.entries()].filter(([, info]) => info.lines > ADAPTER_CAP_LIMIT)
+    .sort(([a], [b]) => compare(a, b))
+    .map(([group, info]) => [group, info.lines])
+);
+
+/**
+ * @param {string} [base] Checkout or public export root.
+ * @returns {{runtime_ts_lines: number, hermes_client_lines: number, kernel_patch_added_lines: number,
+ *   kernel_python_lines: number, dependency_exceptions: number, unreachable_lines: number,
+ *   ai_spec_pending_entries: number, adapter_legacy_cap_groups: Record<string, number>}} Ratchet counts.
+ * @throws {Error} A required input cannot be read or parsed.
+ */
+export function measures(base = root) {
+  base = resolve(base);
+  const backend = '01-product-half-finished/backend/';
+  const gateway = backend + 'phase0/gateway/src/';
+  const integration = backend + 'services/personal-aios-integration/src/';
+  const hermes = 'integrations/hermes';
+  const read = file => readFileSync(join(base, file), 'utf8');
+  const lines = text => text.match(/[^\n]*\n|[^\n]+$/g)?.length ?? 0;
+  const runtime_ts_lines = lines(read(integration + 'runtime.ts'));
+  const hermes_client_lines = lines(read(integration + 'hermes-client.ts'));
+  let kernel_patch_added_lines = 0, countHunk = false, skipFile = false;
+  for (const line of read(hermes + '/personal_aios/native-context.patch').split('\n')) {
+    if (line.startsWith('diff --git ')) countHunk = false;
+    else if (!countHunk && line.startsWith('+++ ')) skipFile = /^\+\+\+ "?b\/(?:tests|website)\//.test(line);
+    else if (line.startsWith('@@')) countHunk = true;
+    else if (countHunk && !skipFile && line.startsWith('+')) kernel_patch_added_lines++;
+  }
+  const kernel_python_lines = filesAt(base, hermes, true)
+    .filter(file => file.endsWith('.py') && !/\/(?:test_|staging\/|shared-skills\/)/.test(file))
+    .reduce((sum, file) => sum + (read(file).match(/\n/g)?.length ?? 0), 0);
+  const exceptions = JSON.parse(read('tools/dependencies/exceptions.json'));
+  if (!Array.isArray(exceptions)) throw new TypeError('tools/dependencies/exceptions.json must contain an array');
+  const ai_spec_pending_entries = exceptions.filter(
+    item => typeof item === 'string' && item.split(' # ', 1)[0].startsWith(AI_SPEC_PREFIX)
+  ).length;
+  const dependency_exceptions = exceptions.length - ai_spec_pending_entries;
+
+  const serviceSources = [gateway, integration, ...['platform-data', 'realtime-core']
+    .map(service => backend + 'services/' + service + '/src/')];
+  const cloud = 'deploy/cloud';
+  const pending = [gateway + 'rayneo-persistent-production-entrypoint.ts', integration + 'watchdog-main.ts',
+    ...readdirSync(join(base, cloud)).filter(file => matchesGlob(file, 'model-settings-*.ts')).map(file => cloud + '/' + file)];
+  const reachable = new Set();
+  while (pending.length) {
+    const file = pending.pop();
+    if (reachable.has(file)) continue;
+    reachable.add(file);
+    for (const {target} of typescriptImports(base, file, [], {}, true)) {
+      if (target && /\.(?:[cm]?[jt]s|[jt]sx)$/.test(target) && !/\.d\.[cm]?ts$|(^|\/)node_modules\//.test(target))
+        pending.push(target);
+    }
+  }
+  const unreachable_lines = serviceSources.flatMap(path => filesAt(base, path, true))
+    .filter(file => /\.(ts|mjs)$/.test(file) && !isTest(file) && !isTestFile(file) &&
+      !file.includes('/__tests__/') && !reachable.has(file))
+    .reduce((sum, file) => {
+      const source = typescriptSource(base, file);
+      return source.statements.every(typeOnlyStatement) ? sum : sum + lines(source.text);
+    }, 0);
+  const cfgDir = configRootFor(base);
+  const baseConfig = cfgDir === configRoot ? config : JSON.parse(readFileSync(join(cfgDir, 'tools/dependencies/modules.json'), 'utf8'));
+  const baseOwner = baseConfig === config ? owner : buildOwners(baseConfig.modules).owner;
+  const adapter_legacy_cap_groups = legacyCapMap(adapterCapGroups(base, baseConfig, null, baseOwner));
+  return {runtime_ts_lines, hermes_client_lines, kernel_patch_added_lines, kernel_python_lines,
+    dependency_exceptions, unreachable_lines, ai_spec_pending_entries, adapter_legacy_cap_groups};
+}
+
 export function scan(base = root) {
   const files = roots.flatMap(path => filesAt(base, path));
   const python = files.filter(file => file.endsWith('.py') || file.endsWith('/Info.plist'));
@@ -271,7 +516,9 @@ export function scan(base = root) {
     const from = owner(item.source), to = item.target && !item.target.includes('/node_modules/') && owner(item.target);
     if (item.endpoint && (isTest(item.source) || item.source.startsWith('deploy/'))) continue;
     if (!item.endpoint && from && to && from !== to) {
-      const how = item.url_scheme ? 'app-url-scheme' : item.xcode ? 'xcode-reference' : item.source.endsWith('.py') ? 'python-import' : /\.swift$/.test(item.source) ? 'swift-import' : /\.kt$/.test(item.source) ? 'kotlin-import' : 'typescript-import';
+      const how = item.how ?? (item.url_scheme ? 'app-url-scheme' : item.xcode ? 'xcode-reference' :
+        item.source.endsWith('.py') ? 'python-import' : /\.swift$/.test(item.source) ? 'swift-import' :
+        /\.kt$/.test(item.source) ? 'kotlin-import' : 'typescript-import');
       const edge = {from, to, how, ref: `${item.source}:${item.line}|${item.ref_token || item.specifier}`};
       edges.set(JSON.stringify(edge), edge);
     }
@@ -568,12 +815,53 @@ export function check(result, allowed, base = root) {
       return !readFileSync(join(base, match[1]), 'utf8').split('\n')[Number(match[2]) - 1]?.includes(match[3]);
     } catch (error) { if (error.code === 'ENOENT') return true; throw error; }
   });
+  const invalidRoles = [];
+  for (const module of config.modules) {
+    if (!VALID_ROLES.has(module.role)) {
+      invalidRoles.push({id: module.id, role: module.role ?? null, code: 'INVALID_MODULE_ROLE'});
+    } else if (module.role === 'adapter' && (typeof module.cap_group !== 'string' || !module.cap_group.trim())) {
+      invalidRoles.push({id: module.id, role: module.role, cap_group: module.cap_group ?? null, code: 'ADAPTER_CAP_GROUP_MISSING'});
+    }
+  }
+  const ratchetPath = join(configRootFor(base), 'tools/dependencies/ratchet.json');
+  const ratchet = existsSync(ratchetPath) ? JSON.parse(readFileSync(ratchetPath, 'utf8')) : null;
+  const legacyCaps = ratchet?.adapter_legacy_cap_groups && typeof ratchet.adapter_legacy_cap_groups === 'object' &&
+    !Array.isArray(ratchet.adapter_legacy_cap_groups) ? ratchet.adapter_legacy_cap_groups : {};
+  const capGroups = adapterCapGroups(base, config, result.files, owner);
+  const unapprovedAdapterCaps = [];
+  for (const [cap_group, {lines, modules}] of [...capGroups.entries()].sort(([a], [b]) => compare(a, b))) {
+    const hasLegacy = Object.prototype.hasOwnProperty.call(legacyCaps, cap_group);
+    const limit = hasLegacy ? legacyCaps[cap_group] : ADAPTER_CAP_LIMIT;
+    const invalidLegacy = hasLegacy && (!Number.isInteger(limit) || limit <= ADAPTER_CAP_LIMIT);
+    if (invalidLegacy) unapprovedAdapterCaps.push({cap_group, lines, limit, modules, code: lines > ADAPTER_CAP_LIMIT ? 'ADAPTER_CAP_EXCEEDED' : 'ADAPTER_LEGACY_INVALID'});
+    else if (lines > limit) unapprovedAdapterCaps.push({cap_group, lines, limit, modules, code: hasLegacy ? 'ADAPTER_LEGACY_INCREASED' : 'ADAPTER_CAP_EXCEEDED'});
+  }
+  const pendingAiSpecs = new Map();
+  for (const [id, value] of interfaces) {
+    for (const file of value.entries || []) {
+      if (!SOURCE_EXT.test(file) || pendingAiSpecs.has(AI_SPEC_PREFIX + file)) continue;
+      const full = join(base, file);
+      if (!statSync(full, {throwIfNoEntry: false})?.isFile()) continue;
+      const head = readFileSync(full, 'utf8').split('\n').slice(0, 80).join('\n');
+      const missing_keys = missingAiSpecKeys(head);
+      if (missing_keys.length) {
+        const specId = AI_SPEC_PREFIX + file;
+        pendingAiSpecs.set(specId, {id: specId, module: id, file, missing_keys, code: 'AI_SPEC_MISSING'});
+      }
+    }
+  }
   return {files: result.owned, scanned_files: result.files.length, unowned: result.unowned, multiple_owners: result.multiple,
     duplicate_modules: ids.size !== config.modules.length,
     invalid_dependencies: invalidDependencies, invalid_citations: invalid, invalid_interfaces: invalidInterfaces,
+    invalid_roles: invalidRoles, unapproved_adapter_caps: unapprovedAdapterCaps,
+    adapter_legacy_cap_groups: legacyCapMap(capGroups),
     missing_interfaces: [...pendingInterfaces.values()].filter(item => !baseline.has(item.id)).sort((a, b) => compare(a.id, b.id)),
     stale_pending_interfaces: allowed.filter(id => id.startsWith('pending_interface|') && !pendingInterfaces.has(id))
       .map(id => ({id, module: id.slice('pending_interface|'.length), action: 'Delete from exceptions.json'})),
+    missing_ai_specs: [...pendingAiSpecs.values()].filter(item => !baseline.has(item.id)).sort((a, b) => compare(a.id, b.id)),
+    stale_ai_specs: allowed.filter(id => id.startsWith(AI_SPEC_PREFIX) && !pendingAiSpecs.has(id))
+      .map(id => ({id, file: id.slice(AI_SPEC_PREFIX.length), action: 'Delete from exceptions.json'}))
+      .sort((a, b) => compare(a.id, b.id)),
     unapproved: result.findings.filter(v => !baseline.has(v.id)).map(({rule, source, line, specifier}) => ({rule, source, line, specifier})),
     unapproved_cycle_pairs: [...cyclePairs.values()].filter(item => !baseline.has(item.id)).sort((a, b) => compare(a.id, b.id)),
     stale_cycle_pairs: allowed.filter(id => id.startsWith('cycle-pair|') && !cyclePairs.has(id)).map(id => ({id, pair: id.split('|').slice(1), action: 'Delete from exceptions.json'})),
@@ -598,10 +886,18 @@ if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.me
     else if (command === 'impact') console.log(JSON.stringify(impact(result, args), null, 2));
     else if (command === 'stats') console.log(JSON.stringify(stats(result, ...args), null, 2));
     else {
-      const allowed = JSON.parse(readFileSync(join(toolRoot, 'tools/dependencies/exceptions.json'), 'utf8'));
-      const resultCheck = check(result, allowed);
+      const allowed = JSON.parse(readFileSync(join(configRoot, 'tools/dependencies/exceptions.json'), 'utf8'));
+      let resultCheck;
+      try {
+        resultCheck = check(result, allowed);
+      } catch (error) {
+        if (!error.result) throw error;
+        console.log(JSON.stringify(error.result));
+        process.exit(1);
+      }
       console.log(JSON.stringify(resultCheck, null, 2));
-      if (resultCheck.unowned.length || resultCheck.multiple_owners.length || resultCheck.duplicate_modules || resultCheck.invalid_dependencies.length || resultCheck.invalid_citations.length || resultCheck.invalid_interfaces.length || resultCheck.missing_interfaces.length || resultCheck.stale_pending_interfaces.length ||
+      if (resultCheck.unowned.length || resultCheck.multiple_owners.length || resultCheck.duplicate_modules || resultCheck.invalid_dependencies.length || resultCheck.invalid_citations.length || resultCheck.invalid_interfaces.length || resultCheck.invalid_roles.length || resultCheck.unapproved_adapter_caps.length || resultCheck.missing_interfaces.length || resultCheck.stale_pending_interfaces.length ||
+          resultCheck.missing_ai_specs.length || resultCheck.stale_ai_specs.length ||
           resultCheck.unapproved.length || resultCheck.unapproved_cycle_pairs.length || resultCheck.stale_cycle_pairs.length || resultCheck.unapproved_interface_bypasses.length || resultCheck.stale_interface_bypasses.length) process.exitCode = 1;
     }
   }

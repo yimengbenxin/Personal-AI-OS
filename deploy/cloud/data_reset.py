@@ -1,3 +1,9 @@
+# AI_NATIVE_SPEC
+# role: infra
+# responsibility: Provide the RQ-102 one-time history deletion entry points for epoch rotation, read-only planning, deletion, and coverage.
+# invariants: Rotates owner history epoch atomically with fsync/0600 permissions and delegates planning/deletion under release writer fences.
+# forbidden: Do not start or stop services directly or delete data outside the release lifecycle writer fence.
+# entry_usage: Imported by release_data_reset.py and deploy/cloud tests to plan, execute, and verify RQ-102 history resets.
 """RQ-102 one-time history deletion; the release lifecycle owns every writer fence."""
 import json
 import os

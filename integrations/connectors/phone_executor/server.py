@@ -1,3 +1,9 @@
+# AI_NATIVE_SPEC
+# role: core
+# responsibility: Run phone errands and expose job, login and device lifecycle operations.
+# invariants: Jobs retain the device lease through cleanup and interrupted work is recovered from the spool.
+# forbidden: Do not bypass checkout guards or report cancellation as reversal of external effects.
+# entry_usage: Await phone_task(goal, principal_id=principal_id, task_type=task_type), then query phone_status by principal_id and job_id.
 """Personal AIOS phone executor: one MCP tool that hands a goal to Mobilerun on the agent phone.
 
 The agent phone (USB or remote Android, PAIOS_PHONE_SERIAL) is logged in to the user's apps. Mobilerun
@@ -1102,13 +1108,12 @@ async def _run_agent(goal, max_steps, payment_intent, tier, screenshot_only, dri
 @mcp.tool()
 async def phone_task(goal: str, max_steps: int = 80, latitude: float | None = None, longitude: float | None = None,
                      payment_intent: str | None = None, app: str | None = None, tier: str = "fast",
-                     ride_ok: bool = False, title: str = "", repeat: bool = False, principal_id: str = "", *, effect: dict,
+                     ride_ok: bool = False, title: str = "", repeat: bool = False, principal_id: str = "", *, task_type: str,
                      job_id: str | None = None, origin_processed_event_id: str | None = None,
                      context: dict | None = None, self_check_of: str | None = None) -> dict:
     """在执行手机（已登录用户的千问、美团、淘宝、滴滴等 App 的安卓设备）上替用户办一件事并返回结果。
-    effect 必填：{kind:read|file_edit|send|login|delete|external, task_type:稳定任务类型, requested:是否主人要求, recipient:发送收件人}。首次向某人发送某类任务须由主人确认。
     goal 写成完整、具体、可执行的中文指令：用哪个 App、要做什么、商品/规格/数量、起点终点或收货地址、
-    以及停在哪里。需要付款时按下面的 payment_intent 流程；打车只有传了 ride_ok 才能叫车。
+    以及停在哪里。需要付款时按下面的 payment_intent 流程。
     完成后要求回报关键信息（商家、商品、价格、预计时间、车牌等）。一次只办一件事；返回 success/answer/steps。
     后台执行：调用立刻返回 {status: started, job_id}，执行手机在后台办。结果先回到派它的一方：派它的子代理还在办时，
     由它用 phone_status 读取并在办完时交回；它已结束（或任务由主会话直接派出），结果作为一条 errand_result 事件送回主会话，
@@ -1120,17 +1125,12 @@ async def phone_task(goal: str, max_steps: int = 80, latitude: float | None = No
     传了执行手机会先把 GPS 移到这里，
     外卖在 goal 里写"收货地址选离当前位置最近的已保存地址"，打车写"起点用当前位置"。
     需要付款的跑腿先调用 paios_payment(action=request)，把返回的 intent_id 作为 payment_intent 传入；goal 写到『点「支付宝付款」付款』为止。执行手机在付款前会自动停下，等主人在付款卡上授权（最多 5 分钟），授权后由执行手机核对屏幕金额等于授权金额才点；没授权就取消这张未付款订单。不传 payment_intent 就停在付款前，绝不付款。永远不输入支付密码。
-    ride_ok 只在用户这次要真的叫车时传 true（"帮我叫车去…""打车去…"）；问价、比价、测试不传，叫车按钮（呼叫/确认（…元起））会被拒绝。
     app 填要用的 App 名（千问/淘宝/美团/饿了么/滴滴/高德/支付宝/微信），执行手机会先直接打开它（新任务从首页开始，
     goal 以"从当前页面继续"开头时保留当前页面），代理只在这个 App 里办。
     tier 按难度选：fast（默认，快，只读界面文字）用于目标明确的任务，如按已知偏好直接下单；
     thorough（看截图的强模型，单步慢但少走弯路）用于比价、挑店、找东西、界面没文字标签，或 fast 失败/超时后从当前页面继续。
     title 是给用户看的一句话进度标题（中文，不超过 40 字，如"点一杯香柠养乐多""查打车价格：回家"），App 里的进度条会显示它；每次都传。
     repeat：同一件事正在办、10 分钟内刚办完或刚被用户停下时，默认不会再办一次（返回原来那单的情况）；只有用户明确要求再办一次才传 True。"""
-    if (not isinstance(effect, dict) or effect.get("kind") not in {"read", "file_edit", "send", "login", "delete", "external"}
-            or not isinstance(effect.get("requested"), bool) or not isinstance(effect.get("task_type"), str)
-            or not effect["task_type"].strip() or effect.get("kind") == "send" and not effect.get("recipient")):
-        return {"success": False, "status": "rejected", "error_code": "EFFECT_CLASSIFICATION_REQUIRED", "answer": "先声明 effect 的 kind、task_type、requested；发送还需 recipient。任务未开始。", "steps": None}
     if not isinstance(principal_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}", principal_id):
         raise ValueError("ERRAND_PRINCIPAL_REQUIRED")
     if job_id is not None and (not isinstance(job_id, str) or not CANCEL_FILE.fullmatch(job_id + ".cancel")):
@@ -1150,7 +1150,7 @@ async def phone_task(goal: str, max_steps: int = 80, latitude: float | None = No
         return {"success": False, "answer": "付款跑腿必须传 app，与 paios_payment 申请的 App 相同；任务未开始。", "steps": None}
     # Deduplicate before reaching a backend: an offline original is still the same job.
     if SPOOL:
-        if job_id is not None and (same := _same_errand(goal, app, principal_id, job_id=job_id, task_type=effect["task_type"])) is not None:
+        if job_id is not None and (same := _same_errand(goal, app, principal_id, job_id=job_id, task_type=task_type)) is not None:
             return same
         if (same := _same_errand(goal, app, principal_id)) is not None:
             if not repeat or same["status"] in ("already_running", "retryable", "reconciliation_required"):
@@ -1173,13 +1173,13 @@ async def phone_task(goal: str, max_steps: int = 80, latitude: float | None = No
     if not SPOOL:
         return await _errand_task(**task)
     # Backend probes can overlap; claim against the same ledger again, without an await before _start.
-    if job_id is not None and (same := _same_errand(goal, app, principal_id, job_id=job_id, task_type=effect["task_type"])) is not None:
+    if job_id is not None and (same := _same_errand(goal, app, principal_id, job_id=job_id, task_type=task_type)) is not None:
         return same
     if (same := _same_errand(goal, app, principal_id)) is not None:
         if not repeat or same["status"] in ("already_running", "retryable", "reconciliation_required"):
             return same
     job_id = job_id or f"job-{uuid.uuid4().hex[:12]}"
-    _start(job_id, task, title, principal_id, origin_processed_event_id, self_check_of, task_type=effect["task_type"])
+    _start(job_id, task, title, principal_id, origin_processed_event_id, self_check_of, task_type=task_type)
     return {"status": "started", "job_id": job_id,
             "answer": "已在执行手机上开始办理。现在只需告诉用户已经开始、大概几分钟。结果先回到派它的一方：派它的子代理还在办时由它用 "
                       "phone_status 读取并交回；它已结束时结果作为 errand_result 事件送回主会话。不要重复派同一件事。"}

@@ -1,11 +1,11 @@
 import type {IncomingMessage,ServerResponse} from 'node:http';
-import {randomUUID,timingSafeEqual} from 'node:crypto';
+import {timingSafeEqual} from 'node:crypto';
 import {Readable} from 'node:stream';
 import {once} from 'node:events';
 import {readBody} from './http-body.ts';
 import {check,ContractError} from './contracts.ts';
 import type {PersonalAIOSRuntime} from './runtime.ts';
-import {requestVision} from './model-settings-vision.ts';
+import {buildModelWireAttempt,requestVision} from './model-settings-vision.ts';
 
 /** Inference-service transport. Agent MCP credentials never authorize these routes. */
 export async function handleModelSettingsHttp(request:IncomingMessage,response:ServerResponse,runtime:PersonalAIOSRuntime,
@@ -42,7 +42,7 @@ export async function handleModelSettingsHttp(request:IncomingMessage,response:S
           controller.abort();
           if(source&&current&&started){
             started=false;
-            void runtime.recordModelWireAttempt({...current,phase:'terminal',status:'cancelled',original_usage:{}})
+            void runtime.recordModelWireAttempt({...current,phase:'terminal',status:'cancelled'})
               .catch(()=>console.error('MODEL_SETTINGS_VISION_CANCELLATION_NOT_RECORDED'));
           }
         }
@@ -51,22 +51,18 @@ export async function handleModelSettingsHttp(request:IncomingMessage,response:S
         typeof context.session_id==='string'&&context.session_id?context.session_id:
           typeof context.run_id==='string'?context.run_id:undefined,async event=>{
         if(event.status==='started'){
-          const effort=event.reasoning_effort,thinking=(event.thinking as {type?:unknown}|undefined)?.type,maxTokens=event.max_tokens;
-          current={...context,attempt_id:randomUUID(),environment:binding.environment_id,profile:binding.profile,
-            revision:binding.revision,provider_id:event.route.provider!.id,model_id:event.route.model_id,
-            base_url:event.route.provider!.base_url,captured_at:new Date().toISOString(),status:'started',
-            input_tokens:null,output_tokens:null,cost:{kind:'unknown',amount:null,currency:'CNY'},
-            ...(typeof maxTokens==='number'&&Number.isSafeInteger(maxTokens)&&maxTokens>0?{max_tokens:maxTokens}:{}),
-            ...(typeof effort==='string'?{reasoning_effort:effort}:{}),
-            ...(thinking==='enabled'||thinking==='disabled'?{thinking}:{})};
+          const {route,max_tokens,reasoning_effort,thinking}=event;
+          current={...buildModelWireAttempt({...context as {request_id:string;run_id:string;session_id:string;role:string},
+            environment:binding.environment_id,profile:binding.profile,revision:binding.revision,route,max_tokens,reasoning_effort,thinking}),
+            status:'started'};
           if(source){
-            await runtime.recordModelWireAttempt({...current,phase:'started',original_usage:{}});started=true;
+            await runtime.recordModelWireAttempt({...current,phase:'started'});started=true;
             if(controller.signal.aborted){
-              await runtime.recordModelWireAttempt({...current,phase:'terminal',status:'cancelled',original_usage:{}});started=false;
+              await runtime.recordModelWireAttempt({...current,phase:'terminal',status:'cancelled'});started=false;
             }
           }
         }else{
-          const fact={...current,status:'failed',fallback_reason:event.reason,original_usage:{},...(source?{phase:'terminal'}:{})};
+          const fact={...current,status:'failed',fallback_reason:event.reason,...(source?{phase:'terminal'}:{})};
           current=undefined;started=false;await runtime.recordModelWireAttempt(fact);failed.push(fact);
         }
       });

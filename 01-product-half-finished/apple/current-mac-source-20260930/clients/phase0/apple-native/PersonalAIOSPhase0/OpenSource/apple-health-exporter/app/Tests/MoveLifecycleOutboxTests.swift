@@ -23,6 +23,12 @@ final class MoveLifecycleOutboxTests: XCTestCase {
         try database.preserveMoveEvents([overflow], checkpoint: next)
         let reopened = try AssistantLocalOperationDatabase(url: url)
         XCTAssertEqual(try reopened.pendingMoveEvents(identity: "owner").last?.id, overflow.id)
+        XCTAssertEqual(try reopened.pendingMoveEvents(identity: "owner").last?.operation, "nav_state")
         XCTAssertEqual(try reopened.moveCheckpoint(identity: "owner"), next)
+        let rideRecord = try MoveLifecycleRecord(
+            event: .rideState(RideState(ride_id: UUID().uuidString.lowercased(), state: "started", at: Date(), started_by: "phone")),
+            identity: "owner", sourceSession: "session"
+        )
+        XCTAssertEqual(rideRecord.operation, "ride_state")
     }
 }

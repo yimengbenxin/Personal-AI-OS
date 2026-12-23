@@ -3,26 +3,27 @@ import test from 'node:test';
 import {createServer,request as httpRequest} from 'node:http';
 import {randomUUID} from 'node:crypto';
 import {readFileSync} from 'node:fs';
+import type {ClientBuildRecorder} from '../src/paired-device-authority.ts';
 import {handleWatchHttp,isWatchHttpRoute,type WatchHttpOwner} from '../src/watch-http.ts';
 import {isRealtimePublicControlRoute} from '../src/realtime-public-control-controller.ts';
 import {ContractError} from '../../../services/personal-aios-integration/src/contracts.ts';
 import {AppleWatchCredentialError} from '../../../services/platform-data/src/apple-physical-canary-binding-postgres.ts';
 
-const turn=randomUUID(),token='a'.repeat(43);
+const turn=randomUUID(),token='a'.repeat(43),parent=randomUUID();
 const metadata={'X-Watch-Turn-ID':turn,'X-Watch-Codec':'aac_lc','X-Watch-Sample-Rate-Hz':'16000',
   'X-Watch-Channels':'1','X-Watch-Duration-Ms':'1000','Content-Type':'audio/mp4',Authorization:`Bearer ${token}`};
-const context={source:{device_id:randomUUID(),principal_id:randomUUID()} as never,session:'owner-session',pairVersion:'2'};
-async function fixture(run:(base:string,owner:WatchHttpOwner)=>Promise<void>,overrides:Partial<WatchHttpOwner>={},verifyErrors=(errors:unknown[])=>assert.deepEqual(errors,[])){
+const context={source:{device_id:randomUUID(),principal_id:randomUUID(),relay_device_id:parent} as never,session:'owner-session',pairVersion:'2'};
+async function fixture(run:(base:string,owner:WatchHttpOwner)=>Promise<void>,overrides:Partial<WatchHttpOwner>={},verifyErrors=(errors:unknown[])=>assert.deepEqual(errors,[]),builds?:ClientBuildRecorder){
   const owner:WatchHttpOwner={credential:async()=>({status:'revoked',watch_device_id:randomUUID(),installation_id:randomUUID(),pair_version:'2'}),
     authenticate:async value=>{assert.equal(value,token);return context;},
     utterance:async()=>({status:'heard',turn_id:turn,heard:'first'}),turn:async()=>({status:'working',turn_id:turn}),...overrides};
   const errors:unknown[]=[];
-  const server=createServer((request,response)=>{void handleWatchHttp(request,response,owner,async()=>{},error=>{errors.push(error);});});
+  const server=createServer((request,response)=>{void handleWatchHttp(request,response,owner,async()=>{},error=>{errors.push(error);},builds);});
   await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
   try{await run(`http://127.0.0.1:${(server.address() as {port:number}).port}`,owner);verifyErrors(errors);}
   finally{server.closeAllConnections();await new Promise<void>((resolve,reject)=>server.close(error=>error?reject(error):resolve()));}
 }
-const post=(base:string,headers=metadata,body:Uint8Array=new Uint8Array([1,2,3]))=>fetch(base+'/v1/watch/utterances',{method:'POST',headers,body});
+const post=(base:string,headers:Record<string,string>=metadata,body:Uint8Array=new Uint8Array([1,2,3]))=>fetch(base+'/v1/watch/utterances',{method:'POST',headers,body});
 
 test('direct Watch routes are registered at the public edge, including strict-query rejection targets',()=>{
   const edge=readFileSync(new URL('../../../../../deploy/tencent/nginx/paios-ai-roaming.conf',import.meta.url),'utf8');
@@ -43,6 +44,15 @@ test('upload preserves actual bytes and converts only frozen metadata',async()=>
   assert.equal(auth,context);assert.equal(id,turn);assert.deepEqual(fields,{codec:'aac_lc',sample_rate_hz:16000,channels:1,duration_ms:1000,mime:'audio/mp4'});
   assert.deepEqual(Buffer.from(bytes),Buffer.from([1,2,3]));return {status:'heard',turn_id:turn,heard:'first'};
 }}));
+test('authenticated upload and poll record the Watch build on the parent iPhone only',async()=>{
+  const records:unknown[][]=[],commit='b'.repeat(40);
+  await fixture(async base=>{
+    assert.equal((await post(base,{...metadata,'X-Client-Commit':commit})).status,200);
+    assert.equal((await fetch(base+`/v1/watch/turns/${turn}?wait=25`,{headers:{Authorization:`Bearer ${token}`,'X-Client-Commit':commit}})).status,200);
+    assert.equal((await post(base,{...metadata,'X-Client-Commit':commit,Authorization:'wrong'})).status,401);
+    assert.deepEqual(records,Array.from({length:2},()=>[parent,'watch',commit]));
+  },{},undefined,{recordClientBuild:async(...args)=>{records.push(args);}});
+});
 test('missing, malformed and authority-rejected credentials use frozen failures',async()=>fixture(async base=>{
   for(const [authorization,reason,status] of [[undefined,'credential_missing',401],['wrong','credential_invalid',401],[`Bearer ${token}`,'credential_revoked',403]] as const){
     const headers:Record<string,string>={...metadata};delete headers.Authorization;if(authorization)headers.Authorization=authorization;

@@ -130,6 +130,19 @@ struct YimiChatView: View {
                         .background(Yimi.surface, in: RoundedRectangle(cornerRadius: Yimi.Radius.card))
                         .id(card.id)
                     }
+                    if vm.canRetryQwen {
+                        HStack {
+                            Text("千问未能自动打开")
+                                .font(.system(size: 13)).foregroundStyle(Yimi.ink2)
+                            Spacer()
+                            Button("交给千问") { vm.openQwen() }
+                                .font(.system(size: 14, weight: .semibold))
+                                .buttonStyle(.borderedProminent).tint(Yimi.klein)
+                                .accessibilityIdentifier("yimi.chat.qwenRetry")
+                        }
+                        .padding(12)
+                        .background(Yimi.surface, in: RoundedRectangle(cornerRadius: Yimi.Radius.card))
+                    }
                     if vm.promptState == .submitting || vm.promptState == .partial, conversation.last?.kind == .me {
                         TypingDots().frame(maxWidth: .infinity, alignment: .leading)
                             .transition(.opacity)
@@ -166,6 +179,12 @@ struct YimiChatView: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .background(Yimi.paper)
+        .safeAreaInset(edge: .top) {
+            if let route = vm.activeNavigation {
+                YimiAmapNavigationBar(route: route, onOpen: vm.openActiveNavigationInAmap)
+                    .padding(.horizontal, 14).padding(.top, 8)
+            }
+        }
         .safeAreaInset(edge: .bottom) { composer }
         .sheet(isPresented: Binding(get: { paymentDetailID != nil }, set: { if !$0 { paymentDetailID = nil } })) {
             if let id = paymentDetailID { YimiPaymentDetailSheet(payment: vm.payment, paymentID: id) }
@@ -195,6 +214,7 @@ struct YimiChatView: View {
         }
         .onAppear {
             conversation.chatVisible = !ui.callOpen || ui.callMinimized
+            vm.reconcilePendingQwenRetry()
             if !vm.promptText.isEmpty { typing = true }
         }
         .onChange(of: ui.callOpen && !ui.callMinimized) { _, covered in conversation.chatVisible = !covered }
@@ -247,7 +267,7 @@ struct YimiChatView: View {
     }
 
     private func scrollToRequest(_ proxy: ScrollViewProxy) {
-        if let url = vm.notificationOpenURL,
+        if let url = vm.consumeNotificationOpenURL(),
            let path = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath,
            let id = String(path.dropFirst()).removingPercentEncoding {
             scroll.readingHistory()

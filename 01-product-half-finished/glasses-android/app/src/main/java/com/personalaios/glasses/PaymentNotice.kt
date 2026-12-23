@@ -37,13 +37,12 @@ data class PaymentNotice(val paymentId: String, val state: String, val amountFen
             if (message.isNull("notice")) return null
             val notice = message.getJSONObject("notice")
             val state = notice.getString("state"); require(state in states)
-            val reason = notice.optString("reason").takeIf { it.isNotEmpty() }
+            val reason = if (notice.isNull("reason")) null else notice.optString("reason").takeIf { it.isNotEmpty() }
             val redacted = reason == "TERMINAL_LOCKED"
             val amount = if (notice.has("amount_fen")) notice.wireLong("amount_fen", 1, 100000000) else null
             val voice = if (redacted) false else notice.get("voice_hint") as Boolean
             val lifetime = if (notice.has("expires_in_ms")) notice.wireLong("expires_in_ms") else null
             if (redacted) require(amount == null && !notice.has("payee") && !notice.has("line") && !notice.has("voice_hint"))
-            require(reason == null || redacted || reason in reasons)
             val until = when (state) {
                 "paid", "cancelled", "expired", "superseded" -> now + 3000
                 "failed", "outcome_unknown" -> Long.MAX_VALUE
@@ -52,10 +51,6 @@ data class PaymentNotice(val paymentId: String, val state: String, val amountFen
             return PaymentNotice(notice.getString("payment_id"), state, amount,
                 notice.optString("payee").takeIf { it.isNotEmpty() }, notice.optString("line").takeIf { it.isNotEmpty() }, voice, reason, until)
         }
-        private val reasons = setOf("INITIATING_NOT_VOICE", "INITIATING_NOT_OWNER_VERIFIED", "DIFFERENT_TERMINAL", "REQUEST_STALE",
-            "OVER_AUTO_LIMIT", "OVER_AUTO_DAY_LIMIT", "OVER_VOICE_LIMIT", "OVER_BUDGET", "NEW_PAYEE", "PAYEE_UNREADABLE",
-            "SAME_PAYEE_RECENT", "AUTO_PAUSED", "VOICE_NOT_RECOGNIZED", "VOICE_INSUFFICIENT", "VOICE_ATTEMPTS_EXHAUSTED",
-            "VOICE_UNAVAILABLE", "VOICE_DISABLED", "AUTO_DISABLED", "LOCKS_NOT_ENABLED", "AMOUNT_CHANGED", "AUTO_INTERRUPTED")
         fun reasonLine(reason: String?): String? = when (reason) {
             "INITIATING_NOT_VOICE" -> "打字发起的请求，请在手机上点「付款」"
             "INITIATING_NOT_OWNER_VERIFIED" -> "发起那句没认出是你，请在手机上确认"

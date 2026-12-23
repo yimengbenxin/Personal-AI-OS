@@ -267,11 +267,14 @@ final class WatchConnectivityPhoneAdapter: NSObject, AssistantWatchControlSendin
         receiveAppearanceReceipt(applicationContext)
         receiveWorkoutSnapshot(applicationContext)
 #if os(iOS)
-        if identity.receiveContext(applicationContext) { return }
+        let handledIdentity = identity.receiveContext(applicationContext)
+#else
+        let handledIdentity = false
 #endif
-        let data = applicationContext["payload"] as? Data
-        flushBeforeWorkoutLifecycle(data)
-        deliveries.enqueue { [ride] in _ = await ride.processMetricIfPresent(data) }
+        let metricData = (applicationContext[WatchCyclingMetricEnvelope.contextKey] as? Data)
+            ?? (handledIdentity ? nil : applicationContext["payload"] as? Data)
+        flushBeforeWorkoutLifecycle(metricData)
+        deliveries.enqueue { [ride] in _ = await ride.processMetricIfPresent(metricData) }
     }
     func receiveUserInfo(_ userInfo: [String: Any]) {
         guard let data = userInfo["payload"] as? Data else { return }

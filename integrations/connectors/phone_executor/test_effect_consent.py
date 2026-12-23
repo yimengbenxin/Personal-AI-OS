@@ -1,7 +1,9 @@
-"""Native hook consent transport; no real account, device, server or approval."""
+"""Native hook send-consent revocation transport; no real account, device, server or approval."""
+import io
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 from integrations.hermes import yimi_call_context
 from integrations.hermes.personal_aios import effects
@@ -17,44 +19,36 @@ class EffectConsent(unittest.TestCase):
         self.addCleanup(current_call.stop)
         self.provider = SimpleNamespace(_gateway_request=Mock(return_value={'context': {'run_id': 'bound-run'}}),
                                         _request=Mock())
-        self.effect = {'kind': 'send', 'recipient': 'contact:li', 'task_type': 'wechat_message', 'requested': True}
 
     def invoke(self, args):
-        return effects.check_effect(self.provider, 'phone_task', args, 'session', '')
+        return effects.revoke_effect(self.provider, args)
 
-    def test_missing_classification_cannot_start_phone_task(self):
-        self.assertEqual(self.invoke({})['action'], 'block')
+    def test_missing_fields_or_invalid_action_never_call_authority(self):
+        for bad in ({}, {'recipient': 'wechat:li'}, {'task_type': 'message.text'},
+                    {'action': 'check', 'recipient': 'wechat:li', 'task_type': 'message.text'}):
+            with self.subTest(args=bad):
+                self.assertEqual(self.invoke(bad)['action'], 'block')
         self.provider._request.assert_not_called()
 
-    def test_pending_returns_then_later_call_reuses_platform_approval(self):
-        confirmation = {'confirmation_id': 'c' * 64, 'confirmed_by': 'owner',
-                        'confirmed_at': '2026-10-22T12:00:00Z',
-                        'surface': {'device_id': 'owner-phone', 'device_type': 'phone'}}
-        approval = {**confirmation, 'choice': 'once', 'reused': True}
-        self.provider._request.side_effect = [
-            {'status': 'confirmation_required', 'confirmation_id': confirmation['confirmation_id']},
-            {'status': 'allowed', 'approval': approval}]
-        self.assertEqual(self.invoke({'effect': self.effect}), {
-            'action': 'block', 'status': 'confirmation_required',
-            'confirmation_id': confirmation['confirmation_id'], 'message': '待主人确认'})
+    def test_revoke_fills_send_effect_and_returns_scope(self):
+        self.provider._request.return_value = {'status': 'revoked', 'recipient': 'wechat:name:li', 'task_type': 'message.text'}
+        self.assertEqual(self.invoke({'recipient': 'wechat:li', 'task_type': 'message.text'}),
+                         {'revoked': True, 'recipient': 'wechat:name:li', 'task_type': 'message.text'})
         self.provider._request.assert_called_once_with('/internal/hermes/effect-consent', {
-            'context': {'run_id': 'bound-run'}, 'effect': self.effect, 'ride_ok': False})
-        self.assertEqual(self.invoke({'effect': self.effect}), approval)
+            'context': {'run_id': 'bound-run'}, 'action': 'revoke',
+            'effect': {'kind': 'send', 'recipient': 'wechat:li', 'task_type': 'message.text', 'requested': True}})
 
-    def test_only_exact_ride_flag_reaches_bound_authority(self):
-        self.provider._request.return_value = {'status': 'allowed'}
-        for flag in (True, False, 'true'):
-            self.assertIsNone(self.invoke({'effect': {'kind': 'external', 'task_type': 'ride_request', 'requested': True}, 'ride_ok': flag}))
-            self.assertIs(self.provider._request.call_args.args[1]['ride_ok'], flag is True)
-
-    def test_denial_and_expiry_remain_blocked(self):
-        for status, message in (('rejected', '主人已拒绝'), ('expired', '确认已过期')):
-            with self.subTest(status=status):
-                self.provider._request.reset_mock()
-                self.provider._request.return_value = {'status': status, 'confirmation_id': 'card-id'}
-                self.assertEqual(self.invoke({'effect': self.effect}), {
-                    'action': 'block', 'status': status, 'confirmation_id': 'card-id', 'message': message})
-                self.provider._request.assert_called_once()
+    def test_http_and_connection_errors_fail_closed(self):
+        for error, prefix in (
+            (HTTPError('http://127.0.0.1', 403, 'forbidden', {}, io.BytesIO(b'{"error_code":"OWNER_REQUEST_REQUIRED"}')),
+             'OWNER_REQUEST_REQUIRED'),
+            (ConnectionError('offline'), 'EFFECT_CONSENT_UNAVAILABLE'),
+        ):
+            with self.subTest(prefix=prefix):
+                self.provider._request.side_effect = error
+                result = self.invoke({'recipient': 'wechat:li', 'task_type': 'message.text'})
+                self.assertEqual(result['action'], 'block')
+                self.assertTrue(result['message'].startswith(prefix))
 
 
 if __name__ == '__main__':

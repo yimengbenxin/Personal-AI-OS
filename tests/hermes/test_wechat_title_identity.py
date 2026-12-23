@@ -57,7 +57,7 @@ class WeChatTitleIdentity(unittest.TestCase):
         ]}}, {'recipient': 'wechat:id:wxid_one', 'text': '原文'}, Mock(return_value=None))
         source = MODULE_PATH.parents[3] / '01-product-half-finished/backend/services/personal-aios-integration/src'
         script = f'''
-import {{effectConsent}} from {json.dumps((source / 'effect-consent.ts').as_uri())};
+import {{decideSend}} from {json.dumps((source / 'capability/send-consent.ts').as_uri())};
 import {{decideConsent}} from {json.dumps((source / 'capability/consent/decision.ts').as_uri())};
 import {{nativeApprovalId}} from {json.dumps((source / 'voiceprint/confirmation.ts').as_uri())};
 import {{readFileSync}} from 'node:fs';
@@ -70,14 +70,14 @@ const context={{run_id:'run',session_id:'session',tool_call_id:'call'}};
 const entry={{d:{{principal_id:'owner',user_identity:'owner',origin:'explicit_user_prompt',
   device_type:'phone',device_id:'phone',media_type:'text',content:{{text:'发送'}},
   processing:{{path_id:'text'}},source:{{channel:'chat'}},speakers:[]}},record:{{...context,state:'running'}}}};
-const ports={{storage,admission:{{find:()=>entry}},ownerOrigin:async()=>undefined,paymentSource:()=>({{ride_allowed:false}})}};
-const effect={{kind:'send',recipient:prepared.target,task_type:'message.text',requested:true}};
+const ports={{storage,admission:{{find:()=>entry}},ownerOrigin:async()=>undefined}};
+const sendCall={{recipient:prepared.target,task_type:'message.text'}};
 const confirmation=id=>({{request_id:id,confirmation:{{confirmed_by:'owner',
   confirmation_id:nativeApprovalId('owner','run',id),surface:{{device_id:'phone',device_type:'phone'}},
   confirmed_at:'2026-10-29T12:00:00.000Z'}}}});
-await effectConsent(ports,context,effect,true,false,'old',confirmation('old').confirmation);
-const gates={{effectConsent:(...args)=>effectConsent(ports,...args)}};
-const call={{...prepared,context,effect:'send',task_type:'message.text',owner_requested:true,
+await decideSend(ports,undefined,context,sendCall,true,'old',confirmation('old').confirmation);
+const gates={{send:(ctx,call,approval,reqId)=>decideSend(ports,undefined,ctx,call,!!approval,reqId??'',approval?.confirmation)}};
+const call={{...prepared,context,effect:'send',task_type:'message.text',
   scope_allowed:true,consent_required:true}};
 const repeat=await decideConsent(gates,call,undefined,'repeat');
 const other=await decideConsent(gates,{{...call,target:'wechat:id:wxid_other'}},undefined,'other');

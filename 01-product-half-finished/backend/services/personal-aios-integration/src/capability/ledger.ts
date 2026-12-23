@@ -25,8 +25,6 @@ export interface ReceiptRecord {
 }
 interface RunLedger {receipts: ReceiptRecord[]; observations: Record<string, unknown>;principal_id?:string}
 export interface DispatchClaim {job_id:string;call_id:string}
-interface RideDispatch extends DispatchClaim {run_id:string;invocation:string}
-export interface DispatchSource {run_id:string;count:number;jobs:string[]}
 export interface RetryParent {run_id:string;job_id:string;previous?:DispatchClaim;confirmation?:{run_id:string;call_id:string}}
 export interface Fact {
   id: string; kind: string; text: string; voice: string;
@@ -231,77 +229,6 @@ export class ReceiptLedger {
       }
     }
     return {admitted,blocked,blockedCalls};
-  }
-  async claimDispatch(binding:RunBinding&{ride_origin?:string},invocation:string,claim:DispatchClaim,previous:DispatchClaim|undefined,count:number,
-    sources:DispatchSource[],parent?:RetryParent):Promise<{claimed:boolean;existing?:DispatchClaim|undefined;replaced?:DispatchClaim|undefined;rideConflict?:boolean;ridePrevious?:RideDispatch|null}>{
-    const key=this.runKey(binding),sourceKeys=sources.map(source=>this.runKey({...binding,run_id:source.run_id}));
-    const rideKey=binding.ride_origin?digest({kind:'ride-intent',principal_id:binding.principal_id,origin:binding.ride_origin}):undefined;
-    return this.writeRuns([key,...sourceKeys,...(rideKey?[rideKey]:[])],async()=>{
-      const states=new Map<string,RunLedger>();
-      for(const source of sources){
-        const sourceKey=this.runKey({...binding,run_id:source.run_id});
-        const state=await this.read<RunLedger>(sourceKey,{receipts:[],observations:{}});states.set(source.run_id,state);
-        if(state.receipts.length!==source.count||state.observations[`completed:${invocation}`]||
-          source.jobs.some(job=>(state.observations[job] as {success?:boolean}|undefined)?.success===true))return {claimed:false};
-      }
-      const run=states.get(binding.run_id)??await this.read<RunLedger>(key,{receipts:[],observations:{}}),id=`intent:${invocation}`;
-      const current=run.observations[id] as DispatchClaim|undefined;
-      if(canonical(current??null)!==canonical(previous??null)||run.receipts.length!==count)return {claimed:false,existing:current??previous};
-      const continuation=previous&&run.observations[`retry:${previous.job_id}`] as DispatchClaim|undefined;
-      if(continuation)return {claimed:false,existing:continuation};
-      const ridePrevious=rideKey?await this.read<RideDispatch|null>(rideKey,null):null;
-      if(ridePrevious&&!(ridePrevious.run_id===binding.run_id&&ridePrevious.call_id===claim.call_id&&
-        ridePrevious.job_id===claim.job_id&&ridePrevious.invocation===invocation)&&
-        !(parent&&parent.run_id===ridePrevious.run_id&&parent.job_id===ridePrevious.job_id&&ridePrevious.invocation===invocation))
-        return {claimed:false,rideConflict:true};
-      check(!run.observations[`dispatch:${claim.job_id}`]||run.observations[`dispatch:${claim.job_id}`]===invocation,'CAPABILITY_RECEIPT_REPLAY_CONFLICT',409);
-      let replaced:DispatchClaim|undefined;
-      if(parent){
-        const source=states.get(parent.run_id)!,prior=source.observations[`intent:${invocation}`] as DispatchClaim|undefined;
-        const continued=source.observations[`retry:${parent.job_id}`] as DispatchClaim|undefined;
-        const card=parent.confirmation&&states.get(parent.confirmation.run_id);
-        const lineage=card?.observations[`retry-parent:${parent.confirmation!.call_id}`] as RetryParent|undefined;
-        const confirmation=card&&card.receipts.some(row=>row.origin_run===parent.confirmation!.run_id&&
-          row.call_id===parent.confirmation!.call_id&&row.invocation===invocation&&
-          row.phase==='result'&&row.receipt.status.reason_code==='confirmation_granted_new_call_required')&&
-          lineage?.run_id===parent.run_id&&lineage.job_id===parent.job_id&&
-          continued?.call_id===parent.confirmation!.call_id&&canonical(card.observations[`intent:${invocation}`])===canonical(continued);
-        if((parent.confirmation?!continued||!confirmation:!!continued)||prior&&prior.job_id!==parent.job_id&&
-          !(confirmation&&parent.confirmation?.run_id===parent.run_id))
-          return {claimed:false,existing:continued??prior};
-        if(parent.confirmation)replaced=continued;
-        run.principal_id=binding.principal_id;run.observations[`retry-parent:${claim.call_id}`]={run_id:parent.run_id,job_id:parent.job_id,
-          ...(parent.run_id===binding.run_id&&previous?{previous}:{})};
-        await this.storage.replace!(namespace,key,Buffer.from(canonical(run)));
-        source.observations[`retry:${parent.job_id}`]=claim;
-        await this.storage.replace!(namespace,this.runKey({...binding,run_id:parent.run_id}),Buffer.from(canonical(source)));
-      }
-      if(rideKey)await this.storage.replace!(namespace,rideKey,Buffer.from(canonical({...claim,run_id:binding.run_id,invocation})));
-      run.principal_id=binding.principal_id;run.observations[id]=claim;run.observations[`dispatch:${claim.job_id}`]=invocation;
-      await this.storage.replace!(namespace,key,Buffer.from(canonical(run)));
-      return {claimed:true,replaced,...(rideKey?{ridePrevious}:{})};
-    });
-  }
-  async releaseDispatch(binding:RunBinding&{ride_origin?:string},invocation:string,claim:DispatchClaim,previous:DispatchClaim|undefined,
-    parent?:RetryParent,replaced?:DispatchClaim,ridePrevious?:RideDispatch|null):Promise<void>{
-    const key=this.runKey(binding),parentKey=parent?this.runKey({...binding,run_id:parent.run_id}):undefined;
-    const rideKey=binding.ride_origin?digest({kind:'ride-intent',principal_id:binding.principal_id,origin:binding.ride_origin}):undefined;
-    await this.writeRuns([key,...(parentKey?[parentKey]:[]),...(rideKey?[rideKey]:[])],async()=>{
-      const run=await this.read<RunLedger>(key,{receipts:[],observations:{}}),id=`intent:${invocation}`;
-      if(canonical(run.observations[id]??null)!==canonical(claim)||run.receipts.some(row=>row.call_id===claim.call_id||row.receipt.job?.id===claim.job_id))return;
-      if(parent&&parentKey){
-        const source=parentKey===key?run:await this.read<RunLedger>(parentKey,{receipts:[],observations:{}}),guard=`retry:${parent.job_id}`;
-        if(canonical(source.observations[guard]??null)===canonical(claim)){
-          if(replaced)source.observations[guard]=replaced;else delete source.observations[guard];
-          if(parentKey!==key)await this.storage.replace!(namespace,parentKey,Buffer.from(canonical(source)));
-        }
-      }
-      if(previous)run.observations[id]=previous;else delete run.observations[id];
-      delete run.observations[`dispatch:${claim.job_id}`];
-      delete run.observations[`retry-parent:${claim.call_id}`];
-      await this.storage.replace!(namespace,key,Buffer.from(canonical(run)));
-      if(rideKey)await this.storage.replace!(namespace,rideKey,Buffer.from(canonical(ridePrevious??null)));
-    });
   }
   async novel(principal: string, facts: Fact[]): Promise<Fact[]> {
     const told = await this.read<PrincipalFacts>(digest({kind: 'told', principal}), {});

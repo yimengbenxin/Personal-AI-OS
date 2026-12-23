@@ -1,3 +1,4 @@
+import {scope as cleanupScope} from './support/harness.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {promises as fs} from 'node:fs';
@@ -8,6 +9,9 @@ import {PosixStorage} from '../src/storage.ts';
 import {Timeline} from '../src/timeline.ts';
 import {AmbientJournal} from '../src/ambient/journal.ts';
 import {CareAuthority} from '../src/care/authority.ts';
+import {ActivityJournal} from '../src/activity-journal.ts';
+import {WorkRecords,amendmentWorkId,amendmentQueuedReceiptKey} from '../src/activity-journal-entry.ts';
+import {runWorkId,writeHandoffCompletion} from '../src/work-record.ts';
 import {digest,sha256} from '../src/contracts.ts';
 import {resetIntegrationConversation} from '../src/conversation-reset.ts';
 import {CONVERSATION_RESET_CUTOFF} from '../src/archive-conversation-reset.ts';
@@ -18,16 +22,16 @@ const cutoff=Date.parse(CONVERSATION_RESET_CUTOFF),raw=`l5:${'a'.repeat(64)}`;
 const never=async()=>{throw new Error('NO_EXTERNAL_CALLS');};
 
 test('empty integration preview accepts absent central storage without creating it',async t=>{
-  const owner=await fs.mkdtemp(join(tmpdir(),'empty-reset-'));t.after(()=>fs.rm(owner,{recursive:true,force:true}));
-  const root=join(owner,'central-storage'),storage=new PosixStorage(root,{read_only:true});t.after(()=>storage.close());
+  const owner=await fs.mkdtemp(join(tmpdir(),'empty-reset-'));cleanupScope(t).defer(()=>fs.rm(owner,{recursive:true,force:true}));
+  const root=join(owner,'central-storage'),storage=new PosixStorage(root,{read_only:true});cleanupScope(t).defer(()=>storage.close());
   const report=await resetIntegrationConversation({storage_root:root,storage,removed_raw_refs:[],selected_records:[]});
   assert.ok(report.categories.every(c=>c.delete_count===0&&c.keep_count===0));
   assert.deepEqual(await fs.readdir(owner),[]);
 });
 
 test('offline cutoff preserves protected stores and boundary; real timeline/journal/care readers and repeat are clean',async t=>{
-  const root=await fs.mkdtemp(join(tmpdir(),'integration-reset-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
-  const storage=new PosixStorage(root);t.after(()=>storage.close());
+  const root=await fs.mkdtemp(join(tmpdir(),'integration-reset-'));cleanupScope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));
+  const storage=new PosixStorage(root);cleanupScope(t).defer(()=>storage.close());
   let created=cutoff-1;const timeline=new Timeline({directory:join(root,'timeline'),now:()=>created},storage,never,{readOnly:async()=>undefined});
   for(const [item_id,at_ms,via] of [['old',cutoff-1,'text'],['boundary',cutoff,'text'],['errand',cutoff-1,'errand']] as const){created=at_ms;
     timeline.append({principal_id:'owner',item_id,at_ms,kind:'owner',via,text:item_id});}
@@ -73,8 +77,8 @@ test('offline cutoff preserves protected stores and boundary; real timeline/jour
 });
 
 test('source closure removes restart inputs and unfinished output, keeps shared TTS and later sources',async t=>{
-  const root=await fs.mkdtemp(join(tmpdir(),'reset-closure-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
-  const storage=new PosixStorage(root);t.after(()=>storage.close());
+  const root=await fs.mkdtemp(join(tmpdir(),'reset-closure-'));cleanupScope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));
+  const storage=new PosixStorage(root);cleanupScope(t).defer(()=>storage.close());
   const put=async(namespace:string,key:string,value:unknown)=>storage.publish(namespace,key,Buffer.from(JSON.stringify(value)));
   const d={principal_id:'owner',processed_event_id:'d:old',raw_ref:raw,media_type:'text',captured_at:new Date(cutoff+100000).toISOString(),received_at:new Date(cutoff-1).toISOString(),content:{text:'old-clock-skew'}};
   const dKey=digest({principal_id:d.principal_id,processed_event_id:d.processed_event_id}),aKey=digest({principal_id:d.principal_id,session_id:'session',processed_event_id:d.processed_event_id});
@@ -98,7 +102,7 @@ test('source closure removes restart inputs and unfinished output, keeps shared 
 });
 
 test('unknown SQLite schema fails before deleting conversational rows',async t=>{
-  const root=await fs.mkdtemp(join(tmpdir(),'reset-schema-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const root=await fs.mkdtemp(join(tmpdir(),'reset-schema-'));cleanupScope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));
   CareAuthority.open(join(root,'care')).close();const db=new DatabaseSync(join(root,'care','care.sqlite'));
   db.exec("INSERT INTO timeline VALUES('owner',1,'主人：keep on failure');UPDATE meta SET value='future' WHERE key='schema'");db.close();
   assert.throws(()=>CareAuthority.resetConversation(join(root,'care'),cutoff,true),/RESET_DATABASE_SCHEMA_UNSUPPORTED/u);
@@ -106,8 +110,8 @@ test('unknown SQLite schema fails before deleting conversational rows',async t=>
 });
 
 test('unknown old ambient sources block the full reset before filesystem deletion',async t=>{
-  const root=await fs.mkdtemp(join(tmpdir(),'reset-unresolved-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
-  const storage=new PosixStorage(root);t.after(()=>storage.close());const journal=AmbientJournal.open(join(root,'ambient-journal'));
+  const root=await fs.mkdtemp(join(tmpdir(),'reset-unresolved-'));cleanupScope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));
+  const storage=new PosixStorage(root);cleanupScope(t).defer(()=>storage.close());const journal=AmbientJournal.open(join(root,'ambient-journal'));
   journal.append({principal_id:'owner',device_id:'mac',processed_event_id:'d:unknown',raw_ref:raw,archive_revision:'b'.repeat(64),segment_id:'segment'},[{segment_index:0,start_ms:cutoff-2,end_ms:cutoff-1,speaker:'owner',score:null,text:'unknown-source',lang:null,wake:null,wake_cut_ms:null}]);journal.close();
   const options={storage_root:root,storage,removed_raw_refs:[],known_raw_refs:[],selected_records:[]};
   const before=await fs.readFile(join(root,'ambient-journal','journal.sqlite')),preview=await resetIntegrationConversation(options);
@@ -117,8 +121,8 @@ test('unknown old ambient sources block the full reset before filesystem deletio
 });
 
 test('a selected raw source with boundary ambient evidence blocks before any deletion',async t=>{
-  const root=await fs.mkdtemp(join(tmpdir(),'reset-ambient-crossing-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
-  const storage=new PosixStorage(root);t.after(()=>storage.close());const journal=AmbientJournal.open(join(root,'ambient-journal'));
+  const root=await fs.mkdtemp(join(tmpdir(),'reset-ambient-crossing-'));cleanupScope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));
+  const storage=new PosixStorage(root);cleanupScope(t).defer(()=>storage.close());const journal=AmbientJournal.open(join(root,'ambient-journal'));
   journal.append({principal_id:'owner',device_id:'mac',processed_event_id:'d:crossing',raw_ref:raw,archive_revision:'b'.repeat(64),segment_id:'segment'},[cutoff-1,cutoff].map((end_ms,segment_index)=>({segment_index,start_ms:end_ms-1,end_ms,speaker:'owner',score:null,text:'preserve-crossing',lang:null,wake:null,wake_cut_ms:null})));journal.close();
   const options={storage_root:root,storage,removed_raw_refs:[raw],known_raw_refs:[raw],selected_records:[]};
   const before=await fs.readFile(join(root,'ambient-journal','journal.sqlite')),preview=await resetIntegrationConversation(options);
@@ -128,8 +132,8 @@ test('a selected raw source with boundary ambient evidence blocks before any del
 });
 
 test('fresh planning resumes every interrupted deletion prefix without orphan output or retry records',async t=>{
-  const root=await fs.mkdtemp(join(tmpdir(),'reset-interrupt-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
-  const storage=new PosixStorage(root);t.after(()=>storage.close());
+  const root=await fs.mkdtemp(join(tmpdir(),'reset-interrupt-'));cleanupScope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));
+  const storage=new PosixStorage(root);cleanupScope(t).defer(()=>storage.close());
   const put=async(namespace:string,key:string,value:unknown)=>storage.publish(namespace,key,Buffer.from(JSON.stringify(value)));
   const d={principal_id:'owner',processed_event_id:'d:old',raw_ref:raw,media_type:'text',captured_at:new Date(cutoff-1).toISOString(),received_at:new Date(cutoff-1).toISOString(),content:{text:'old'}};
   const dKey=digest({principal_id:'owner',processed_event_id:'d:old'}),aKey=digest('admission'),scope=digest({principal_id:'owner',run_id:'old-run'}),audio='f'.repeat(64);
@@ -149,8 +153,8 @@ test('fresh planning resumes every interrupted deletion prefix without orphan ou
 });
 
 test('a later D referring to an old selected raw source is byte-preserved and blocks apply before mutations',async t=>{
-  const root=await fs.mkdtemp(join(tmpdir(),'reset-later-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
-  const storage=new PosixStorage(root);t.after(()=>storage.close());
+  const root=await fs.mkdtemp(join(tmpdir(),'reset-later-'));cleanupScope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));
+  const storage=new PosixStorage(root);cleanupScope(t).defer(()=>storage.close());
   const key=digest('later-d'),bytes=Buffer.from(JSON.stringify({principal_id:'owner',processed_event_id:'d:later',raw_ref:raw,media_type:'text',captured_at:new Date(cutoff-1).toISOString(),received_at:CONVERSATION_RESET_CUTOFF,content:{text:'keep later'}}));
   await storage.publish('processed-events',key,bytes);
   const options={storage_root:root,storage,removed_raw_refs:[raw],selected_records:[{namespace:'processed-events',key}]};
@@ -161,8 +165,8 @@ test('a later D referring to an old selected raw source is byte-preserved and bl
 
 test('kept new and protected D sourced-speech dependencies block old raw removal',async t=>{
   for(const protectedEvent of [false,true]){
-    const root=await fs.mkdtemp(join(tmpdir(),'reset-sourced-evidence-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
-    const storage=new PosixStorage(root);t.after(()=>storage.close());
+    const root=await fs.mkdtemp(join(tmpdir(),'reset-sourced-evidence-'));cleanupScope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));
+    const storage=new PosixStorage(root);cleanupScope(t).defer(()=>storage.close());
     const old={principal_id:'owner',processed_event_id:'d:old',raw_ref:raw,media_type:'text',captured_at:new Date(cutoff-1).toISOString(),received_at:new Date(cutoff-1).toISOString(),content:{text:'old'}};
     const kept={...old,processed_event_id:'d:kept',raw_ref:`l5:${'e'.repeat(64)}`,received_at:protectedEvent?old.received_at:CONVERSATION_RESET_CUTOFF,
       media_type:protectedEvent?'app_event':'text',content:{app_event:{kind:'owner_confirmation'},text:'retained '.repeat(100000),audio_observations:[{observation_kind:'sourced_speech',text:'retained evidence',evidence:{raw_ref:raw}}]}};
@@ -177,8 +181,8 @@ test('kept new and protected D sourced-speech dependencies block old raw removal
 });
 
 test('a retained call with a supplemental audio source blocks removal of that source',async t=>{
-  const root=await fs.mkdtemp(join(tmpdir(),'reset-call-source-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
-  const storage=new PosixStorage(root);t.after(()=>storage.close());
+  const root=await fs.mkdtemp(join(tmpdir(),'reset-call-source-'));cleanupScope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));
+  const storage=new PosixStorage(root);cleanupScope(t).defer(()=>storage.close());
   const d={principal_id:'owner',processed_event_id:'d:call',raw_ref:`l5:${'e'.repeat(64)}`,media_type:'app_event',
     captured_at:CONVERSATION_RESET_CUTOFF,received_at:CONVERSATION_RESET_CUTOFF,content:{app_event:{kind:'voice_turn'}}};
   const key=digest({principal_id:d.principal_id,processed_event_id:d.processed_event_id});
@@ -191,8 +195,8 @@ test('a retained call with a supplemental audio source blocks removal of that so
 });
 
 test('a retained completed call protects audio attached to its earlier handoff',async t=>{
-  const root=await fs.mkdtemp(join(tmpdir(),'reset-linked-call-source-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
-  const storage=new PosixStorage(root);t.after(()=>storage.close());
+  const root=await fs.mkdtemp(join(tmpdir(),'reset-linked-call-source-'));cleanupScope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));
+  const storage=new PosixStorage(root);cleanupScope(t).defer(()=>storage.close());
   const early={principal_id:'owner',processed_event_id:'d:early',event_id:'early',raw_ref:`l5:${'b'.repeat(64)}`,media_type:'app_event',
     captured_at:new Date(cutoff-1).toISOString(),received_at:new Date(cutoff-1).toISOString(),content:{app_event:{kind:'voice_turn',phase:'handoff'}}};
   const final={...early,processed_event_id:'d:final',event_id:'final',raw_ref:`l5:${'c'.repeat(64)}`,received_at:CONVERSATION_RESET_CUTOFF,
@@ -207,12 +211,168 @@ test('a retained completed call protects audio attached to its earlier handoff',
   await assert.rejects(resetIntegrationConversation({...options,apply:true}),/RESET_D_SOURCE_CROSSES_CUTOFF/);
 });
 
+test('a retained completed call protects earlier handoff audio when completion lives only in work_records (and falls back to legacy)',async t=>{
+  for(const mode of ['work-records-only','legacy-fallback-with-db'] as const){
+    const root=await fs.mkdtemp(join(tmpdir(),`reset-linked-${mode}-`));cleanupScope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));
+    const storage=new PosixStorage(root);cleanupScope(t).defer(()=>storage.close());
+    const early={principal_id:'owner',processed_event_id:'d:early',event_id:'early',raw_ref:`l5:${'b'.repeat(64)}`,media_type:'app_event',
+      captured_at:new Date(cutoff-1).toISOString(),received_at:new Date(cutoff-1).toISOString(),content:{app_event:{kind:'voice_turn',phase:'handoff'}}};
+    const final={...early,processed_event_id:'d:final',event_id:'final',raw_ref:`l5:${'c'.repeat(64)}`,received_at:CONVERSATION_RESET_CUTOFF,
+      content:{app_event:{kind:'voice_turn',phase:'complete',handoff_event_id:early.event_id}}};
+    const key=(d:typeof early)=>digest({principal_id:d.principal_id,processed_event_id:d.processed_event_id});
+    for(const d of [early,final])await storage.publish('processed-events',key(d),Buffer.from(JSON.stringify(d)));
+    await storage.publish('processed-event-sources',key(early),Buffer.from(JSON.stringify({call_turn:true,raw_ref:raw,archive_revision:'a'.repeat(64),start_ms:1,end_ms:2})));
+    const journalDir=join(root,'activity-journal');
+    let journal:ActivityJournal|undefined=new ActivityJournal({directory:journalDir,storage,now:()=>cutoff});
+    cleanupScope(t).defer(()=>journal?.close());
+    if(mode==='work-records-only'){
+      await writeHandoffCompletion(storage,'owner',early.event_id,early.processed_event_id,
+        {processed_event_id:final.processed_event_id,handoff_processed_event_id:early.processed_event_id},journal.work);
+      assert.deepEqual(await storage.list('call-handoff-completions'),[]);
+    }else{
+      await writeHandoffCompletion(storage,'owner','newer-handoff','d:newer-early',
+        {processed_event_id:'d:newer-final',handoff_processed_event_id:'d:newer-early'},journal.work);
+      await storage.publish('call-handoff-completions',digest({principal_id:'owner',event_id:early.event_id}),
+        Buffer.from(JSON.stringify({processed_event_id:final.processed_event_id,handoff_processed_event_id:early.processed_event_id})));
+    }
+    const snapshotFiles=async()=>Object.fromEntries(await Promise.all((await fs.readdir(journalDir)).sort().map(async name=>[name,await fs.readFile(join(journalDir,name))])));
+    const before=await snapshotFiles();
+    const options={storage_root:root,storage,removed_raw_refs:[raw,early.raw_ref],selected_records:[{namespace:'processed-event-sources',key:key(early)}]};
+    const preview=await resetIntegrationConversation(options);
+    assert.deepEqual(new Set(preview.blocked_raw_refs),new Set([raw,early.raw_ref]));
+    assert.deepEqual(await snapshotFiles(),before);
+    journal.close();journal=undefined;
+    const beforeApply=await snapshotFiles();
+    await assert.rejects(resetIntegrationConversation({...options,apply:true}),/RESET_D_SOURCE_CROSSES_CUTOFF/);
+    assert.deepEqual(await snapshotFiles(),beforeApply);
+    if(mode==='legacy-fallback-with-db'){
+      const opened=WorkRecords.openReadOnly(journalDir)!;
+      try{assert.equal(opened.work.handoff('owner',early.event_id),undefined);}finally{opened.close();}
+    }
+  }
+});
+
 test('missing D returns a public 404 instead of a storage exception after reset',async t=>{
-  const root=await fs.mkdtemp(join(tmpdir(),'reset-read-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const root=await fs.mkdtemp(join(tmpdir(),'reset-read-'));cleanupScope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));
   const storage=new PosixStorage(root),archive=new RawArchive(storage,8192),native={create:never,status:never,cancel:never};
   const admission=new RunAdmission(storage,native,{max_pending_events:8,max_pending_bytes:65536,max_event_age_ms:10000,poll_interval_ms:10,native_idempotency_retention_ms:86400000,policy_version:'fixture'});
   const device={principal_id:'owner',device_id:'mac',device_type:'mac' as const,channel:'http',consent_ref:'fixture',token_sha256:sha256('fixture-device-token'),route_version:'fixture-route',output_modes:['text']};
   const runtime=new PersonalAIOSRuntime({storage,archive,admission,native,output:new OutputAuthority(storage),devices:[device],skill:'fixture',max_read_bytes:8192});
-  t.after(async()=>{await runtime.close();await storage.close();});
+  cleanupScope(t).defer(async()=>{await runtime.close();await storage.close();});
   await assert.rejects(runtime.event(await runtime.authenticate('fixture-device-token'),'session','d:removed'),(error:unknown)=>!!error&&typeof error==='object'&&'code' in error&&error.code==='D_NOT_FOUND'&&'status' in error&&error.status===404);
+});
+
+test('offline reset previews without mutating activity-journal and deletes only matched conversational work records',async t=>{
+  const root=await fs.mkdtemp(join(tmpdir(),'reset-work-records-'));cleanupScope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));
+  const storage=new PosixStorage(root);cleanupScope(t).defer(()=>storage.close());
+  const put=async(namespace:string,key:string,value:unknown)=>storage.publish(namespace,key,Buffer.from(JSON.stringify(value)));
+  const dOld={principal_id:'owner',processed_event_id:'d:old',raw_ref:raw,media_type:'text',captured_at:new Date(cutoff-2).toISOString(),received_at:new Date(cutoff-1).toISOString(),content:{text:'old'}};
+  const dKey=digest({principal_id:'owner',processed_event_id:'d:old'}),aKey=digest({principal_id:'owner',session_id:'s-old',processed_event_id:'d:old'});
+  await put('processed-events',dKey,dOld);
+  await put('admissions',aKey,{principal_id:'owner',processed_event_id:'d:old'});
+  const scope=digest({principal_id:'owner',run_id:'run-old'});
+  await put('output-journal',digest({scope,seq:0}),{operation:'open'});
+  await put('processed-events',digest('d-later'),{...dOld,processed_event_id:'d:later',raw_ref:`l5:${'e'.repeat(64)}`,received_at:CONVERSATION_RESET_CUTOFF});
+  const journalDir=join(root,'activity-journal');
+  let journal:ActivityJournal|undefined=new ActivityJournal({directory:journalDir,storage,now:()=>cutoff});
+  cleanupScope(t).defer(()=>journal?.close());
+  const w=journal.work;
+  w.put({principal_id:'owner',job_id:'req:old',kind:'request',origin_processed_event_id:'d:old',session_id:'s-old'});
+  w.put({principal_id:'owner',job_id:'amend:old-origin',kind:'amendment',origin_processed_event_id:'d:old',session_id:'s-old'});
+  w.put({principal_id:'owner',job_id:runWorkId(aKey),kind:'run',run_id:'run-old',session_id:'s-old',
+    native_binding:{profile:'default',scope:'owner',requested_session_id:'s-old',instructions:'fixed',grant_toolsets:[]}});
+  w.put({principal_id:'owner',job_id:'amend:old-run',kind:'amendment',run_id:'run-old',session_id:'s-old'});
+  w.put({principal_id:'other',job_id:'req:other-origin',kind:'request',origin_processed_event_id:'d:old'});
+  w.put({principal_id:'other',job_id:'run:other-run',kind:'run',run_id:'run-old'});
+  w.put({principal_id:'owner',job_id:'req:later',kind:'request',origin_processed_event_id:'d:later',session_id:'s-new'});
+  w.put({principal_id:'owner',job_id:'run:later',kind:'run',run_id:'run-later',session_id:'s-new'});
+  w.put({principal_id:'owner',job_id:'amend:later',kind:'amendment',origin_processed_event_id:'d:later',run_id:'run-later'});
+  w.put({principal_id:'owner',job_id:'session:old',kind:'session',session_id:'s-old',origin_processed_event_id:'d:old',run_id:'run-old'});
+  const phone=w.bind({principal_id:'owner',job_id:'job-old',origin_processed_event_id:'d:old',run_id:'run-old',native_child_id:'child-old'});
+  w.bind({principal_id:'owner',job_id:'camera:old',origin_processed_event_id:'d:old',run_id:'run-old'});
+
+  // Preview reads uncheckpointed WAL via read-only snapshot with zero byte changes to sqlite/wal.
+  const snapshotFiles=async()=>Object.fromEntries(await Promise.all((await fs.readdir(journalDir)).sort().map(async name=>[name,await fs.readFile(join(journalDir,name))])));
+  const before=await snapshotFiles();
+  assert.ok('activity-journal.sqlite-wal' in before);
+  const options={storage_root:root,storage,removed_raw_refs:[raw],selected_records:[]};
+  const preview=await resetIntegrationConversation(options);
+  assert.deepEqual(await storage.list('run-bindings'),[]);
+  assert.equal(preview.categories.find(c=>c.name==='output-journal')?.delete_count,1);
+  const previewCat=preview.categories.find(c=>c.name==='work-records');
+  assert.equal(previewCat?.delete_count,4);assert.equal(previewCat?.keep_count,9);
+  assert.ok(previewCat!.delete_bytes>0&&previewCat!.keep_bytes>0);
+  assert.deepEqual(await snapshotFiles(),before);
+  journal.close();journal=undefined;
+
+  const applied=await resetIntegrationConversation({...options,apply:true});
+  assert.deepEqual(await storage.list('output-journal'),[]);
+  const appliedCat=applied.categories.find(c=>c.name==='work-records');
+  assert.equal(appliedCat?.delete_count,4);assert.equal(appliedCat?.keep_count,9);
+  journal=new ActivityJournal({directory:journalDir,storage,now:()=>cutoff});
+  assert.deepEqual(journal.work.list('owner').map(r=>r.job_id),['amend:later','camera:old','job-old','req:later','run:later','session:old',phone.parent_work_id!].sort());
+  assert.deepEqual(journal.work.list('other').map(r=>r.job_id),['req:other-origin','run:other-run']);
+  journal.close();journal=undefined;
+
+  const repeated=await resetIntegrationConversation({...options,apply:true});
+  assert.equal(repeated.categories.find(c=>c.name==='work-records')?.delete_count,0);
+  assert.equal(repeated.categories.find(c=>c.name==='work-records')?.keep_count,9);
+  const directRepeat=WorkRecords.resetConversation(journalDir,new Map([['k',{principal_id:'owner',processed_event_id:'d:old'}]]),new Map([['run-old','owner']]),true);
+  assert.equal(directRepeat?.delete_count,0);assert.equal(directRepeat?.keep_count,9);
+
+  await t.test('amendments follow their own cutoff and keep historical main outcomes without the old terminal',async()=>{
+    const run_id='old-target',principal_id='owner',target_session_id='s',target_processed_event_id='d:target';
+    const target=digest({principal_id,session_id:target_session_id,processed_event_id:target_processed_event_id});
+    const old=digest('old'),later=digest('later'),missed=digest('missed');
+    await put('processed-events',digest('target'),{...dOld,processed_event_id:target_processed_event_id});
+    await put('processed-events',digest('before'),dOld);
+    await put('admissions',target,{principal_id,processed_event_id:target_processed_event_id});
+    await put('run-bindings',target,{run_id});
+    const native={run_id,status:'completed',unprocessed_amendment_ids:[missed]};
+    await put('run-terminals',target,{native,run_id,status:'completed'});
+    for(const amendment_id of [old,later,missed]){
+      const processed_event_id=amendment_id===old?'d:old':amendment_id===later?'d:later':'d:missed';
+      const receipt={amendment_id,run_id,processed_event_id,target:'main',seq:1};
+      await put('run-amendment-intents',amendment_id,{...receipt,principal_id,session_id:'s',target_session_id,target_processed_event_id,text:'more'});
+      await put('run-amendment-receipts',amendmentQueuedReceiptKey(amendment_id),{...receipt,status:'queued'});
+      if(amendment_id===old)await put('run-amendment-receipts',old,{...receipt,status:'processed'});
+    }
+    const seeded=new ActivityJournal({directory:journalDir,storage});
+    try{
+      seeded.work.put({kind:'run',principal_id,job_id:runWorkId(target),run_id,terminal_status:'completed',terminal_native:native});
+      await seeded.work.importAmendments(storage);
+      assert.ok(seeded.work.get(principal_id,amendmentWorkId(old)));
+    }finally{seeded.close();}
+    const legacy=digest('legacy');
+    await put('run-amendment-intents',legacy,{run_id,principal_id});
+    await put('run-amendment-receipts',amendmentQueuedReceiptKey(legacy),{status:'queued'});
+    await resetIntegrationConversation({...options,apply:true});
+    assert.deepEqual((await storage.list('run-amendment-intents')).sort(),[later,missed].sort());
+    assert.deepEqual((await storage.list('run-amendment-receipts')).sort(),[later,missed].map(amendmentQueuedReceiptKey).sort());
+    assert.deepEqual(await storage.list('run-terminals'),[]);
+    const ro=WorkRecords.openReadOnly(journalDir)!;
+    const admission=new RunAdmission(storage,{create:never,status:never,cancel:never},{max_pending_events:8,max_pending_bytes:65536,
+      max_event_age_ms:10000,poll_interval_ms:10,native_idempotency_retention_ms:86400000,policy_version:'fixture'});
+    admission.setWorkRecords(async()=>ro.work);
+    try{
+      assert.equal(ro.work.get(principal_id,runWorkId(target)),undefined);
+      assert.equal(ro.work.get(principal_id,amendmentWorkId(old)),undefined);
+      for(const [key,status] of [[later,'processed'],[missed,'missed']] as const){
+        assert.equal(ro.work.get(principal_id,amendmentWorkId(key))?.amendment_receipt?.status,status);
+        assert.equal((await admission.reconcileAmendment(principal_id,'s',key)).status,status);
+      }
+    }finally{await admission.close();ro.close();}
+  });
+
+  // Absent DB returns undefined without creating directory; unknown schema and pre-work_records v1 DB behave safely.
+  const absentDir=join(root,'absent-journal');
+  assert.equal(WorkRecords.resetConversation(absentDir,new Map(),new Map(),false),undefined);
+  await assert.rejects(fs.stat(absentDir),{code:'ENOENT'});
+  const legacyDir=join(root,'legacy-v1-journal');await fs.mkdir(legacyDir,{mode:0o700});
+  const legacyDb=new DatabaseSync(join(legacyDir,'activity-journal.sqlite'));
+  legacyDb.exec("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);INSERT INTO meta VALUES('schema','paios.activity-journal.v1');");legacyDb.close();
+  assert.deepEqual(WorkRecords.resetConversation(legacyDir,new Map(),new Map(),false),{name:'work-records',delete_count:0,keep_count:0,delete_bytes:0,keep_bytes:0});
+  const badDb=new DatabaseSync(join(journalDir,'activity-journal.sqlite'));
+  badDb.exec("UPDATE meta SET value='paios.activity-journal.v99' WHERE key='schema'");badDb.close();
+  assert.throws(()=>WorkRecords.resetConversation(journalDir,new Map([['k',{principal_id:'owner',processed_event_id:'d:later'}]]),new Map(),true),/RESET_DATABASE_SCHEMA_UNSUPPORTED/u);
 });

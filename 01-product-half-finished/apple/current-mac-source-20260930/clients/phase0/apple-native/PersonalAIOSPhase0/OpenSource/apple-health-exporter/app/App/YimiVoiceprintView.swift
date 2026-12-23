@@ -9,6 +9,7 @@ struct YimiVoiceprintView: View {
     @State private var previewPlayer: AVAudioPlayer?
     @State private var previewError: String?
     @State private var requestedAction: String?
+    @State private var pageGeneration: UInt64 = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(vm: AssistantViewModel) {
@@ -32,10 +33,11 @@ struct YimiVoiceprintView: View {
         .background(Yimi.ground).tint(Yimi.klein)
         .navigationTitle(showingConversation || active ? "和依米聊一会儿" : "你的声音")
         .navigationBarTitleDisplayMode(.inline).toolbarRole(.editor)
+        .onAppear { pageGeneration = vm.enterVoiceEnrollmentPage() }
         .task { _ = await vm.controlVoiceEnrollment("read") }
         .onDisappear {
             previewPlayer?.stop()
-            if enrollment.phase == .collecting { Task { _ = await vm.controlVoiceEnrollment("pause") } }
+            vm.requestVoiceEnrollmentPauseOnExit(generation: pageGeneration)
         }
         .animation(reduceMotion ? nil : Yimi.Motion.component, value: enrollment.phase)
     }
@@ -64,7 +66,8 @@ struct YimiVoiceprintView: View {
                 Label("来电或切换耳机时暂停，清晰语音进度保留", systemImage: "pause.circle")
             }.font(.subheadline).foregroundStyle(Yimi.ink2)
             primary(enrollment.owner?.enrolled == true ? "补录一段对话" : "开始聊一会儿", id: "voiceEnrollment.start") {
-                Task { if await vm.controlVoiceEnrollment("start") { showingConversation = true } }
+                let generation = pageGeneration
+                Task { if await vm.controlVoiceEnrollment("start", generation: generation) { showingConversation = true } }
             }.disabled(!vm.sessionState.isActive || vm.voiceEnrollmentBusy || !enrollment.available || vm.call.isActive)
             if vm.call.isActive {
                 Text("通话结束后，再开始声音录入。").font(.footnote).foregroundStyle(Yimi.ink2)
@@ -127,7 +130,8 @@ struct YimiVoiceprintView: View {
             }
             if enrollment.phase != .committed {
                 Button("放弃这段录音", role: .destructive) {
-                    Task { if await vm.controlVoiceEnrollment("discard") { showingConversation = false } }
+                    let generation = pageGeneration
+                    Task { if await vm.controlVoiceEnrollment("discard", generation: generation) { showingConversation = false } }
                 }.frame(minHeight: 44).disabled(vm.voiceEnrollmentBusy).accessibilityIdentifier("voiceEnrollment.discard")
             }
         }
@@ -171,8 +175,9 @@ struct YimiVoiceprintView: View {
             if let previewError { Text(previewError).font(.footnote).foregroundStyle(Yimi.danger) }
             primary("使用这段录音", id: "voiceEnrollment.use") { send("commit") }.disabled(!enrollment.canUse || vm.voiceEnrollmentBusy)
             Button("重新来一段") {
+                let generation = pageGeneration
                 Task {
-                    if await vm.controlVoiceEnrollment("discard"), await vm.controlVoiceEnrollment("start") { showingConversation = true }
+                    if await vm.restartVoiceEnrollment(generation: generation) { showingConversation = true }
                 }
             }.frame(minHeight: 44).disabled(vm.voiceEnrollmentBusy).accessibilityIdentifier("voiceEnrollment.restart")
         }
@@ -212,7 +217,8 @@ struct YimiVoiceprintView: View {
         switch requestedAction { case "check": return "正在检查录音…"; case "commit": return "正在保存…"; default: return "正在等待依米确认…" }
     }
     private func send(_ action: String) {
-        Task { requestedAction = action; defer { requestedAction = nil }; _ = await vm.controlVoiceEnrollment(action) }
+        let generation = pageGeneration
+        Task { requestedAction = action; defer { requestedAction = nil }; _ = await vm.controlVoiceEnrollment(action, generation: generation) }
     }
     private func primary(_ title: String, id: String, action: @escaping () -> Void) -> some View {
         Button(action: action) { Text(title).font(.body.weight(.semibold)).frame(maxWidth: .infinity, minHeight: 50) }

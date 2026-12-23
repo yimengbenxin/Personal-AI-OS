@@ -49,7 +49,7 @@ test('platform-issued session remains bound to an upstream run across restart',a
   await until(()=>a.get('owner','logical-session',f.d.processed_event_id)?.run_id==='run-profile');
   await a.close();upstream.completed=true;
   const b=f.admission();b.setNativeReady(true);await b.recover();
-  await until(()=>b.get('owner','logical-session',f.d.processed_event_id)===undefined);
+  await until(()=>b.work('owner',true).length===0);
   assert.equal(f.calls.filter(call=>call.body?.input).length,1,'restart must not create a second run');
   assert.equal(f.calls.find(call=>call.body?.input)!.body.session_id,binding.requested_session_id);
   assert.deepEqual(await b.getNativeBinding('owner','logical-session',f.d.processed_event_id),binding);
@@ -115,7 +115,7 @@ test('completed native profile binding survives pending cleanup and a process re
   await a.admit(d,'logical-session','instructions');
   const binding=a.findNativeBinding('owner','logical-session',d.processed_event_id);
   a.setNativeReady(true);await a.recover();
-  await until(()=>a.get('owner','logical-session',d.processed_event_id)===undefined);
+  await until(()=>a.get('owner','logical-session',d.processed_event_id)===undefined&&!a.find('run-profile','logical-session',true));
   assert.deepEqual(await f.storage.list('admission-inputs'),[]);
   assert.deepEqual(await a.getNativeBinding('owner','logical-session',d.processed_event_id),binding);
   await a.close();const b=f.admission();await b.recover();

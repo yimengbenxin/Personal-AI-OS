@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
@@ -21,13 +22,13 @@ async function snapshot(root:string):Promise<Record<string,string>> {
     const path=join(item.parentPath,item.name),stat=await fs.stat(path);found[path]=sha256(await fs.readFile(path))+':'+stat.mtimeMs;}return found;
 }
 test('actual POSIX sealed replay survives partial/full/lost ACK and fresh runtime/process with zero native/write/refresh/TTS calls',async t=>{
-  const root=await fs.mkdtemp(join(tmpdir(),'paios-sealed-replay-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const root=await fs.mkdtemp(join(tmpdir(),'paios-sealed-replay-'));scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));
   const storage=new PosixStorage(root);let creates=0,observed!:()=>void;const firstStatus=new Promise<void>(done=>{observed=done;});
   const run={run_id:'one-run',session_id:'session',conversation_session_id:'session',status:'running',output:'🔬中文'.repeat(40)};
   const native={create:async()=>{creates++;return {...run};},status:async()=>{observed();return {...run};},cancel:async()=>({...run,status:'cancelled'})};
   const out=new OutputAuthority(storage,{chunkChars:12,listRunReceipts:async()=>({sources:[]})});
   const runtime=new PersonalAIOSRuntime({storage,archive:new RawArchive(storage,8192),admission:new RunAdmission(storage,native,policy),native,output:out,devices,skill:'fixed',max_read_bytes:8192});
-  t.after(()=>runtime.close());const source=await runtime.authenticate('fixture-token');
+  scope(t).defer(()=>runtime.close());const source=await runtime.authenticate('fixture-token');
   const {processed_event:d}=await runtime.submit({schema_version:EVENT_SCHEMA,event_id:'original',device_id:'mac',device_type:'mac',captured_at:now,source:{channel:'text'},media_type:'text',mime:'text/plain;charset=utf-8',representation:'uploaded_original',payload:Buffer.from('original')},source,'session',true);await firstStatus;
   await assert.rejects(runtime.result(source,'session',d.processed_event_id,{text_replay:'sealed'}),/SEALED_TEXT_NOT_AVAILABLE/);
   await runtime.tool('paios_open_reply',{context:{run_id:run.run_id,session_id:'session',tool_call_id:'reply'},args:{reply_mode:'text'}});
@@ -64,7 +65,7 @@ test('actual POSIX sealed replay survives partial/full/lost ACK and fresh runtim
   await out.cancel(ctx,first.reply_epoch);await assert.rejects(out.readSealedText(ctx),/SEALED_TEXT_OLD_EPOCH/);
 });
 test('readonly result rejects persisted D before native acceptance without scheduling or writing',async t=>{
-  const root=await fs.mkdtemp(join(tmpdir(),'paios-unaccepted-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const root=await fs.mkdtemp(join(tmpdir(),'paios-unaccepted-'));scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));
   let release!:(value:any)=>void;const held=new Promise<any>(done=>{release=done;});
   const storage=new PosixStorage(root),native={create:async()=>held,status:async()=>({run_id:'held',session_id:'session',conversation_session_id:'session',status:'completed'}),cancel:async()=>({run_id:'held',session_id:'session',conversation_session_id:'session',status:'cancelled'})};
   const producer=new PersonalAIOSRuntime({storage,archive:new RawArchive(storage,8192),admission:new RunAdmission(storage,native,policy),native,output:new OutputAuthority(storage),devices,skill:'fixed',max_read_bytes:8192});

@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import test from 'node:test';
 import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
@@ -19,7 +20,7 @@ import {consolidateSessions} from '../tools/consolidate-sessions.ts';
 const at='2026-10-01T00:00:00.000Z',hour=3600000;
 const trusted:TrustedContext={principal_id:'owner',device_id:'glasses',device_type:'glasses',consent_ref:'fixture',channel:'livekit',submission:'observation'};
 const bytes=(text:string)=>Buffer.from(text);
-async function root(t:test.TestContext,prefix='l5-layout-'){const path=await fs.mkdtemp(join(tmpdir(),prefix));t.after(()=>fs.rm(path,{recursive:true,force:true}));return path;}
+async function root(t:test.TestContext,prefix='l5-layout-'){const path=await fs.mkdtemp(join(tmpdir(),prefix));scope(t).defer(()=>fs.rm(path,{recursive:true,force:true}));return path;}
 async function files(path:string,namespace:string){try{return (await fs.readdir(join(path,namespace))).filter(name=>!name.startsWith('.'));}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return [];throw error;}}
 function archiveOf(storage:PosixStorage,now=()=>at){return new RawArchive(storage,320000,now);}
 async function append(archive:RawArchive,id:string,seq:number,received=at){
@@ -30,7 +31,7 @@ async function append(archive:RawArchive,id:string,seq:number,received=at){
 }
 
 test('records layout: one home per name, first writer wins, aliases share bytes, no per-record files',async t=>{
-  const path=await root(t),storage=new PosixStorage(path,{layout:'records'});t.after(()=>storage.close());await storage.recoverPending();
+  const path=await root(t),storage=new PosixStorage(path,{layout:'records'});scope(t).defer(()=>storage.close());await storage.recoverPending();
   const a=bytes('{"v":1}'),b=bytes('{"v":2}'),ka=sha256(a),slot=digest(['slot',1]);
   assert.deepEqual(await storage.publish('media-views',ka,a),a);
   assert.deepEqual(await storage.publish('media-views',ka,b),a,'first writer wins');
@@ -55,12 +56,12 @@ test('records layout: one home per name, first writer wins, aliases share bytes,
   await storage.removeOriginals([{namespace:'stream-revisions',key:ka}]);
   assert.deepEqual(await storage.read('stream-revisions',slot),a,'a remaining name keeps the shared bytes, like a hard link');
   await storage.close();
-  const reader=new PosixStorage(path,{read_only:true});t.after(()=>reader.close());
+  const reader=new PosixStorage(path,{read_only:true});scope(t).defer(()=>reader.close());
   assert.deepEqual(await reader.read('stream-revisions',slot),a);assert.deepEqual(await reader.read('objects',sha256(originals[11]!)),originals[11]);
 });
 
 test('atomic replacement changes one row name and preserves its other aliases',async t=>{
-  const path=await root(t),storage=new PosixStorage(path,{layout:'records'});t.after(()=>storage.close());
+  const path=await root(t),storage=new PosixStorage(path,{layout:'records'});scope(t).defer(()=>storage.close());
   const a=Buffer.from('old'),b=Buffer.from('new'),key=sha256(a),alias=digest('alias');
   await storage.publishAliased('manifests',key,alias,a);await storage.replace('manifests',key,b);
   assert.deepEqual(await storage.read('manifests',key),b);assert.deepEqual(await storage.read('manifests',alias),a);
@@ -70,7 +71,7 @@ test('atomic replacement changes one row name and preserves its other aliases',a
 });
 
 test('legacy conversion and loose-only rollback refuse records data before changing it',async t=>{
-  const path=await root(t),storage=new PosixStorage(path,{layout:'records'});t.after(()=>storage.close());
+  const path=await root(t),storage=new PosixStorage(path,{layout:'records'});scope(t).defer(()=>storage.close());
   const value=Buffer.from('original');await storage.publish('objects',sha256(value),value);
   await assert.rejects(restoreSessionLayout(path),/RECORDS_LAYOUT_DOWNGRADE_UNSUPPORTED/);
   await assert.rejects(consolidateSessions(path),/RECORDS_LAYOUT_LEGACY_CONVERTER_UNSUPPORTED/);
@@ -88,7 +89,7 @@ test('same production-shaped input: the seven directories hold over 99% fewer na
   assert.equal(after.logical_rows_total,before.names.record_layout_namespaces,'every per-record file became exactly one row');
   for(const namespace of SEVEN.filter(ns=>ns!=='objects'))assert.equal(after.logical_rows[namespace],before.names.seven_by_namespace[namespace],namespace);
   const files=new PosixStorage(join(base,'files','archive'),{read_only:true}),records=new PosixStorage(join(base,'records','archive'),{read_only:true});
-  t.after(async()=>{await files.close();await records.close();});
+  scope(t).defer(async()=>{await files.close();await records.close();});
   // Originals are content-addressed: identical input gives identical keys and bytes. Metadata carries receipt times, so its
   // names are compared by count above and read back here through each layout's own reader.
   const originals=await files.listHot('objects');assert.deepEqual(await records.listHot('objects'),originals);
@@ -104,7 +105,7 @@ test('power loss: uncommitted segment tails and unregistered segment files are d
   // A crash between the segment write and its row commit leaves bytes past the committed size; a crash before a rename leaves a pending file.
   await fs.appendFile(file,Buffer.alloc(5000,0xee));await fs.writeFile(join(path,SEGMENT_DIRECTORY,'.pending-crashed'),'partial');
   await fs.writeFile(join(path,SEGMENT_DIRECTORY,'999999999999.l5seg'),'never registered');
-  storage=new PosixStorage(path,{layout:'records'});t.after(()=>storage.close());await storage.recoverPending();
+  storage=new PosixStorage(path,{layout:'records'});scope(t).defer(()=>storage.close());await storage.recoverPending();
   assert.equal((await fs.stat(file)).size,4*3200,'the uncommitted tail is truncated to the committed size');
   assert.deepEqual(await files(path,SEGMENT_DIRECTORY),[segment]);
   for(const o of first)assert.deepEqual(await storage.read('objects',sha256(o)),o);
@@ -118,7 +119,7 @@ test('core records survive startup before the optional counters table has been c
   await storage.publish('objects',sha256(original),original);await storage.publish('media-views',sha256(metadata),metadata);await storage.close();
   const {DatabaseSync}=await import('node:sqlite'),db=new DatabaseSync(join(path,'session-records.sqlite'));
   try{db.exec('DROP TABLE l5_counters');}finally{db.close();}
-  storage=new PosixStorage(path,{layout:'records'});t.after(()=>storage.close());await storage.recoverPending();
+  storage=new PosixStorage(path,{layout:'records'});scope(t).defer(()=>storage.close());await storage.recoverPending();
   assert.deepEqual(await storage.read('objects',sha256(original)),original);
   assert.deepEqual(await storage.read('media-views',sha256(metadata)),metadata);
   const since=new Date().toISOString().slice(0,13);assert.deepEqual(await storage.storageCounters(since),[]);
@@ -130,7 +131,7 @@ test('core records survive startup before the optional counters table has been c
 });
 
 test('a batch crossing the segment target is split at original boundaries',async t=>{
-  const path=await root(t),storage=new PosixStorage(path,{layout:'records'});t.after(()=>storage.close());
+  const path=await root(t),storage=new PosixStorage(path,{layout:'records'});scope(t).defer(()=>storage.close());
   const originals=Array.from({length:3},(_,n)=>Buffer.alloc(SEGMENT_TARGET_BYTES/2,n+1));
   await storage.publishMany('objects',originals.map(bytes=>({key:sha256(bytes),bytes})));
   const segments=await files(path,SEGMENT_DIRECTORY);assert.equal(segments.length,2);
@@ -155,7 +156,7 @@ for(let seq=0;;seq++){const raw={schema_version:'paios.event.v1',event_id:'lane'
     for(const line of lines)acked=Number(line);if(acked>=40&&!child.killed)child.kill('SIGKILL');});
     child.once('exit',()=>resolve());child.once('error',reject);});
   const storage=new PosixStorage(join(path,'hot'),{layout:'records'});await storage.recoverPending();
-  const archive=archiveOf(storage);t.after(async()=>{await archive.close();await storage.close();});
+  const archive=archiveOf(storage);scope(t).defer(async()=>{await archive.close();await storage.close();});
   const ref=`l5:${digest({event_id:'lane',principal_id:'owner',device_id:'glasses'})}`,before=(await archive.streams.head(ref))!;
   assert.ok(before.revision>=acked+1,`all ${acked+1} acknowledged chunks are committed (found ${before.revision})`);
   const seq=before.revision,raw:RawEvent={schema_version:EVENT_SCHEMA,event_id:'lane',device_id:'glasses',device_type:'glasses',captured_at:at,
@@ -169,7 +170,7 @@ for(let seq=0;;seq++){const raw={schema_version:'paios.event.v1',event_id:'lane'
 test('records writers initialize a fresh root before checking its explicit reserve',async t=>{
   const base=await root(t);
   for(const namespace of ['objects','media-views']){
-    const storage=new PosixStorage(join(base,namespace),{layout:'records',min_free_bytes:1,min_free_inodes:1});t.after(()=>storage.close());
+    const storage=new PosixStorage(join(base,namespace),{layout:'records',min_free_bytes:1,min_free_inodes:1});scope(t).defer(()=>storage.close());
     const value=Buffer.from(namespace);await storage.publish(namespace,sha256(value),value);assert.deepEqual(await storage.read(namespace,sha256(value)),value);
   }
 });
@@ -185,7 +186,7 @@ process.stdout.write('READ_ACK\\n');setInterval(()=>{},1000);
 `);
   const child=spawn(process.execPath,[script],{stdio:['ignore','pipe','inherit']});let acknowledged=false;
   await new Promise<void>((resolve,reject)=>{child.stdout.once('data',()=>{acknowledged=true;child.kill('SIGKILL');});child.once('exit',()=>resolve());child.once('error',reject);});
-  assert.equal(acknowledged,true);const reader=new PosixStorage(path,{read_only:true});t.after(()=>reader.close());
+  assert.equal(acknowledged,true);const reader=new PosixStorage(path,{read_only:true});scope(t).defer(()=>reader.close());
   assert.ok(await reader.lastSessionRead(saved.event.raw_ref)>=since,'the unread clock must survive a crash immediately after a successful user read');
 });
 
@@ -202,7 +203,7 @@ test('reader-first: a lane begun by the files writer continues under the records
   assert.deepEqual(Buffer.from((await archive.readExactChunk(done.event,done.chunk,3200)).bytes),Buffer.alloc(3200,'d'.charCodeAt(0)%251));
   assert.deepEqual(await storage.read('media-views',coldRecords[0]!.key),coldRecords[0]!.bytes);
   await archive.close();await storage.close();
-  storage=new PosixStorage(hot,{cold:dav.config,layout:'files'});archive=archiveOf(storage);t.after(async()=>{await archive.close();await storage.close();});
+  storage=new PosixStorage(hot,{cold:dav.config,layout:'files'});archive=archiveOf(storage);scope(t).defer(async()=>{await archive.close();await storage.close();});
   await append(archive,'lane',4);
   const head=(await archive.streams.head(late.event.raw_ref))!;assert.equal(head.revision,5);
   for(const chunk of head.chunks)assert.deepEqual(await archive.streams.verifiedPcm(chunk),Buffer.alloc(3200,('l'.charCodeAt(0)+chunk.seq)%251));
@@ -212,7 +213,7 @@ test('reader-first: a lane begun by the files writer continues under the records
 
 test('archive snapshot copies sealed segments and restores rows and originals',async t=>{
   const path=await root(t),hot=join(path,'hot'),storage=new PosixStorage(hot,{layout:'records'}),archive=archiveOf(storage);
-  t.after(async()=>{await archive.close();await storage.close();});
+  scope(t).defer(async()=>{await archive.close();await storage.close();});
   const receipts=[];for(let seq=0;seq<6;seq++)receipts.push(await append(archive,'snap',seq));
   const receipt=await archive.snapshot();
   const [segment]=await files(hot,SEGMENT_DIRECTORY);
@@ -220,14 +221,14 @@ test('archive snapshot copies sealed segments and restores rows and originals',a
   await append(archive,'snap',6);
   assert.equal((await files(hot,SEGMENT_DIRECTORY)).length,2,'the snapshot sealed the open segment');
   const restored=join(path,'restored');await fs.cp(receipt.root,restored,{recursive:true});
-  const back=new PosixStorage(restored,{layout:'records'}),reader=archiveOf(back);t.after(async()=>{await reader.close();await back.close();});
+  const back=new PosixStorage(restored,{layout:'records'}),reader=archiveOf(back);scope(t).defer(async()=>{await reader.close();await back.close();});
   await back.recoverPending();await reader.restoreSnapshot(archive);
   for(const r of receipts)assert.deepEqual(Buffer.from((await reader.readExactChunk(r.event,r.chunk,3200)).bytes),Buffer.alloc(3200,('s'.charCodeAt(0)+r.chunk.seq)%251));
   assert.equal((await reader.streams.head(receipts[0]!.event.raw_ref))!.revision,6);
 });
 
 test('owner deletion zeroes segment bytes; eviction and folds leave them until the whole segment is dead',async t=>{
-  const path=await root(t),storage=new PosixStorage(path,{layout:'records'});t.after(()=>storage.close());await storage.recoverPending();
+  const path=await root(t),storage=new PosixStorage(path,{layout:'records'});scope(t).defer(()=>storage.close());await storage.recoverPending();
   const a=Buffer.alloc(3200,0x61),b=Buffer.alloc(3200,0x62);await storage.publishMany('objects',[{key:sha256(a),bytes:a},{key:sha256(b),bytes:b}]);
   const [segment]=await files(path,SEGMENT_DIRECTORY),file=join(path,SEGMENT_DIRECTORY,segment!);
   await storage.removeOriginals([{namespace:'objects',key:sha256(a)}]);
@@ -238,7 +239,7 @@ test('owner deletion zeroes segment bytes; eviction and folds leave them until t
 });
 
 for(const cancel of [false,true])test(`a pinned segment finishes erasure when its reader ${cancel?'cancels':'completes'}`,async t=>{
-  const path=await root(t),storage=new PosixStorage(path,{layout:'records'});t.after(()=>storage.close());
+  const path=await root(t),storage=new PosixStorage(path,{layout:'records'});scope(t).defer(()=>storage.close());
   const a=Buffer.alloc(128*1024,0x61),b=Buffer.alloc(3200,0x62);await storage.publishMany('objects',[{key:sha256(a),bytes:a},{key:sha256(b),bytes:b}]);
   const [segment]=await files(path,SEGMENT_DIRECTORY),file=join(path,SEGMENT_DIRECTORY,segment!);
   const reader=storage.readObjectRange(sha256(a),0,a.length),first=await reader.next();assert.deepEqual(first.value,a.subarray(0,65536));
@@ -259,7 +260,7 @@ for(const erase of [false,true])test(`a failed deletion WAL sync leaves segment 
   await assert.rejects(storage.removeOriginals(selection,{erase}),/WAL_SYNC_FAILED/);
   assert.deepEqual(await fs.readFile(file),Buffer.concat([a,b]),'no erasure or unlink before the WAL sync succeeds');
   fault.mock.restore();await storage.close();
-  const restarted=new PosixStorage(path,{layout:'records'});t.after(()=>restarted.close());await restarted.recoverPending();
+  const restarted=new PosixStorage(path,{layout:'records'});scope(t).defer(()=>restarted.close());await restarted.recoverPending();
   if(erase){const remaining=await fs.readFile(file);assert.ok(remaining.subarray(0,3200).every(byte=>byte===0));assert.deepEqual(await restarted.read('objects',sha256(b)),b);}
   else assert.deepEqual(await files(path,SEGMENT_DIRECTORY),[],'recovery reclaims the now durable dead segment');
 });
@@ -270,7 +271,7 @@ test('write counters record per-class creations and removals in both layouts and
   await storage.publishAliased('stream-revisions',sha256(v),digest(['slot',0]),v);await storage.publish('objects',sha256('o'),bytes('o'));
   await storage.removeOriginals([{namespace:'objects',key:sha256('o')}]);
   await storage.trackSessionRecords(`l5:${sha256('session')}`,[{namespace:'objects',key:sha256('o')}]);await storage.close();
-  storage=new PosixStorage(path,{layout:'records'});t.after(()=>storage.close());
+  storage=new PosixStorage(path,{layout:'records'});scope(t).defer(()=>storage.close());
   await storage.publishAliased('stream-revisions',sha256('{"y":2}'),digest(['slot',1]),bytes('{"y":2}'));await storage.publish('objects',sha256('p'),bytes('p'));
   await storage.flushStats();
   const rows=await storage.storageCounters(hour0),find=(ns:string,layout:string)=>rows.filter(r=>r.namespace===ns&&r.layout===layout).map(r=>r.counts);
@@ -284,7 +285,7 @@ test('write counters record per-class creations and removals in both layouts and
 
 test('24 h unread: folding and eviction wait 24 h after the last normal-use read; verification reads do not count',async t=>{
   const path=await root(t),dav=await webdav(t,path),hot=join(path,'hot'),storage=new PosixStorage(hot,{layout:'records',cold:dav.config}),archive=archiveOf(storage);
-  t.after(async()=>{await archive.close();await storage.close();});
+  scope(t).defer(async()=>{await archive.close();await storage.close();});
   const ended=await append(archive,'ended',0);await archive.endSession(ended.event.raw_ref);const now=Date.now();
   await archive.maintenance(1,now+FOLD_UNREAD_MS-hour);assert.equal(await storage.readFinal(ended.event.raw_ref),null,'ended 23 h ago');
   const old=await append(archive,'old',0);await archive.endSession(old.event.raw_ref);
@@ -309,12 +310,12 @@ test('24 h unread: folding and eviction wait 24 h after the last normal-use read
   await until(async()=>{await archive.moveCold(1,keptRead+25*hour);return !(await storage.listHot('objects')).includes(audio);});
   assert.deepEqual(Buffer.from((await archive.readExactChunk(kept.event,kept.chunk,3200)).bytes),Buffer.alloc(3200,'k'.charCodeAt(0)%251));
   await storage.flushStats();await storage.close();
-  const reopened=new PosixStorage(hot,{read_only:true});t.after(()=>reopened.close());
+  const reopened=new PosixStorage(hot,{read_only:true});scope(t).defer(()=>reopened.close());
   assert.ok(await reopened.lastSessionRead(old.event.raw_ref)>=read,'read clocks persist');
 });
 
 test('normal reads protect finite originals and a folded session\'s retained overflow objects',async t=>{
-  const path=await root(t),storage=new PosixStorage(path,{layout:'records'}),archive=archiveOf(storage);t.after(async()=>{await archive.close();await storage.close();});
+  const path=await root(t),storage=new PosixStorage(path,{layout:'records'}),archive=archiveOf(storage);scope(t).defer(async()=>{await archive.close();await storage.close();});
   const raw:RawEvent={schema_version:EVENT_SCHEMA,event_id:'finite',device_id:'glasses',device_type:'glasses',captured_at:at,source:{channel:'livekit'},
     media_type:'file',mime:'application/octet-stream',representation:'uploaded_original',payload:Buffer.from('finite original')};
   const event=await archive.archive(raw,trusted);await archive.readRecord(event.raw_ref,'owner',event.archive_revision);
@@ -372,7 +373,7 @@ test('storage budget counts directory entries on their own filesystem, including
 });
 
 test('the storage resource clock writes the budget report for the release gate',async t=>{
-  const path=await root(t),storage=new PosixStorage(path,{layout:'records',min_free_inodes:1});t.after(()=>storage.close());
+  const path=await root(t),storage=new PosixStorage(path,{layout:'records',min_free_inodes:1});scope(t).defer(()=>storage.close());
   await storage.publish('media-views',sha256('v'),bytes('v'));await storage.monitorReserve();
   const report=JSON.parse(await fs.readFile(join(path,'storage-budget.json'),'utf8'));
   assert.equal(report.schema,'paios.storage-budget.v1');assert.equal(report.filesystems[0].label,'storage-root');
@@ -382,7 +383,7 @@ test('the storage resource clock writes the budget report for the release gate',
 
 test('a separate record segment disk has its own budget and reserve',async t=>{
   const path=await root(t),segment=join(path,'segments-disk');await fs.mkdir(segment);
-  const storage=new PosixStorage(path,{layout:'records',segment_root:segment,min_free_inodes:1});t.after(()=>storage.close());
+  const storage=new PosixStorage(path,{layout:'records',segment_root:segment,min_free_inodes:1});scope(t).defer(()=>storage.close());
   const stat=fs.stat.bind(fs),statfs=fs.statfs.bind(fs);let full=true;
   t.mock.method(fs,'stat',async(location:Parameters<typeof fs.stat>[0])=>{
     const value=await stat(location);return String(location).startsWith(segment)?Object.assign(value,{dev:value.dev+1}):value;

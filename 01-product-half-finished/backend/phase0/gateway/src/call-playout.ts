@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: core
+ * responsibility: Publish call PCM audio to LiveKit with backpressure.
+ * invariants: Sample reservations bound queued audio and reset invalidates old releases.
+ * forbidden: Do not release more samples than reserved.
+ * entry_usage: Create the output with createCallPlayout, await open(), then push(pcm).
+ */
 import {emitRuntimeEvent} from '../../../services/personal-aios-integration/src/self-events.ts';
 import {AudioFrame,AudioSource,LocalAudioTrack,TrackPublishOptions,TrackSource} from '@livekit/rtc-node';
 import {check} from '../../../services/personal-aios-integration/src/contracts.ts';

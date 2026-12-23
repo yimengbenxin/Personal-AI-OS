@@ -1237,12 +1237,14 @@ final class SystemLiveKitRoomOperator: NSObject, LiveKitRoomOperating,
     private var voiceReader: Task<Void, Never>?
     private var voiceReadID: UUID?
     private var voicePlayback: CentralVoicePlayback?
+    private let silentCentralVoiceOutput: (@Sendable (URL) -> Void)?
     private var voicePlayer: AVAudioPlayer?
     private var voiceSession: SessionRequirementHandle?
 
     init(
         encryptionProvider: any LiveKitEncryptionOptionsProviding,
         videoTrackObserver: AssistantVideoTrackObserver? = nil,
+        silentCentralVoiceOutput: (@Sendable (URL) -> Void)? = nil,
         cameraActivation: @escaping @Sendable (LocalParticipant, LocalVideoTrack, Bool) async throws -> Void = { participant, track, reusing in
             if reusing { _ = try await participant.setCamera(enabled: true) }
             else { _ = try await participant.publish(videoTrack: track) }
@@ -1255,6 +1257,7 @@ final class SystemLiveKitRoomOperator: NSObject, LiveKitRoomOperating,
         self.reconnectedDataEncryptionVerifier = reconnectedDataEncryptionVerifier
         self.encryptionProvider = encryptionProvider
         self.videoTrackObserver = videoTrackObserver
+        self.silentCentralVoiceOutput = silentCentralVoiceOutput
         self.cameraActivation = cameraActivation
         super.init()
         #if os(macOS)
@@ -1768,6 +1771,10 @@ final class SystemLiveKitRoomOperator: NSObject, LiveKitRoomOperating,
             let session = try AudioManager.shared.acquireSessionRequirement(.playbackOnly)
             do {
                 let player = try AVAudioPlayer(contentsOf: playback.resource.file)
+                if let silentCentralVoiceOutput {
+                    silentCentralVoiceOutput(playback.resource.file)
+                    player.volume = 0
+                }
                 #if os(macOS)
                 let output = AudioManager.shared.outputDevice
                 player.currentDevice = output.isDefault ? nil : output.deviceId

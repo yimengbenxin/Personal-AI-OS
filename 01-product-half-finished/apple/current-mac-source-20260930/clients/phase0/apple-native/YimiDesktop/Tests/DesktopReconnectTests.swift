@@ -607,6 +607,359 @@ private final class ManualSleep: @unchecked Sendable {
         await accept(model, .failed(code: "realtime_pairing_revoked"))
         XCTAssertNil(model.reconnect); XCTAssertTrue(clock.delays.isEmpty)
     }
+
+    func testMultipleConnectCallsReuseSingletonCoordinatorAndARTCClient() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.trashItem(at: root, resultingItemURL: nil) }
+        let id = "01900000-0000-7000-8000-000000000001"
+        let governance = RealtimeWireGovernance(purposeScopes: ["personal_assistant"], consentRecordRefs: [id], policyDecisionRefs: [id], purposeTokenRefs: [id], capabilityGrantRefs: [id])
+        let pairing = RealtimeDevicePairing(schema: RealtimeDevicePairing.schema, origin: "https://example.test", deviceID: id,
+            userID: "01900000-0000-7000-8000-000000000002", token: "test-pairing-token-00000000", governance: governance,
+            media: ["data", "audio", "video"], pairedAt: "2026-10-17T00:00:00Z", deviceType: "mac",
+            capabilities: ["display", "speaker", "microphone", "camera", "notifications", "chat_ui", "desktop_tools"])
+        let persistence = PairingMemoryPersistence()
+        persistence.data = try JSONEncoder().encode(pairing)
+        let store = try DesktopPairingStore(pairingStore: persistence, recipientStore: persistence)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [SingletonConnectURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let controller = try DesktopPairingController(store: store, session: session)
+        let clock = ManualSleep()
+        let model = try DesktopAppModel(desktop: FakeDesktopControl(), pairingController: controller, storeURL: root,
+                                        sleep: { try await clock.sleep($0) }, hostSideServicesEnabled: false,
+                                        bootstrapProvider: FailingBootstrap())
+        await model.connect()
+        let firstCoordinator = try XCTUnwrap(model.retainedCoordinator)
+        let firstRoom = try XCTUnwrap(model.retainedRoom)
+        let firstARTC = try XCTUnwrap(model.retainedARTC) as AnyObject
+        XCTAssertTrue(model.session === firstCoordinator)
+
+        await model.connect()
+        XCTAssertTrue(model.retainedCoordinator === firstCoordinator, "Reconnect must reuse the singleton AssistantSessionCoordinator")
+        XCTAssertTrue(model.retainedRoom === firstRoom, "Reconnect must reuse the singleton SystemLiveKitRoomOperator")
+        XCTAssertTrue((model.retainedARTC as AnyObject) === firstARTC, "Reconnect must never instantiate a second AliyunARTCCallClient")
+        model.reconnect?.cancel()
+    }
+
+    func testWakeObserverPersistenceIdempotentActivateAndUnconditionalTermination() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let suiteName = "test.wake." + UUID().uuidString
+        let wakeDefaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer {
+            wakeDefaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.trashItem(at: root, resultingItemURL: nil)
+        }
+        let id = "01900000-0000-7000-8000-000000000001"
+        let governance = RealtimeWireGovernance(purposeScopes: ["personal_assistant"], consentRecordRefs: [id], policyDecisionRefs: [id], purposeTokenRefs: [id], capabilityGrantRefs: [id])
+        let pairing = RealtimeDevicePairing(schema: RealtimeDevicePairing.schema, origin: "https://example.test", deviceID: id,
+            userID: "01900000-0000-7000-8000-000000000002", token: "test-pairing-token-00000000", governance: governance,
+            media: ["data", "audio"], pairedAt: "2026-10-17T00:00:00Z", deviceType: "mac",
+            capabilities: ["display", "chat_ui", "desktop_tools", "microphone"])
+        let persistence = PairingMemoryPersistence()
+        let store = try DesktopPairingStore(pairingStore: persistence, recipientStore: persistence)
+        try store.replacePairingData(JSONEncoder().encode(pairing))
+
+        let control = FakeDesktopControl()
+        let model = try DesktopAppModel(desktop: control, storeURL: root, hostSideServicesEnabled: false, wakeDefaults: wakeDefaults)
+        model.pairing = pairing
+
+        // Single-flight idempotent activate() must not wipe paginated auditEntries on subsequent calls.
+        await model.activate()
+        XCTAssertTrue(model.hasActivated)
+        let paginated = AuditEntry(id: "older-page", at: Date(), tool: "read_text_file", toolClass: "read",
+            names: ["notes.md"], count: 1, decision: "allowed", result: "ok", errorCode: nil, undo: nil, undoneAt: nil, reveal: nil)
+        model.auditEntries = [paginated]
+        await model.activate()
+        XCTAssertEqual(model.auditEntries.map(\.id), ["older-page"], "Second activate() must not re-run refreshActivity()")
+
+        let captureLock = NSLock()
+        var captureStarts = 0, captureStops = 0
+        let bootstrap = DeviceBootstrap(deviceID: id)
+        let room = ReconnectRoom()
+        let coordinator = AssistantSessionCoordinator(
+            bootstrapProvider: bootstrap,
+            realtime: LiveKitSessionAdapter(roomOperator: room),
+            mediaPermissions: AlwaysAuthorizedPermissions(),
+            locationService: DesktopLocationProvider(),
+            receipts: AppleReceiptStore(),
+            ownerDataPairing: { pairing },
+            wakeModelPairingStore: store,
+            localWakeCapture: ({ captureLock.withLock { captureStarts += 1 } }, { captureLock.withLock { captureStops += 1 } }),
+            careIdentity: { (CentralOwnerDataIdentity.pairing(pairing), id) }
+        )
+        model.session = coordinator
+        try await coordinator.start(AssistantStartIntent(userInitiated: true))
+
+        // clientModelsObserver forwards to applyWakeModel and persists snapshot via authenticated RealtimePairingSessionIdentity.
+        let rawBinding = try await bootstrap.centralTransportBinding()
+        let binding = try XCTUnwrap(rawBinding)
+        let wakeState = AssistantModelSettingsWire.State(
+            environment_id: "test-env",
+            desired: 3,
+            groups: [:],
+            client_models: .init(semantics: .committed_startup_snapshot, revision: 3,
+                                 roles: [.init(role: "client.apple.wakeword", model_id: "fixture-wake-v1", enabled: true)]),
+            integrity: nil
+        )
+        model.modelSettings.clientModelsObserver?(wakeState, binding)
+        try await until { (try? store.loadClientWakeSnapshot())?.modelID == "fixture-wake-v1" }
+        XCTAssertEqual(try store.loadClientWakeSnapshot()?.enabled, true)
+
+        // Persisted wakeEnabled restores on attach and prepareForTermination() stops session & Desktop even with nil androidHost.
+        wakeDefaults.set(true, forKey: DesktopAppModel.wakeEnabledDefaultsKey)
+        await accept(model, .active(encryptionActive: true))
+        try await until { captureLock.withLock { captureStarts >= 1 } }
+        let armed = await coordinator.presentationSnapshot().media.wakeArmed
+        XCTAssertTrue(armed)
+
+        XCTAssertNil(model.androidHost)
+        let stopsBeforeQuit = await control.stopCalls
+        try await model.prepareForTermination()
+        let stopsAfterQuit = await control.stopCalls
+        XCTAssertEqual(stopsAfterQuit, stopsBeforeQuit + 1, "prepareForTermination must run Desktop.stop() even without androidHost")
+        let finalState = await coordinator.snapshot()
+        XCTAssertEqual(finalState, .stopped(remoteStopConfirmed: true))
+        let finalArmed = await coordinator.presentationSnapshot().media.wakeArmed
+        XCTAssertFalse(finalArmed)
+        XCTAssertGreaterThanOrEqual(captureLock.withLock { captureStops }, 1)
+    }
+
+    func testUnsatisfiedNetworkPathInterfaceChangeAndSystemWakeTriggerImmediateRecovery() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.trashItem(at: root, resultingItemURL: nil) }
+        let id = "01900000-0000-7000-8000-000000000001"
+        let pairing = RealtimeDevicePairing(schema: RealtimeDevicePairing.schema, origin: "https://example.test", deviceID: id,
+            userID: id, token: "test-pairing-token-00000000", governance: .init(purposeScopes: ["personal_assistant"],
+            consentRecordRefs: [id], policyDecisionRefs: [id], purposeTokenRefs: [id], capabilityGrantRefs: [id]),
+            media: ["data"], pairedAt: "2026-10-17T00:00:00Z", deviceType: "mac", capabilities: ["display", "chat_ui"])
+        let clock = ManualSleep()
+        let network = ReconnectNetworkMonitor()
+        let workspaceCenter = NotificationCenter()
+        let model = try DesktopAppModel(desktop: FakeDesktopControl(), storeURL: root, sleep: { try await clock.sleep($0) },
+                                        networkMonitor: network, hostSideServicesEnabled: false, workspaceNotifications: workspaceCenter)
+        model.pairing = pairing
+        await model.activate()
+
+        let coordinator = AssistantSessionCoordinator(
+            bootstrapProvider: ReconnectBootstrap(),
+            realtime: LiveKitSessionAdapter(roomOperator: ReconnectRoom()),
+            mediaPermissions: AlwaysAuthorizedPermissions(),
+            locationService: DesktopLocationProvider(),
+            receipts: AppleReceiptStore(),
+            ownerDataPairing: { nil },
+            localWakeCapture: ({}, {}),
+            careIdentity: { nil }
+        )
+        model.session = coordinator
+        await coordinator.setObserver { snapshot in Task { @MainActor in await model.accept(snapshot) } }
+        try await coordinator.start(AssistantStartIntent(userInitiated: true))
+        try await until { model.connected }
+
+        // 1. Wi-Fi drop (.unsatisfied) forwards to coordinator.handleNetworkPath and immediately drops stale connected state.
+        network.send(AssistantNetworkPathState(status: .unsatisfied, isExpensive: false, isConstrained: false, usesWiFi: false, usesCellular: false))
+        try await until { !model.connected }
+        let afterDrop = await coordinator.snapshot()
+        XCTAssertEqual(afterDrop, .stopped(remoteStopConfirmed: true))
+
+        // 2. Active session seeing an interface switch (Wi-Fi -> cellular/hotspot) immediately tears down & schedules fresh reconnect.
+        model.reconnect?.cancel()
+        try await coordinator.start(AssistantStartIntent(userInitiated: true))
+        try await until { model.connected }
+        network.send(AssistantNetworkPathState(status: .satisfied, isExpensive: false, isConstrained: false, usesWiFi: true, usesCellular: false))
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertTrue(model.connected)
+        network.send(AssistantNetworkPathState(status: .satisfied, isExpensive: true, isConstrained: false, usesWiFi: false, usesCellular: true))
+        try await until { !model.connected && model.reconnect != nil }
+
+        // 3. macOS system wake cancels backoff wait immediately.
+        let cancelledBeforeWake = clock.cancelled
+        workspaceCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+        try await until { clock.cancelled > cancelledBeforeWake }
+        model.reconnect?.cancel()
+    }
+
+    func testTerminationDuringSuspendedConnectPreventsDeferredRetryAndPostShutdownActivation() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.trashItem(at: root, resultingItemURL: nil) }
+        let id = "01900000-0000-7000-8000-000000000001"
+        let pairing = RealtimeDevicePairing(schema: RealtimeDevicePairing.schema, origin: "https://example.test", deviceID: id,
+            userID: id, token: "test-pairing-token-00000000", governance: .init(purposeScopes: ["personal_assistant"],
+            consentRecordRefs: [id], policyDecisionRefs: [id], purposeTokenRefs: [id], capabilityGrantRefs: [id]),
+            media: ["data"], pairedAt: "2026-10-17T00:00:00Z", deviceType: "mac", capabilities: ["display", "chat_ui", "desktop_tools"])
+        let persistence = PairingMemoryPersistence()
+        persistence.data = try JSONEncoder().encode(pairing)
+        let store = try DesktopPairingStore(pairingStore: persistence, recipientStore: persistence)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [CapabilityDeclarationURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let gate = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var requests = 0
+        CapabilityDeclarationURLProtocol.handler = { _ in
+            let current = lock.withLock { requests += 1; return requests }
+            if current == 1 { gate.wait() }
+            throw URLError(.networkConnectionLost)
+        }
+        defer { gate.signal(); session.invalidateAndCancel(); CapabilityDeclarationURLProtocol.handler = nil }
+
+        let controller = try DesktopPairingController(store: store, session: session)
+        let clock = ManualSleep()
+        let workspaceCenter = NotificationCenter()
+        let model = try DesktopAppModel(desktop: FakeDesktopControl(), pairingController: controller, storeURL: root,
+                                        sleep: { try await clock.sleep($0) }, hostSideServicesEnabled: false,
+                                        workspaceNotifications: workspaceCenter)
+        let connecting = Task { await model.connect() }
+        try await until { lock.withLock { requests == 1 } }
+
+        let terminating = Task { try await model.prepareForTermination() }
+        try await Task.sleep(for: .milliseconds(30))
+        gate.signal()
+        await connecting.value
+        try await terminating.value
+
+        await model.activate()
+        await model.connect()
+        workspaceCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+        try await Task.sleep(for: .milliseconds(50))
+
+        XCTAssertEqual(lock.withLock { requests }, 1, "Interrupted connect() defer and post-termination triggers must never start a new connection")
+        XCTAssertNil(model.reconnect)
+        XCTAssertFalse(model.connected)
+    }
+
+    func testNetworkObservationForwardsUnsatisfiedPathImmediatelyWhileReconnectIsStalled() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.trashItem(at: root, resultingItemURL: nil) }
+        let id = "01900000-0000-7000-8000-000000000001"
+        let pairing = RealtimeDevicePairing(schema: RealtimeDevicePairing.schema, origin: "https://example.test", deviceID: id,
+            userID: id, token: "test-pairing-token-00000000", governance: .init(purposeScopes: ["personal_assistant"],
+            consentRecordRefs: [id], policyDecisionRefs: [id], purposeTokenRefs: [id], capabilityGrantRefs: [id]),
+            media: ["data"], pairedAt: "2026-10-17T00:00:00Z", deviceType: "mac", capabilities: ["display", "chat_ui", "desktop_tools"])
+        let persistence = PairingMemoryPersistence()
+        persistence.data = try JSONEncoder().encode(pairing)
+        let store = try DesktopPairingStore(pairingStore: persistence, recipientStore: persistence)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [CapabilityDeclarationURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let stallGate = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var requests = 0
+        CapabilityDeclarationURLProtocol.handler = { _ in
+            let current = lock.withLock { requests += 1; return requests }
+            if current == 2 { stallGate.wait() }
+            throw URLError(.networkConnectionLost)
+        }
+        defer { stallGate.signal(); session.invalidateAndCancel(); CapabilityDeclarationURLProtocol.handler = nil }
+
+        let controller = try DesktopPairingController(store: store, session: session)
+        let clock = ManualSleep()
+        let network = ReconnectNetworkMonitor()
+        let model = try DesktopAppModel(desktop: FakeDesktopControl(), pairingController: controller, storeURL: root,
+                                        sleep: { try await clock.sleep($0) }, networkMonitor: network, hostSideServicesEnabled: false)
+        await model.activate()
+        try await until { lock.withLock { requests == 1 } && model.reconnect != nil }
+
+        // Attach a live coordinator whose network loss must be detected even while request #2 is stalled in HTTP.
+        let coordinator = AssistantSessionCoordinator(
+            bootstrapProvider: ReconnectBootstrap(),
+            realtime: LiveKitSessionAdapter(roomOperator: ReconnectRoom()),
+            mediaPermissions: AlwaysAuthorizedPermissions(),
+            locationService: DesktopLocationProvider(),
+            receipts: AppleReceiptStore(),
+            contactsSync: AssistantContactsSync(source: AlwaysAuthorizedPermissions()),
+            ownerDataPairing: { nil },
+            localWakeCapture: ({}, {}),
+            careIdentity: { nil }
+        )
+        try await coordinator.start(AssistantStartIntent(userInitiated: true))
+        let activeBefore = await coordinator.snapshot()
+        XCTAssertEqual(activeBefore, .active(encryptionActive: true))
+        model.session = coordinator
+
+        // Restore network -> triggers request #2, which stalls inside declareCapabilities() without returning.
+        network.send(AssistantNetworkPathState(status: .satisfied, isExpensive: false, isConstrained: false, usesWiFi: true, usesCellular: false))
+        try await until { lock.withLock { requests == 2 } }
+
+        // While request #2 is STILL stalled on stallGate, emit .unsatisfied and assert coordinator receives it immediately!
+        network.send(AssistantNetworkPathState(status: .unsatisfied, isExpensive: false, isConstrained: false, usesWiFi: false, usesCellular: false))
+        for _ in 0..<200 {
+            if await coordinator.snapshot() == .stopped(remoteStopConfirmed: true) { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let afterDropWhileStalled = await coordinator.snapshot()
+        XCTAssertEqual(afterDropWhileStalled, .stopped(remoteStopConfirmed: true),
+                       "networkObservation must forward .unsatisfied without waiting for stalled connect()")
+
+        stallGate.signal()
+        try await model.prepareForTermination()
+    }
+}
+
+private struct AlwaysAuthorizedPermissions: MediaPermissionProviding, AssistantContactsReading {
+    func requestAccess() async throws { throw AssistantContactsFailure.permission }
+    func snapshot() async throws -> AssistantContactsSnapshot { throw AssistantContactsFailure.permission }
+    func snapshot() async -> AssistantMediaPermissionSnapshot {
+        AssistantMediaPermissionSnapshot(camera: .authorized, microphone: .authorized)
+    }
+    func authorize(source: AssistantMediaSource, userInitiated: Bool) async throws -> AssistantPermissionStatus {
+        .authorized
+    }
+}
+
+private actor FailingBootstrap: AssistantBootstrapProviding {
+    func bootstrap(for intent: AssistantStartIntent) async throws -> AssistantConnectionDetails {
+        throw URLError(.cannotConnectToHost)
+    }
+    func centralTransportBinding() async throws -> CentralTransportBinding? { nil }
+    func stop(_ context: AssistantStopContext) async throws -> AssistantRemoteStopResult {
+        AssistantRemoteStopResult(confirmed: true, opaqueReference: nil)
+    }
+}
+
+private actor DeviceBootstrap: AssistantBootstrapProviding {
+    let deviceID: String
+    init(deviceID: String) { self.deviceID = deviceID }
+    func bootstrap(for intent: AssistantStartIntent) async throws -> AssistantConnectionDetails {
+        AssistantConnectionDetails(serverURL: URL(string: "wss://example.test")!, roomName: "room", participantToken: "fixture",
+            capabilities: AssistantMediaCapabilities(publishableSources: [.microphone], canPublishData: true))
+    }
+    func centralTransportBinding() async throws -> CentralTransportBinding? {
+        CentralTransportBinding(sessionID: "session", deviceID: deviceID, connectionEpoch: "1",
+            expectedGatewayIdentity: "gateway", maxPacketBytes: 12_288, deviceClass: "mac")
+    }
+    func stop(_ context: AssistantStopContext) async throws -> AssistantRemoteStopResult {
+        AssistantRemoteStopResult(confirmed: true, opaqueReference: nil)
+    }
+}
+
+private final class SingletonConnectURLProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        if request.url?.path == "/v1/terminals/capabilities" {
+            let id = "01900000-0000-7000-8000-000000000001"
+            let governance = RealtimeWireGovernance(purposeScopes: ["personal_assistant"], consentRecordRefs: [id], policyDecisionRefs: [id], purposeTokenRefs: [id], capabilityGrantRefs: [id])
+            let body = (try? JSONSerialization.data(withJSONObject: [
+                "governance": governance.wireObject,
+                "media": ["data", "audio", "video"],
+                "capabilities": ["display", "speaker", "microphone", "camera", "notifications", "chat_ui", "desktop_tools"]
+            ])) ?? Data()
+            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: body)
+            client?.urlProtocolDidFinishLoading(self)
+        } else {
+            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 503, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data("{}".utf8))
+            client?.urlProtocolDidFinishLoading(self)
+        }
+    }
+    override func stopLoading() {}
 }
 
 actor ReconnectRoom: LiveKitRoomOperating {
@@ -634,15 +987,17 @@ actor ReconnectRoom: LiveKitRoomOperating {
 }
 
 actor ReconnectBootstrap: AssistantBootstrapProviding {
+    private let sources: Set<AssistantMediaSource>
+    init(sources: Set<AssistantMediaSource> = []) { self.sources = sources }
     private(set) var starts = 0
     func bootstrap(for intent: AssistantStartIntent) async throws -> AssistantConnectionDetails {
         starts += 1
         return AssistantConnectionDetails(serverURL: URL(string: "wss://example.test")!, roomName: "room", participantToken: "fixture",
-            capabilities: AssistantMediaCapabilities(publishableSources: [], canPublishData: true))
+            capabilities: AssistantMediaCapabilities(publishableSources: sources, canPublishData: true))
     }
     func centralTransportBinding() async throws -> CentralTransportBinding? {
         CentralTransportBinding(sessionID: "session", deviceID: "mac", connectionEpoch: "1",
-            expectedGatewayIdentity: "gateway", maxPacketBytes: 12_288, deviceClass: "mac")
+            expectedGatewayIdentity: "gateway", maxPacketBytes: 12_288, deviceClass: "mac", callRejoinWindowS: sources.contains(.microphone) ? 120 : nil)
     }
     func stop(_ context: AssistantStopContext) async throws -> AssistantRemoteStopResult {
         AssistantRemoteStopResult(confirmed: true, opaqueReference: nil)

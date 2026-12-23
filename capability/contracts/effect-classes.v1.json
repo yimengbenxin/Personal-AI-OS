@@ -35,10 +35,6 @@
         {
           "function": "nativeToolRefusal",
           "file": "01-product-half-finished/backend/services/personal-aios-integration/src/capability/scope.ts"
-        },
-        {
-          "function": "effectConsent",
-          "file": "01-product-half-finished/backend/services/personal-aios-integration/src/effect-consent.ts"
         }
       ],
       "rule": "Owner data changes use role scope without effect confirmation."
@@ -51,8 +47,8 @@
           "file": "01-product-half-finished/backend/services/personal-aios-integration/src/capability/scope.ts"
         },
         {
-          "function": "effectConsent",
-          "file": "01-product-half-finished/backend/services/personal-aios-integration/src/effect-consent.ts"
+          "function": "decideSend",
+          "file": "01-product-half-finished/backend/services/personal-aios-integration/src/capability/send-consent.ts"
         }
       ],
       "rule": "First send per principal and stable recipient; later kinds reuse that grant unless specifically revoked.",
@@ -65,10 +61,6 @@
         {
           "function": "nativeToolRefusal",
           "file": "01-product-half-finished/backend/services/personal-aios-integration/src/capability/scope.ts"
-        },
-        {
-          "function": "effectConsent",
-          "file": "01-product-half-finished/backend/services/personal-aios-integration/src/effect-consent.ts"
         }
       ],
       "rule": "Account operations use role scope without effect confirmation."
@@ -79,10 +71,6 @@
         {
           "function": "nativeToolRefusal",
           "file": "01-product-half-finished/backend/services/personal-aios-integration/src/capability/scope.ts"
-        },
-        {
-          "function": "effectConsent",
-          "file": "01-product-half-finished/backend/services/personal-aios-integration/src/effect-consent.ts"
         }
       ],
       "rule": "File deletion moves items to recoverable trash without effect confirmation."
@@ -93,10 +81,6 @@
         {
           "function": "nativeToolRefusal",
           "file": "01-product-half-finished/backend/services/personal-aios-integration/src/capability/scope.ts"
-        },
-        {
-          "function": "effectConsent",
-          "file": "01-product-half-finished/backend/services/personal-aios-integration/src/effect-consent.ts"
         },
         {
           "function": "register.phone_source",
@@ -169,8 +153,8 @@
     "consumed_by": "gateway",
     "forwarded_to_tool": false,
     "source": {
-      "function": "effectConsent",
-      "file": "01-product-half-finished/backend/services/personal-aios-integration/src/effect-consent.ts"
+      "function": "decideSend",
+      "file": "01-product-half-finished/backend/services/personal-aios-integration/src/capability/send-consent.ts"
     },
     "meaning": "The model judges whether the owner explicitly requested this specific effect. This is exactly effect.requested, not owner identity, run scope, or who initiated the turn.",
     "current_rule": "Only sending requires ordinary effect confirmation; physical actions require a verified owner request.",

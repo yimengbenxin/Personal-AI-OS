@@ -1,3 +1,4 @@
+import {scope,TEST_HANG_TIMEOUT_MS} from './support/harness.ts';
 import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -19,10 +20,10 @@ const input=(value:number,id='idle'):RawEvent=>({schema_version:'paios.event.v1'
 const chunk=(seq:number):TrackChunk=>({track_id:'mic',stream_epoch:'epoch',seq,modality:'audio',format:'pcm_s16le:16000:1',
   source_range:{kind:'interval',timebase_id:'samples',stream_epoch:'epoch',start_ms:seq*600,end_ms:(seq+1)*600}});
 async function fixture(t:test.TestContext){
-  const root=await fs.mkdtemp(join(tmpdir(),'tier-idle-session-')),dav=await webdav(t,root);
+  const root=await fs.mkdtemp(join(tmpdir(),'tier-idle-session-'));scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));const dav=await webdav(t,root);
   const storage=new PosixStorage(join(root,'hot'),{cold:dav.config,layout:'records'}),archive=new RawArchive(storage,100000);
   archive.setSessionFolding(false);archive.setAlert(async()=>{});t.mock.method(console,'info',()=>{});
-  t.after(async()=>{await archive.close();await storage.close();await fs.rm(root,{recursive:true,force:true});});
+  scope(t).defer(async()=>{await archive.close();await storage.close();});
   const saved=await archive.streams.append(input(1),trusted,old,chunk(0));
   const db=new DatabaseSync(join(storage.root,'session-records.sqlite'));db.prepare('UPDATE l5_blobs SET modified=?').run(Date.parse(old));db.close();
   return {root,dav,storage,archive,saved};
@@ -75,7 +76,7 @@ test('owner proof disk reads do not hold the capture write fence',async t=>{
   try{
     const inFence=await Promise.race([entered.promise.then(()=>true),tick.then(()=>false)]);
     if(inFence){capture=archive.streams.append(input(9,'concurrent-proof'),trusted,new Date().toISOString(),chunk(0));
-      progressed=await Promise.race([capture.then(()=>true),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),60000).unref())]);}
+      progressed=await Promise.race([capture.then(()=>true),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),TEST_HANG_TIMEOUT_MS).unref())]);}
   }finally{release.resolve();await tick;await capture;}
   assert.equal(progressed,true,'a slow owner-proof read must not stop another session capture');
   assert.equal(blocked,false,'prepare owner proofs outside the original-write fence');
@@ -92,7 +93,7 @@ test('a stalled owner proof permits another capture and a normal read',async t=>
   let normal:ReturnType<typeof archive.readExactChunk>|undefined,progressed=false;
   try{await entered.promise;capture=archive.streams.append(input(9,'concurrent-proof-io'),trusted,new Date().toISOString(),chunk(0));
     normal=archive.readExactChunk(saved.event,chunk(0),19200);
-    progressed=await Promise.race([Promise.all([capture,normal]).then(()=>true),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),60000).unref())]);
+    progressed=await Promise.race([Promise.all([capture,normal]).then(()=>true),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),TEST_HANG_TIMEOUT_MS).unref())]);
   }finally{release.resolve();await tick;await capture;await normal;}
   assert.equal(progressed,true,'slow proof I/O must not block capture or the normal read');
   assert.deepEqual(Buffer.from(await storage.readHot('objects',saved.chunk.object_hash)),Buffer.from(input(1).payload));
@@ -213,7 +214,7 @@ test('a headless owner resumes after a real append and a process restart',async 
   for(const key of keys)assert.equal(await f.storage.cold!.contains('objects',key),false);
   await f.archive.close();await f.storage.close();
   const storage=new PosixStorage(join(f.root,'hot'),{cold:f.dav.config,layout:'records'}),archive=new RawArchive(storage,100000);
-  archive.setSessionFolding(false);archive.setAlert(async()=>{});t.after(async()=>{await archive.close();await storage.close();});
+  archive.setSessionFolding(false);archive.setAlert(async()=>{});scope(t).defer(async()=>{await archive.close();await storage.close();});
   await archive.maintenance(1,now,{budget_ms:30000});
   const appended=await archive.streams.append(event,trusted,old,chunk(0));assert.equal(appended.event.raw_ref,rawRef);
   await until(async()=>{await archive.maintenance(1,now+25*hour,{budget_ms:30000});return (await Promise.all(keys.map(key=>storage.cold!.contains('objects',key)))).every(Boolean);});
@@ -357,7 +358,7 @@ test('an input admitted after discovery invalidates the eviction snapshot',async
 test('resuming an idle session does not hold the capture fence while its old journal is read from cold',async t=>{
   const f=await fixture(t);await until(async()=>{await f.archive.maintenance(1,now);return (await f.storage.cold!.locations()).some(row=>row.namespace==='stream-revisions')&&(await f.storage.listHot('stream-revisions')).length===0;});await f.archive.close();await f.storage.close();
   const storage=new PosixStorage(join(f.root,'hot'),{cold:f.dav.config,layout:'records'}),archive=new RawArchive(storage,100000);
-  archive.setSessionFolding(false);t.after(async()=>{await archive.close();await storage.close();});
+  archive.setSessionFolding(false);scope(t).defer(async()=>{await archive.close();await storage.close();});
   let entered=false,release!:()=>void;const wait=new Promise<void>(resolve=>release=resolve);
   const read=storage.cold!.read.bind(storage.cold);t.mock.method(storage.cold!,'read',async(namespace:string,key:string)=>{
     if(namespace==='stream-revisions'){entered=true;await wait;}return read(namespace,key);
@@ -367,7 +368,7 @@ test('resuming an idle session does not hold the capture fence while its old jou
   try{await until(()=>gotFence);}finally{release();await append;await other;}
 });
 
-test('an unsealed session proof advances across tick deadlines before it tiers',{timeout:60000},async t=>{
+test('an unsealed session proof advances across tick deadlines before it tiers',{timeout:2*TEST_HANG_TIMEOUT_MS},async t=>{
   const {storage,archive,saved}=await fixture(t);
   for(let seq=1;seq<5;seq++)await archive.streams.append(input(seq+1),trusted,old,chunk(seq));
   const aliases=new Map(Array.from({length:5},(_,i)=>[digest([saved.event.raw_ref,i+1]),i+1]));
@@ -385,7 +386,7 @@ test('an unsealed session proof advances across tick deadlines before it tiers',
   assert.ok(seen.filter(n=>n===1).length<seen.length/2,'each deadline must not restart proof from the first revision');
 });
 
-test('a completed idle proof is reused when its tick ends before upload',{timeout:60000},async t=>{
+test('a completed idle proof is reused when its tick ends before upload',{timeout:2*TEST_HANG_TIMEOUT_MS},async t=>{
   const {storage,archive,saved}=await fixture(t);let clock=0,proofs=0;
   t.mock.method(performance,'now',()=>clock);const head=archive.streams.head.bind(archive.streams);
   t.mock.method(archive.streams,'head',async(...args:Parameters<typeof head>)=>{const result=await head(...args);

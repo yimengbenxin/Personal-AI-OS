@@ -10,9 +10,9 @@ function route(total_m:number,lat=0):NavRoute {
   return {total_m,total_s:total_m/2,steps:[{index:0,maneuver:'straight',instruction:'Continue',distance_m:total_m,duration_s:total_m/2,
     polyline:[{lat,lng:0},{lat,lng:0.01}],maneuver_location:{lat,lng:0.01}}]};
 }
-function fixture(alternative=true) {
+function fixture(alternative=true,phone_ack_timeout_ms=20) {
   const sent:{terminal:string;body:any}[]=[];let calls=0,pause:Promise<void>|undefined,positionOffline=false;
-  const movement=new Movement({now:()=>Date.parse(at),position:async()=>{if(positionOffline)throw new ContractError('PHONE_NOT_CONNECTED',409);return {lat:0,lng:0};},event:async()=>{},say:async()=>{},
+  const movement=new Movement({now:()=>Date.parse(at),phone_ack_timeout_ms,position:async()=>{if(positionOffline)throw new ContractError('PHONE_NOT_CONNECTED',409);return {lat:0,lng:0};},event:async()=>{},say:async()=>{},
     navigation:{search:async name=>[{name,lat:0,lng:0.01}],plan:async(_origin,destination,mode):Promise<NavPlan>=>{
       calls++;await pause;return {mode,destination,...route(1000),...(alternative?{alternative:route(1200,0.001)}:{})};}},
     send:async(_principal,terminal,body,current)=>{if(!current||current())sent.push({terminal,body});}});
@@ -74,4 +74,24 @@ test('public tool and formal route schema expose additive switch and overview co
   const output=ajv.compile({...contract.outputs.nav_route,$defs:contract.$defs}),body={schema_version:contract.schema,session_id:'fixture',...f.sent[0]!.body};
   assert.equal(output(body),true,JSON.stringify(output.errors));
   assert.equal(output({...body,overview:{...body.overview,alternatives:[...body.overview.alternatives,...body.overview.alternatives]}}),false);
+});
+
+test('nav_state started with revision 2 confirms switchNavigation while stale revision 1 does not',async()=>{
+  const f=fixture(true,60_000);
+  const startPending=f.movement.navigate('owner',{destination:'End',mode:'walking'}) as Promise<any>;
+  await new Promise(setImmediate);
+  const route1=f.sent.find(s=>s.terminal==='phone'&&s.body.operation==='nav_route')!.body;
+  await f.movement.navState('owner',{operation:'nav_state',nav_id:route1.nav_id,revision:1,state:'started',at});
+  assert.equal((await startPending).phone_status,'started');
+  let acks=0;
+  const switchPending=f.movement.controlNavigation('owner','switch') as Promise<any>;
+  await new Promise(setImmediate);
+  // Stale revision 1 must still invoke onDurable (move_ack) without falsely confirming revision 2.
+  await f.movement.navState('owner',{operation:'nav_state',nav_id:route1.nav_id,revision:1,state:'started',at},async()=>{acks++;});
+  assert.equal(acks,1);
+  let settled=false;void switchPending.then(()=>{settled=true;});
+  await new Promise(setImmediate);assert.equal(settled,false);
+  await f.movement.navState('owner',{operation:'nav_state',nav_id:route1.nav_id,revision:2,state:'started',at},async()=>{acks++;});
+  const switched=await switchPending;
+  assert.equal(acks,2);assert.equal(switched.status,'switched');assert.equal(switched.revision,2);assert.equal(switched.phone_status,'started');
 });

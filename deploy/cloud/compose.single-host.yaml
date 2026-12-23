@@ -3,8 +3,6 @@ services:
   gateway:
     profiles: [single-host]
     environment:
-      PAIOS_DEPLOYMENT: single-host
-      PAIOS_ENABLE_MIHOME: ${PAIOS_ENABLE_MIHOME:-0}
       PAIOS_OWNER_MAC_ROOT: ${PAIOS_SINGLE_HOST_MAC_ROOT:-}
       PERSONAL_AIOS_VOICE_ENROLLMENT_CONVERSATION: "0"
     volumes: !override
@@ -32,9 +30,6 @@ services:
     environment:
       PAIOS_DEPLOYMENT: single-host
       PAIOS_PHONE_PROVIDER: ${PAIOS_PHONE_PROVIDER:-off}
-      PAIOS_ENABLE_MIHOME: ${PAIOS_ENABLE_MIHOME:-0}
-      PAIOS_ENABLE_OWNER_MAC: ${PAIOS_ENABLE_OWNER_MAC:-0}
-      PAIOS_ENABLE_WECHAT: ${PAIOS_ENABLE_WECHAT:-0}
       PAIOS_RELEASE_SPOOL: ""
     volumes: !override
       - ${PAIOS_SECRETS_DIR:?}/owner-mac:/run/owner-mac:ro
@@ -78,6 +73,8 @@ services:
       interval: 10s
       timeout: 3s
       retries: 6
+  task-watchdog:
+    profiles: [single-host]
   cold-webdav:
     profiles: [cold-storage]
   owner-mac-relay:
@@ -85,4 +82,4 @@ services:
   owner-mac-visitor:
     profiles: [owner-mac]
   release-watchdog:
-    profiles: [self-repair]
+    profiles: [single-host]

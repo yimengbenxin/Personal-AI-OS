@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import {ModelSettingsAuthority} from '../src/model-settings.ts';
 import test, {after, type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
@@ -34,13 +35,10 @@ const speech = () => voices ??= (async () => {
 after(async () => { if (voices) await fs.rm((await voices).root, {recursive: true, force: true}); });
 async function fixture(t: TestContext, speechConfig = fakeSpeechConfig()) {
     const root = await fs.mkdtemp(join(tmpdir(), 'paios-composition-'));
-    t.after(async () => {
-        if (process.env.MEDIA_COMPOSITION_EVIDENCE_ROOT) {
+    scope(t).defer(()=>fs.rm(root, {recursive: true, force: true}));scope(t).defer(async()=>{if (process.env.MEDIA_COMPOSITION_EVIDENCE_ROOT) {
             await fs.mkdir(process.env.MEDIA_COMPOSITION_EVIDENCE_ROOT, {recursive: true});
             await fs.cp(root, join(process.env.MEDIA_COMPOSITION_EVIDENCE_ROOT, basename(root)), {recursive: true});
-        }
-        await fs.rm(root, {recursive: true, force: true});
-    });
+        }});
     const config: MediaReplayConfiguration = {fixture_only: true,
         stream_budget: {max_chunk_bytes:400000,max_total_bytes:800000,max_chunks:8,max_revisions:8,max_seq:8},
         alignment: {max_chunks:8,max_visual_refs:4,max_frame_gap_ms:100,max_uncertainty_ms:2},
@@ -51,7 +49,7 @@ async function fixture(t: TestContext, speechConfig = fakeSpeechConfig()) {
     const authority=ModelSettingsAuthority.open(join(root,'model-settings'),{environment_id:'fixture',master_key:Buffer.alloc(32,5),activate:async()=>{}});
     authority.bootstrap({providers:[{id:'windows',display_name:'windows',wire_protocol:'chat_completions',base_url:visionRoute.base_url,credential_ref:'windows-key'}],
       roles:[{id:'visual.windows',profile:'owner',provider_ref:'windows',model_id:visionRoute.model,parameters:{},ordered_fallbacks:[],activation_boundary:'brain_idle'}]},
-      {'windows-key':'fixture-windows-key'});t.after(()=>authority.close());
+      {'windows-key':'fixture-windows-key'});scope(t).defer(()=>authority.close());
     return {root,config,storage,authority};
 }
 async function appendAudio(service: Awaited<ReturnType<typeof configureMediaReplay>>['service'], waveform: Buffer,
@@ -102,7 +100,7 @@ test('ambient readiness loads the shared native engine; unavailable models refus
     const f=await fixture(t,realSpeechConfig),source:MediaCompositionSource={
       withAppendAdmission:async(_raw,_trusted,_chunk,append)=>append(),authorizeClockMaps:async()=>{},clockEvidence:'synthetic',
       continuous:{budget:{max_streams:1,max_pending_chunks:8,max_pending_candidates:8,max_chunk_bytes:400000,block_samples:160000,overlap_samples:8000},onError:error=>{throw error;}}};
-    const media=await configureMediaReplay(f.storage,f.config,400000,fetch,source);t.after(()=>media.service.close());
+    const media=await configureMediaReplay(f.storage,f.config,400000,fetch,source);scope(t).defer(()=>media.service.close());
     const engine=await media.speech!();assert.equal(engine.available(),true);assert.equal(await media.speech!(),engine);
     const vad=await engine.openVad(new AbortController().signal);await vad.write(new Float32Array(512));await vad.close();
     f.config.audio!.config.vad.model.path=join(f.root,'missing-vad.onnx');
@@ -112,7 +110,7 @@ test('ambient readiness loads the shared native engine; unavailable models refus
 test('legal PCM runs real source selection, the local speech engine and D; silence yields no segment; Windows is never probed',real,async t=>{
     const f=await fixture(t,realSpeechConfig);const fetches:string[]=[];
     f.config.windows_vision={config:vision,verified_record:{path:join(f.root,'absent-unrelated-proof'),sha256:'c'.repeat(64)}};
-    const {service,archive,speech:engine}=await configureMediaReplay(f.storage,f.config,400000,fetchVision(fetches),undefined,undefined,undefined,f.authority);t.after(()=>service.close());
+    const {service,archive,speech:engine}=await configureMediaReplay(f.storage,f.config,400000,fetchVision(fetches),undefined,undefined,undefined,f.authority);scope(t).defer(()=>service.close());
     const {archived,request}=await appendAudio(service,(await speech()).speech,'spoken');
     const started=performance.now(),result=await service.process(trusted.principal_id,request);
     t.diagnostic(`composition process ${(performance.now()-started).toFixed(0)} ms for ${((await speech()).speech.length/32000).toFixed(2)} s (includes model load)`);
@@ -141,8 +139,8 @@ test('visual-only uses actual visual frames and fake transport without loading c
     const f=await fixture(t);const fetches:string[]=[];
     f.config.windows_vision={config:vision,verified_record:await visionEvidence(f.root)};
     const opened=LocalSpeechEngine.open;let opens=0;
-    LocalSpeechEngine.open=(...args)=>{opens++;return opened.apply(LocalSpeechEngine,args);};t.after(()=>{LocalSpeechEngine.open=opened;});
-    const {service}=await configureMediaReplay(f.storage,f.config,65536,fetchVision(fetches),undefined,undefined,undefined,f.authority);t.after(()=>service.close());
+    LocalSpeechEngine.open=(...args)=>{opens++;return opened.apply(LocalSpeechEngine,args);};scope(t).defer(()=>{LocalSpeechEngine.open=opened;});
+    const {service}=await configureMediaReplay(f.storage,f.config,65536,fetchVision(fetches),undefined,undefined,undefined,f.authority);scope(t).defer(()=>service.close());
     const b=await service.append(raw(png,true,'visual'),trusted,{track_id:'camera',stream_epoch:'cam-epoch',seq:0,modality:'visual',format:'png',
         source_range:{kind:'instant',timebase_id:'frame',stream_epoch:'cam-epoch',at_ms:0}});
     const result=await service.process(trusted.principal_id,{raw_ref:b.event.raw_ref,archive_revision:b.event.archive_revision,
@@ -159,7 +157,7 @@ test('a pin mismatch or missing model refuses audio before durable acceptance an
             const files=[f.config.audio!.config.vad.model,f.config.audio!.config.asr.model,f.config.audio!.config.asr.tokens,f.config.audio!.config.speaker.model];
             for(const file of files){file.path=join(f.root,basename(file.path));await fs.writeFile(file.path,'not the pinned model');}
         }
-        const {service}=await configureMediaReplay(f.storage,f.config,65536);t.after(()=>service.close());
+        const {service}=await configureMediaReplay(f.storage,f.config,65536);scope(t).defer(()=>service.close());
         for(const event of ['first','second']){
             const {request}=await appendAudio(service,Buffer.alloc(1024),`${reason}-${event}`);
             await assert.rejects(service.process(trusted.principal_id,request),reason==='pin'?/SPEECH_MODEL_PIN_MISMATCH/:/SPEECH_MODEL_UNAVAILABLE/);
@@ -172,8 +170,8 @@ test('a pin mismatch or missing model refuses audio before durable acceptance an
 test('pins verify once per composition; later requests share the loaded engine',real,async t=>{
     const f=await fixture(t,realSpeechConfig);
     const opened=LocalSpeechEngine.open;let opens=0;
-    LocalSpeechEngine.open=(...args)=>{opens++;return opened.apply(LocalSpeechEngine,args);};t.after(()=>{LocalSpeechEngine.open=opened;});
-    const {service}=await configureMediaReplay(f.storage,f.config,400000);t.after(()=>service.close());
+    LocalSpeechEngine.open=(...args)=>{opens++;return opened.apply(LocalSpeechEngine,args);};scope(t).defer(()=>{LocalSpeechEngine.open=opened;});
+    const {service}=await configureMediaReplay(f.storage,f.config,400000);scope(t).defer(()=>service.close());
     for(const event of ['first','next']){
         const {request}=await appendAudio(service,(await speech()).speech,event);
         assert.equal((await service.process(trusted.principal_id,request)).processed_events.length,1);
@@ -206,7 +204,7 @@ test('mixed archive visual window uses unique alignment output; nonoverlap skips
     const f=await fixture(t);const fetches:string[]=[];const unavailable=join(f.root,'unavailable-audio');
     f.config.audio!.config=fakeSpeechConfig(unavailable);
     f.config.windows_vision={config:vision,verified_record:await visionEvidence(f.root)};
-    const {service,archive}=await configureMediaReplay(f.storage,f.config,65536,fetchVision(fetches),undefined,undefined,undefined,f.authority);t.after(()=>service.close());
+    const {service,archive}=await configureMediaReplay(f.storage,f.config,65536,fetchVision(fetches),undefined,undefined,undefined,f.authority);scope(t).defer(()=>service.close());
     const event='mixed-archive-window';
     await service.append({...raw(Buffer.alloc(1024),false,event),media_type:'livekit_tracks'},trusted,{track_id:'mic',stream_epoch:'new-epoch',seq:0,
         modality:'audio',format:'pcm_s16le:16000:1',source_range:{kind:'interval',timebase_id:'samples',stream_epoch:'new-epoch',start_ms:0,end_ms:32}});
@@ -237,7 +235,7 @@ test('mixed archive visual window uses unique alignment output; nonoverlap skips
 
 test('allow_partial is respected for the local finalizer instead of upgrading pinned models to complete quality',real,async t=>{
     const f=await fixture(t,realSpeechConfig);f.config.processing.allow_partial=false;
-    const {service}=await configureMediaReplay(f.storage,f.config,400000);t.after(()=>service.close());
+    const {service}=await configureMediaReplay(f.storage,f.config,400000);scope(t).defer(()=>service.close());
     const {request}=await appendAudio(service,(await speech()).speech);
     await assert.rejects(service.process(trusted.principal_id,request),/MEDIA_PARTIAL_NOT_ACCEPTED/);
     assert.equal((await f.storage.list('media-vad-selections')).length,1);assert.equal((await f.storage.list('processed-media')).length,0);
@@ -255,7 +253,7 @@ test('close cancels in-flight audio processing without D, closes the engine, and
 });
 
 test('capability source receives only authenticated prepared modalities and an isolated copy; cached D makes no callback',real,async t=>{
-    const f=await fixture(t,realSpeechConfig);const {service}=await configureMediaReplay(f.storage,f.config,400000);t.after(()=>service.close());
+    const f=await fixture(t,realSpeechConfig);const {service}=await configureMediaReplay(f.storage,f.config,400000);scope(t).defer(()=>service.close());
     const {request}=await appendAudio(service,(await speech()).speech);const internal=service as unknown as {
         config:{capabilities:import('../src/media/processing.ts').CapabilitySource}};
     const source=internal.config.capabilities;let calls=0;

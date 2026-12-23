@@ -52,7 +52,7 @@ class Errands(unittest.IsolatedAsyncioTestCase):
             return result
 
         with mock.patch.object(server, "_errand_task", fake):
-            res = await server.phone_task(GOAL, app="千问", repeat=True, payment_intent=intent, principal_id="owner", effect={"kind": "external", "task_type": "purchase_errand", "requested": True})
+            res = await server.phone_task(GOAL, app="千问", repeat=True, payment_intent=intent, principal_id="owner", task_type="purchase_errand")
             job_id = res["job_id"]
             if stop:  # The owner's stop request.
                 server._jobs[job_id].update(state="stopping", owner_stop=True)
@@ -280,7 +280,7 @@ class Errands(unittest.IsolatedAsyncioTestCase):
     async def test_real_phone_staging_refuses_a_ride_before_device_input(self):
         with mock.patch.dict(os.environ, {"PAIOS_STAGE": "staging"}), \
              mock.patch.object(server, "_shell", side_effect=AssertionError("device input in staging ride")):
-            result = await server.phone_task("帮我叫车回家", ride_ok=True, repeat=True, principal_id="owner", effect={"kind": "external", "task_type": "ride_request", "requested": True})
+            result = await server.phone_task("帮我叫车回家", ride_ok=True, repeat=True, principal_id="owner", task_type="ride_request")
             await server._jobs[result["job_id"]]["task"]
         done = json.loads((self.spool / f"{result['job_id']}.done.json").read_text())
         self.assertFalse(done["success"])
@@ -294,23 +294,23 @@ class Errands(unittest.IsolatedAsyncioTestCase):
             return {"success": True, "answer": "已下单，实付 16.6 元"}
 
         with mock.patch.object(server, "_errand_task", fake):
-            first = await server.phone_task(GOAL, app="千问", principal_id="owner", effect={"kind": "external", "task_type": "purchase_errand", "requested": True})
-            again = await server.phone_task(GOAL + "  ", app="千问", principal_id="owner", effect={"kind": "external", "task_type": "purchase_errand", "requested": True})
+            first = await server.phone_task(GOAL, app="千问", principal_id="owner", task_type="purchase_errand")
+            again = await server.phone_task(GOAL + "  ", app="千问", principal_id="owner", task_type="purchase_errand")
             self.assertEqual((again["status"], again["job_id"]), ("already_running", first["job_id"]), "running: same job")
             gate.set()
             await server._jobs[first["job_id"]]["task"]
-            self.assertEqual((await server.phone_task(GOAL, app="千问", principal_id="owner", effect={"kind": "external", "task_type": "purchase_errand", "requested": True}))["status"], "duplicate", "just finished")
-            self.assertEqual((await server.phone_task(GOAL, app="千问", repeat=True, principal_id="owner", effect={"kind": "external", "task_type": "purchase_errand", "requested": True}))["status"], "started", "explicit repeat")
+            self.assertEqual((await server.phone_task(GOAL, app="千问", principal_id="owner", task_type="purchase_errand"))["status"], "duplicate", "just finished")
+            self.assertEqual((await server.phone_task(GOAL, app="千问", repeat=True, principal_id="owner", task_type="purchase_errand"))["status"], "started", "explicit repeat")
             await asyncio.gather(*(j["task"] for j in list(server._jobs.values())))
 
     async def test_a_user_stop_is_not_redone_but_a_failure_may_be_retried(self):
         await self.run_job({"success": False, "answer": server.STOPPED}, stop=True)
-        self.assertEqual((await server.phone_task(GOAL, app="千问", principal_id="owner", effect={"kind": "external", "task_type": "purchase_errand", "requested": True}))["status"], "cancelled_recently")
+        self.assertEqual((await server.phone_task(GOAL, app="千问", principal_id="owner", task_type="purchase_errand"))["status"], "cancelled_recently")
         for path in self.spool.glob("*.done.json"):
             path.unlink()
         await self.run_job({"success": False, "answer": "执行手机出错"})
         with mock.patch.object(server, "_errand_task", lambda **_: asyncio.sleep(0, {"success": True, "answer": "ok"})):
-            self.assertEqual((await server.phone_task(GOAL, app="千问", principal_id="owner", effect={"kind": "external", "task_type": "purchase_errand", "requested": True}))["status"], "started")
+            self.assertEqual((await server.phone_task(GOAL, app="千问", principal_id="owner", task_type="purchase_errand"))["status"], "started")
             await asyncio.gather(*(j["task"] for j in list(server._jobs.values())))
 
     async def test_old_results_no_longer_count_as_the_same_request(self):
@@ -324,7 +324,7 @@ class Errands(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(server, '_device_lease', lambda: asyncio.Lock()), \
              mock.patch.object(server, '_shell', return_value='unreadable power state'), \
              mock.patch.object(server, '_ensure_unlocked') as unlock:
-            result = await server.phone_task(GOAL, repeat=True, principal_id="owner", effect={"kind": "external", "task_type": "purchase_errand", "requested": True})
+            result = await server.phone_task(GOAL, repeat=True, principal_id="owner", task_type="purchase_errand")
             await server._jobs[result['job_id']]['task']
             done = json.loads((self.spool / f"{result['job_id']}.done.json").read_text())
             self.assertFalse(done['success'])
@@ -341,7 +341,7 @@ class Errands(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(server, '_device_lease', lambda: asyncio.Lock()), \
              mock.patch.object(server, '_owner_active', return_value=False), mock.patch.object(server.time, 'sleep'), \
              mock.patch.object(server, 'UNLOCK_FILE', str(pin)), mock.patch.object(server.subprocess, 'run', run):
-            result = await server.phone_task(GOAL, repeat=True, principal_id="owner", effect={"kind": "external", "task_type": "purchase_errand", "requested": True})
+            result = await server.phone_task(GOAL, repeat=True, principal_id="owner", task_type="purchase_errand")
             await server._jobs[result['job_id']]['task']
         done = json.loads((self.spool / f"{result['job_id']}.done.json").read_text())
         self.assertFalse(done['success'])
@@ -425,7 +425,7 @@ class Errands(unittest.IsolatedAsyncioTestCase):
                      mock.patch.object(server, '_screen_nodes', return_value=[('首页', 0, 0, 10, 10)]), mock.patch.object(server, '_tree', side_effect=read_native), \
                      mock.patch.object(server, '_agent', agent), mock.patch.object(server, '_spool', spool):
                     location = dict(latitude=31.2, longitude=121.5) if failure in ('grant', 'permission') else {}
-                    result = await server.phone_task('读取首页', repeat=True, **location, principal_id="owner", effect={"kind": "read", "task_type": "read_app", "requested": True})
+                    result = await server.phone_task('读取首页', repeat=True, **location, principal_id="owner", task_type="read_app")
                     await server._jobs[result['job_id']]['task']
                 done = json.loads((self.spool / f"{result['job_id']}.done.json").read_text())
                 self.assertEqual(done['success'], failure not in ('during', 'permission'))
@@ -478,7 +478,7 @@ class Errands(unittest.IsolatedAsyncioTestCase):
                      mock.patch.object(server, '_at_checkout', return_value=False), mock.patch.object(server, '_sleep_later'), \
                      mock.patch.object(server._Observations, 'close', close), mock.patch.object(server, '_agent', agent), \
                      mock.patch.object(server, 'SPOOL', None if case in ('stopped255', 'absent255', 'running') else str(self.spool)):
-                    result = await server.phone_task('查打车价格，不叫车', latitude=30.2, longitude=120.1, repeat=True, principal_id="owner", effect={"kind": "read", "task_type": "read_app", "requested": True})
+                    result = await server.phone_task('查打车价格，不叫车', latitude=30.2, longitude=120.1, repeat=True, principal_id="owner", task_type="read_app")
                     if 'job_id' in result:
                         await server._jobs[result['job_id']]['task']
                         result = json.loads((self.spool / f"{result['job_id']}.done.json").read_text())
@@ -567,7 +567,7 @@ class Errands(unittest.IsolatedAsyncioTestCase):
                  mock.patch.object(server, '_ensure_cn_identity'), mock.patch.object(server, '_at_checkout', return_value=False), \
                  mock.patch.object(server, '_sleep_later'):
                 lock = server._device_lock_path()
-                jid = (await server.phone_task(goal, repeat=True, principal_id="owner", effect={"kind": "external", "task_type": "purchase_errand", "requested": True}))['job_id']
+                jid = (await server.phone_task(goal, repeat=True, principal_id="owner", task_type="purchase_errand"))['job_id']
                 await asyncio.wait_for(running.wait(), 1)
                 first = asyncio.create_task(server.phone_cancel(job_id=jid, principal_id="owner"))
                 await asyncio.wait_for(cleaning.wait(), 1)
@@ -727,7 +727,7 @@ class DeviceSelection(unittest.IsolatedAsyncioTestCase):
                  mock.patch.object(server.subprocess, 'run', run), mock.patch.object(server, '_owner_active', return_value=False), \
                  mock.patch.object(server, '_preflight', return_value=False), \
                  mock.patch.object(server, '_ensure_unlocked', unlock), mock.patch.object(server, '_lan_peers', lambda _: peers):
-                result = await server.phone_task(GOAL, repeat=True, principal_id="owner", effect={"kind": "external", "task_type": "purchase_errand", "requested": True})
+                result = await server.phone_task(GOAL, repeat=True, principal_id="owner", task_type="purchase_errand")
             self.assertFalse(result['success'])
             self.assertEqual(inputs, [expected] if expected else [])
             self.assertTrue(all(c == '10.1.2.3:5555' or c in peers for c in connections), 'LAN only: no VPN activation or network connect')
@@ -796,7 +796,7 @@ class CloudExecutor(unittest.IsolatedAsyncioTestCase):
                     if case == 'work failed': raise RuntimeError('work failed')
                     return {'success': True, 'answer': 'ok', 'steps': 1}
                 with mock.patch.object(self.s.subprocess, 'run', run), mock.patch.object(self.s, '_agent', work):
-                    result = await self.s.phone_task('读取首页', latitude=31.2, longitude=121.5, principal_id="owner", effect={"kind": "read", "task_type": "read_app", "requested": True})
+                    result = await self.s.phone_task('读取首页', latitude=31.2, longitude=121.5, principal_id="owner", task_type="read_app")
                 self.assertEqual(result['success'], case not in ('work failed', 'early failure'))
                 self.provider.lease.assert_awaited_once_with('errand')
                 self.provider.release.assert_awaited_once_with(self.phone, keep_warm=True)
@@ -863,7 +863,7 @@ class CloudExecutor(unittest.IsolatedAsyncioTestCase):
         self.provider.release.side_effect = release
         with mock.patch.object(self.s, '_online', return_value=True), mock.patch.object(self.s, '_shell', return_value='cn'), \
              mock.patch.object(self.s, '_preflight', return_value=False), mock.patch.object(self.s, '_agent', work):
-            task = asyncio.create_task(self.s.phone_task(GOAL, principal_id="owner", effect={"kind": "external", "task_type": "purchase_errand", "requested": True}))
+            task = asyncio.create_task(self.s.phone_task(GOAL, principal_id="owner", task_type="purchase_errand"))
             await asyncio.wait_for(running.wait(), 1)
             task.cancel()
             await asyncio.wait_for(syncing.wait(), 1)

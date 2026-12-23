@@ -1,6 +1,7 @@
 import type {Receipt, State} from '../../../../../../capability/sdk/ts/receipt.ts';
 import type {Fact} from './ledger.ts';
 import {displayUnit, renderFacts, receiptFacts,unitAliases,quantity,factText,projectFacts,MAX_RENDERED_FACTS,MAX_FACT_CHARACTERS,RENDER_LIMITS,truncateFact} from './renderer.ts';
+import {splitProtectedSentences} from './text-split.ts';
 import {resultFacts} from '../../../../../../capability/sdk/ts/receipt.ts';
 
 // Send-completion phrases are succeeded claims for every capability.
@@ -38,7 +39,7 @@ const nonCompletion=/(?:没(?:有|能)?|未(?:能|曾)?)[\p{Script=Han}]{1,6}?(?
 export function auditAbsence(text:string,receipts:Receipt[]):CheckDecision['removed'] {
   if(receipts.some(receipt=>receipt.status.state==='succeeded'&&receipt.effects.some(effect=>
     ['observe','owner_data'].includes(effect.kind)&&['verified','service_ack'].includes(effect.verification))))return [];
-  return (text.match(/[^。！？!?\n]+[。！？!?]?/gu)??[]).filter(sentence=>
+  return splitProtectedSentences(text).filter(sentence=>
     /没有|没找到|未找到|找不到|不存在|查无|未发现/u.test(sentence)&&!/[？?]|有没有|是否|吗[。！!]?$/u.test(sentence)
   ).map(sentence=>({sentence,reasons:['absence_unproven']}));
 }
@@ -127,7 +128,7 @@ export function checkReport(text: string, receipts: Receipt[], ownerInput: strin
     if(!canonical)extra--;
     ids.forEach(id=>carriedIds.add(id));keptFacts.push(line);
   };
-  for (const sentence of text.match(/[^。！？!?\n]+[。！？!?]?|\n/gu) ?? []) {
+  for (const sentence of splitProtectedSentences(text)) {
     if (!sentence.trim()) continue;
     if(projection.notice&&sentence.trim()===projection.notice){hasNotice=true;continue;}
     // Typed system facts are bound to admitted evidence; free prose retains its checks.

@@ -16,6 +16,21 @@ class GatewayMigrationTest {
         calls.forEach { assertEquals("Bearer original-token", it.getRequestProperty("Authorization")); assertFalse(it.instanceFollowRedirects) }
     }
 
+    @Test fun buildCommitIsOnlySentOnBootstrapAndEmptyIsOmitted() = runBlocking {
+        for (commit in listOf(BuildConfig.PAIOS_BUILD_COMMIT, "a".repeat(40), "")) {
+            val enrollment = Enrollment(PreferenceDisk().preferences, PlainTestCipher)
+            enrollment.seed(provenPair()); val calls = mutableListOf<FakeControl>()
+            val client = GatewayClient(enrollment, buildCommit = commit, openConnection = { url -> FakeControl(url) {
+                val request = JSONObject(it.bytes.toString())
+                200 to (if (url.path.endsWith("/bootstrap")) accepted(request) else stopped(request)).toString()
+            }.also { calls += it } })
+            client.post("bootstrap", "/v1/realtime/bootstrap", body())
+            client.stop()
+            assertEquals(commit.ifEmpty { null }, calls[0].getRequestProperty("X-Client-Commit"))
+            assertNull(calls[1].getRequestProperty("X-Client-Commit"))
+        }
+    }
+
     @Test fun configuredOriginFailsThenRestartReplaysOriginalJournalThroughProvenCurrent() = runBlocking {
         val disk = PreferenceDisk(); val enrollment = Enrollment(disk.preferences, PlainTestCipher)
         enrollment.seed(provenPair()); val calls = mutableListOf<FakeControl>()

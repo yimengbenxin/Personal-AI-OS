@@ -19,8 +19,8 @@ fun localCaptureArmed(state: HudState): Boolean = state.paired && state.localWak
     state.capture.worn == true && (!state.phoneAudio || state.callId != null && !state.callClosing)
 
 /** Standby wake belongs to this glasses service, independent of transport. */
-fun wakeTaps(state: HudState, paying: Boolean = false): Boolean =
-    localCaptureArmed(state) && state.callId == null && !state.busy && !paying && state.voiceEnrollment.phase !in enrolmentWindow
+fun wakeTaps(state: HudState): Boolean =
+    localCaptureArmed(state) && state.callId == null && !state.busy && !state.paying && state.voiceEnrollment.phase !in enrolmentWindow
 
 enum class LocalWakeState { Off, Loading, WaitingForAudio, LocalReady, Unavailable }
 

@@ -1,3 +1,4 @@
+import {scope,TEST_HANG_TIMEOUT_MS} from './support/harness.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {mkdtemp,rm} from 'node:fs/promises';
@@ -45,22 +46,22 @@ async function fixture(t:test.TestContext){
       parent_session_id:parent.session_id,parent_turn_id:parent.turn_id,parent_subagent_id:parent.task_id,
       child_session_id:`session-${child}`,child_subagent_id:child}});
   };
-  t.after(async()=>{await admission.close();await rm(root,{recursive:true,force:true});});
+  scope(t).defer(()=>rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{await admission.close();});
   return {admission,makeAdmission,storage,event,bind,runs,update:(runId:string,patch:Partial<NativeRun>)=>{Object.assign(runs.get(runId)!,patch);stream.update(runId);},counts:()=>({creates,steers})};
 }
 
-test('a slow cancelled-task report does not block another owner turn',{timeout:60000},async t=>{
+test('a slow cancelled-task report does not block another owner turn',{timeout:2*TEST_HANG_TIMEOUT_MS},async t=>{
   const f=await fixture(t),original=await f.event('original'),queued=await f.event('queued'),foreground=await f.event('foreground');
   await f.admission.admit(original,'task-session','skill');await until(()=>!!f.admission.find('run-1'));
   await f.admission.admit(queued,'task-session','skill');
-  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();t.after(()=>release.resolve());
+  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();scope(t).defer(()=>release.resolve());
   f.admission.setTerminalOwner(async(entry,_native,_undelivered,gate)=>({delivered:gate.then(()=>{
     if(entry.d.processed_event_id===queued.processed_event_id){entered.resolve();return release.promise;}
   })}));
   const cancel=f.admission.cancel('owner','task-session',queued.processed_event_id);await entered.promise;
   const next=f.admission.admit(foreground,'owner-session','skill').then(()=>until(()=>f.runs.has('run-2')));
   let timer:ReturnType<typeof setTimeout>|undefined;
-  const progressed=await Promise.race([next.then(()=>true),new Promise<boolean>(resolve=>{timer=setTimeout(()=>resolve(false),2000);})]);
+  const progressed=await Promise.race([next.then(()=>true),new Promise<boolean>(resolve=>{timer=setTimeout(()=>resolve(false),TEST_HANG_TIMEOUT_MS);})]);
   clearTimeout(timer);release.resolve();await Promise.all([cancel,next]);
   assert.equal(progressed,true,'report delivery must not hold the admission lock');
 });
@@ -93,7 +94,7 @@ test('detached task retains an amendment without broadcasting it to its children
   f.update('run-1',{status:'completed'});await until(()=>!f.admission.find('run-1'));
   const before=(await f.admission.taskTargets('owner','run-1'))[0]!;
   assert.notEqual(live.tree_version,before.tree_version);
-  const restored=f.makeAdmission();t.after(()=>restored.close());
+  const restored=f.makeAdmission();scope(t).defer(()=>restored.close());
   const finished=(await restored.taskTargets('owner','run-1'))[0]!;
   assert.deepEqual([finished.tree_version,finished.children],[before.tree_version,before.children]);
   assert.deepEqual(finished.children.map(child=>child.status),['completed','completed']);
@@ -115,7 +116,7 @@ test('reconciliation retains the exact intent and never replays an uncertain ste
   assert.deepEqual(f.counts(),{creates:1,steers:0});
   assert.equal((await f.admission.amend(followup,'other-conversation','run-1',followup.content.text!,'child-1')).status,'unknown');
   await assert.rejects(f.admission.amend(followup,'conversation','missing-run',followup.content.text!,'child-1'),/TARGET_NOT_RUNNING/);
-  await f.admission.close();const restored=f.makeAdmission();t.after(()=>restored.close());await restored.recover();
+  await f.admission.close();const restored=f.makeAdmission();scope(t).defer(()=>restored.close());await restored.recover();
   assert.equal((await restored.reconcileAmendment('owner','conversation',pending[0]!.amendment_id)).status,'unknown');
   assert.equal((await restored.amend(followup,'conversation','run-1',followup.content.text!,'child-1')).amendment_id,pending[0]!.amendment_id);
   assert.deepEqual(f.counts(),{creates:1,steers:0});
@@ -127,7 +128,7 @@ test('a cancelled parent with unresponsive children never confirms that the tree
   assert.equal((await f.admission.cancel('owner','conversation',original.processed_event_id)).status,'cancel_requested');
   f.update('run-1',{status:'cancelled'});await until(()=>!f.admission.find('run-1'));
   assert.equal((await f.admission.cancel('owner','conversation',original.processed_event_id)).status,'unknown');
-  await f.admission.close();const restored=f.makeAdmission();t.after(()=>restored.close());await restored.recover();
+  await f.admission.close();const restored=f.makeAdmission();scope(t).defer(()=>restored.close());await restored.recover();
   assert.equal((await restored.cancel('owner','conversation',original.processed_event_id)).status,'unknown');
 });
 
@@ -138,7 +139,7 @@ test('recovery retains detached poll and current turn barrier; original completi
   await until(()=>f.admission.find('run-1')?.record.conversation_released===true);
   await f.admission.admit(second,'conversation','skill');await until(()=>!!f.admission.find('run-2'));
   await f.admission.admit(third,'conversation','skill');await f.admission.close();
-  const restored=f.makeAdmission();t.after(()=>restored.close());await restored.recover();
+  const restored=f.makeAdmission();scope(t).defer(()=>restored.close());await restored.recover();
   assert.equal(restored.find('run-1')?.record.conversation_released,true);assert.ok(restored.find('run-2'));
   f.update('run-1',{status:'completed'});await until(()=>!restored.find('run-1'));
   assert.equal(f.counts().creates,2,'old task completion cannot drop the current run barrier');

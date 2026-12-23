@@ -26,7 +26,6 @@ def test_stable_send_policy_is_protected_but_version_and_ordinary_tool_metadata_
 
 
 def test_new_scope_and_identity_implementations_remain_owner_baselines():
-    for path in [release_source.I + 'capability/send-identity.ts', release_source.I + 'capability/send-consent-storage.ts',
-                 release_source.I + 'capability/send-consent-migration.ts', release_source.H + 'send_recipients.py',
-                 'capability/contracts/send-recipient.ts']:
+    for path in [release_source.I + 'capability/send-identity.ts', release_source.I + 'capability/send-consent.ts',
+                 release_source.H + 'send_recipients.py', 'capability/contracts/send-recipient.ts']:
         assert path.startswith(release_source.PROTECTED)

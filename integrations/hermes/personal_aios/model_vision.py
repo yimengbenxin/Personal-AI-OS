@@ -108,12 +108,12 @@ def instrument(client, projection):
         owner = httpx.AsyncClient(trust_env=False)
         try:
             response = await owner.send(gateway, stream=kwargs.get('stream', False))
-            metadata = attempts(response)
+            metadata = await asyncio.to_thread(attempts, response)
             actual = metadata and metadata['selected']
             response.request = request
             if actual:
                 attempt = await asyncio.to_thread(usage._Attempt, request, projection, actual)
-                observed = usage.completed(response, attempt, owner)
+                observed = await usage.acompleted(response, attempt, owner)
                 if not response.is_stream_consumed:
                     owner = None
                 return observed

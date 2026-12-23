@@ -1,3 +1,9 @@
+# AI_NATIVE_SPEC
+# role: infra
+# responsibility: Generate RQ-102 backup plans and validate write-once offsite backup receipts and trusted backup executables.
+# invariants: Enforces absolute, root-or-self-owned non-group/world-writable backup commands and exact plan_digest/schema receipt verification.
+# forbidden: Do not accept unverified receipts, relative/untrusted backup binaries, or mutate accepted backup artifacts.
+# entry_usage: Imported by data_reset_delete.py and data_reset tests to gate destructive reset stages on verified backups.
 """The backup boundary accepts only a verified receipt covering exactly what the product must copy.
 Accepted artifacts are write-once. The same receiver re-verifies them before and after deletion."""
 import json

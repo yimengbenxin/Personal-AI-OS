@@ -4,6 +4,7 @@ from pathlib import Path
 import posixpath
 import re
 import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -53,6 +54,37 @@ def test_skill_readers_receive_referenced_tool_names_and_missing_skill_errors(pr
     assert 'delivery_mode="foreground"' not in package and 'effect=' not in package
 
 
+def test_reused_official_tool_skills_load_dynamically_with_apache_license(profile):
+    handbook = json.loads(read_skill('personal_aios:engineering-handbook'))['content']
+    validator = PRODUCT / 'shared-skills/skill-creator/scripts/quick_validate.py'
+    for name, references in {
+        'skill-creator': ['references/openai_yaml.md'],
+        'cli-creator': ['references/agent-cli-patterns.md'],
+        'mcp-builder': ['reference/mcp_best_practices.md', 'reference/python_mcp_server.md',
+                        'reference/node_mcp_server.md', 'reference/node_mcp_server_v2.md', 'reference/evaluation.md'],
+    }.items():
+        skill = 'personal_aios:' + name
+        assert skill in handbook
+        result = json.loads(read_skill(skill))
+        assert result['success'], result
+        directory = Path(result['skill_dir'])
+        subprocess.run([sys.executable, validator, directory], check=True)
+        assert re.search(r'Apache License\s+Version 2\.0,', (directory / 'LICENSE.txt').read_text())
+        for path in references:
+            loaded = json.loads(read_skill(skill, file_path=path))
+            assert loaded['success'], loaded
+            assert loaded['content'] == (directory / path).read_text()
+    local = json.loads(read_skill('personal_aios:local-tools'))['content']
+    for tool in ('paios_sky_harness', 'mcp__owner_mac__computer_use', 'command -v freefall', 'freefall mcp', 'wechat-mac'):
+        assert f'`{tool}`' in local
+    candidate = profile / 'validated-workshop-skill'
+    candidate.mkdir()
+    (candidate / 'SKILL.md').write_text(
+        '---\nname: validated-workshop-skill\ndescription: Synthetic workshop skill.\n'
+        'adapter_modules: []\nbudget_reason: Synthetic fixture budget.\n---\nBody.\n')
+    subprocess.run([sys.executable, validator, candidate], check=True)
+
+
 def test_model_facing_persona_and_skills_do_not_expose_internal_turn_exit_reason():
     for path in [*PRODUCT.glob('persona/**/*.md'), *PRODUCT.rglob('SKILL.md')]:
         assert 'delegation_waiting' not in path.read_text(), str(path.relative_to(PRODUCT))
@@ -79,6 +111,7 @@ def test_model_facing_undo_instructions_do_not_teach_a_fixed_trigger(monkeypatch
              for path in [*PRODUCT.glob('persona/**/*.md'), *PRODUCT.rglob('SKILL.md')]}
     schemas = {}
     workshop.register(SimpleNamespace(register_tool=lambda name, toolset, schema, fn: schemas.update({name: schema})))
+    assert 'build' not in schemas['skills_hub']['parameters']['properties']['action']['enum']
     texts['skills_hub'] = json.dumps(schemas['skills_hub'], ensure_ascii=False)
     assert not [name for name, text in texts.items() if '改回去' in text]
 

@@ -7,8 +7,8 @@ import FoundationNetworking
 enum WatchTalkHTTP {
     enum Reply: Equatable { case heard(String), working, replied(String), failed(WatchTalkFailure), unrecognized }
     enum WireError: Error { case invalidCredential, invalidAudio, invalidResponse }
-
-    static func request(_ action: WatchTalkState.Request, credential: WatchCredential) throws -> URLRequest {
+    static func request(_ action: WatchTalkState.Request, credential: WatchCredential,
+                        buildCommit: String = Bundle.main.object(forInfoDictionaryKey: "PAIOSBuildCommit") as? String ?? "") throws -> URLRequest {
         guard let base = URL(string: credential.server), base.scheme == "https", base.host != nil,
               base.user == nil, base.password == nil else { throw WireError.invalidCredential }
         var components = URLComponents(url: base, resolvingAgainstBaseURL: false)!
@@ -26,6 +26,9 @@ enum WatchTalkHTTP {
         var request = URLRequest(url: url)
         request.timeoutInterval = 40
         request.setValue("Bearer \(credential.token)", forHTTPHeaderField: "Authorization")
+        if buildCommit.range(of: #"\A[0-9a-f]{40}\z"#, options: .regularExpression) != nil {
+            request.setValue(buildCommit, forHTTPHeaderField: "X-Client-Commit")
+        }
         switch action {
         case .upload(let audio):
             guard audio.scope == credential.scope else { throw WireError.invalidCredential }

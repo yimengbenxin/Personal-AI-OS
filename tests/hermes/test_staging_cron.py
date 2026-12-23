@@ -162,7 +162,8 @@ def test_reminder_update_requires_reasoning_authority_and_keeps_task_admission(m
         register_platform_handler=lambda *args, **kwargs: None)
     token = set_hermes_home_override(tmp_path)
     try:
-        register_cron(ctx, SimpleNamespace(_request=lambda *args: owner))
+        register_cron(ctx, SimpleNamespace(_request=lambda path, body:
+                      {"deleted": False} if path.endswith("schedule-watch-deletion") else owner))
         manage = lambda args: json.loads(handlers[0](args))
         created = manage({"action": "create", "schedule": "in 5m", "reminder_text": "喝水"})
         assert created["success"]
@@ -175,12 +176,24 @@ def test_reminder_update_requires_reasoning_authority_and_keeps_task_admission(m
         rejected = manage(transition)
         assert not rejected["success"] and "Background runs" in rejected["error"]
         assert get_job(job_id) == original
-        owner["allow_reasoning_create"] = True
+        owner.update(allow_reasoning_create=True, platform_reminders=True)
+        for action in ("create", "update"):
+            denied = manage({"action": action, "schedule": "in 5m", "job_id": job_id, "reminder_text": "喝水"})
+            assert not denied["success"] and "paios_reminder" in denied["error"]
         assert manage(transition)["success"]
         task = get_job(job_id)
         assert task["script"] == cron.TASK_SCRIPT and task["no_agent"]
         assert task["prompt"] == transition["prompt"] and task["schedule"]["kind"] == "interval"
         assert cron.job_owner(task)["origin_processed_event_id"] == "d:owner-request"
+        owner.update(platform_scheduled_tasks=True, request_key="request")
+        for handler in handlers[:2]:
+            for build in (False, True):
+                result = json.loads(handler({"action": "create", "schedule": "in 5m", "prompt": "review", "build": build}))
+                assert not result["success"] and "paios_scheduled_task" in result["error"]
+        watch = {"query_tool": "parcel", "query_args": {}, "status_field": "status",
+                 "from_status": "pending", "to_status": "arrived", "message": "Parcel arrived"}
+        created = manage({"action": "create", "schedule": "every 1m", "standing_watch": watch})
+        assert created["success"] and get_job(created["job_id"])["standing_watch"]["definition"] == watch
         # A passive observation cannot edit or manually dispatch a previously authorized job.
         owner.update(allow_owner_mutation=False, allow_reasoning_create=False)
         for action in ["update", "run", "resume", "pause", "remove"]:

@@ -1,3 +1,4 @@
+import {scope, TEST_HANG_TIMEOUT_MS} from './support/harness.ts';
 import {waitForCondition} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -50,9 +51,9 @@ async function fixture(t:test.TestContext,requestApproval=true){
     poll_interval_ms:10,native_idempotency_retention_ms:86400000,policy_version:'test'});
   const runtime=new PersonalAIOSRuntime({storage,archive:new RawArchive(storage,8192),admission,native,output:new OutputAuthority(storage),
     sourceAuthority:authority,skill:'synthetic desktop job',max_read_bytes:8192,notify:async({body})=>{notices.push(body);}});
-  t.after(async()=>{await runtime.close();await rm(root,{recursive:true,force:true});});
+  scope(t).defer(()=>rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{await runtime.close();});
   const phone=await runtime.authenticate('phone'),views:unknown[][]=[];
-  t.after(await runtime.watchVoiceConfirmations(phone,async rows=>{views.push(rows);},error=>assert.fail(String(error))));
+  scope(t).defer(await runtime.watchVoiceConfirmations(phone,async rows=>{views.push(rows);},error=>assert.fail(String(error))));
   return {runtime,admission,native,storage,phone,accepted:accepted.promise,answered:answered.promise,answers,notices,views};
 }
 
@@ -81,7 +82,7 @@ for(const kind of ['scheduled_task','desktop_queue_task'] as const)test(`I18 REV
 });
 
 
-test('an explicit conversation still publishes approval and waits for the owner answer',{timeout:60000},async t=>{
+test('an explicit conversation still publishes approval and waits for the owner answer',{timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
   const f=await fixture(t),session='conversation';
   await f.runtime.submit({schema_version:EVENT_SCHEMA,event_id:'conversation',device_id:'phone',device_type:'phone',
     captured_at:new Date().toISOString(),source:{channel:'background_scheduled'},media_type:'text',mime:'text/plain;charset=utf-8',
@@ -96,7 +97,7 @@ test('an explicit conversation still publishes approval and waits for the owner 
     confirmed_by:'owner',surface:{device_id:'phone',device_type:'phone'}}}]);
 });
 
-test('a scheduled run exposes its watch tool without opening physical execution', {timeout:60000},async t=>{
+test('a scheduled run exposes its watch tool without opening physical execution', {timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
   const f=await fixture(t,false);
   const task=await f.runtime.scheduledTask({principal_id:'owner',device_id:'phone',job_id:'watch',
     occurrence_id:'once',captured_at:new Date().toISOString(),prompt:'Check the watch',skills:[]});
@@ -116,7 +117,7 @@ test('a scheduled run exposes its watch tool without opening physical execution'
   assert.equal(await f.admission.invocation(continuation),'cron');
 });
 
-for(const explicit of [false,true])test(`I17 REVIEW: ${explicit?'explicit request carries acknowledged grants':'unattributed observation carries only the gated desktop catalog'} through runtime admission`,{timeout:60000},async t=>{
+for(const explicit of [false,true])test(`I17 REVIEW: ${explicit?'explicit request carries acknowledged grants':'unattributed observation carries only the gated desktop catalog'} through runtime admission`,{timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
   const f=await fixture(t,false);
   const result=await f.runtime.submit({schema_version:EVENT_SCHEMA,event_id:'scope-observation',device_id:'phone',device_type:'phone',
     captured_at:new Date().toISOString(),source:{channel:'background_scheduled'},media_type:'text',mime:'text/plain;charset=utf-8',

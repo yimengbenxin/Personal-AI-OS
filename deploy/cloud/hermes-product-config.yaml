@@ -31,9 +31,6 @@ platform_toolsets:
   api_server_background: *conversation_toolsets
 # Kanban is the dev backlog: 依米 files what she cannot fix yet; humans read it with `hermes kanban`.
 # No dispatcher until the self-evolve workers exist (run_api.py starts none; this pins it for a full gateway).
-tools:
-  tool_search:
-    enabled: 'off'
 kanban:
   dispatch_in_gateway: false
 compression:
@@ -62,7 +59,6 @@ platforms:
 skills:
   inline_shell: false
   create_dir: ''
-  guard_agent_created: true
 security:
   allow_private_urls: false
 network:

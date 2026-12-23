@@ -35,27 +35,6 @@ def test_configured_thinking_reaches_every_sdk_request(profile, effort):
 
 
 @pytest.mark.asyncio
-async def test_front_search_calls_configured_native_tool_without_model(monkeypatch):
-    import tools.web_tools
-    source = Path(__file__).parents[2] / 'integrations/hermes/personal_aios/run_api.py'
-    spec = importlib.util.spec_from_file_location('isolated_front_search', source)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    result = {'success': True, 'data': {'web': [{'title': 'fixture', 'url': 'https://example.test', 'description': 'public'}]}}
-    calls = []
-    def search(query):
-        calls.append(query)
-        return json.dumps(result)
-    monkeypatch.setattr(tools.web_tools, 'web_search_tool', search)
-    assert await module.search_front_web('public question') == result
-    assert calls == ['public question']
-    monkeypatch.setattr(tools.web_tools, 'web_search_tool', lambda query: '{"success":false,"error":"missing provider"}')
-    from aiohttp import web
-    with pytest.raises(web.HTTPBadGateway):
-        await module.search_front_web('public question')
-
-
-@pytest.mark.asyncio
 async def test_api_server_binds_tool_metrics_and_forwards_real_native_events(capsys):
     import ast
     import asyncio

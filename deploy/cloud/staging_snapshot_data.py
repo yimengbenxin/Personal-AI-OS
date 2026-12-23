@@ -1,3 +1,9 @@
+# AI_NATIVE_SPEC
+# role: infra
+# responsibility: Copy frozen production store data for staging restore drills while filtering deployment secrets and verifying SQLite integrity.
+# invariants: Treats production sources as read-only, blocks staging-private credential/token/model-settings paths via staging_private_path, and checks SQLite PRAGMA quick_check.
+# forbidden: Do not copy .env, auth/key files, model-settings, or live executable plugin secrets across environments into staging.
+# entry_usage: Imported by migrate.py and staging snapshot pipelines to sanitize and inspect copied production data.
 """Frozen-store copy and restore-drill evidence. Production sources are read-only."""
 import json
 import os

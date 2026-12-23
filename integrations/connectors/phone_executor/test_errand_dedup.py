@@ -39,7 +39,7 @@ class TerminalDedup(unittest.IsolatedAsyncioTestCase):
 
     async def dispatch(self):
         with mock.patch.object(server, "_start") as start:
-            result = await server.phone_task(self.record["task"], app="千问", ride_ok=True, principal_id="owner", effect={"kind": "external", "task_type": "purchase_errand", "requested": True})
+            result = await server.phone_task(self.record["task"], app="千问", ride_ok=True, principal_id="owner", task_type="purchase_errand")
         start.assert_not_called()
         return result
 
@@ -50,9 +50,7 @@ class TerminalDedup(unittest.IsolatedAsyncioTestCase):
             return {"success": False, "answer": "failed once"}
         async def dispatch(job_id, goal=None, task_type="read"):
             return await server.phone_task(goal or self.record["task"], app="千问", principal_id="owner",
-                                           job_id=job_id, repeat=True,
-                                           effect={"kind": "read" if task_type == "read" else "external",
-                                                   "task_type": task_type, "requested": True})
+                                           job_id=job_id, repeat=True, task_type=task_type)
         with mock.patch.object(server, "_errand_task", fake), mock.patch.object(server, "_start", wraps=server._start) as start:
             first, replay = await asyncio.gather(dispatch(self.job), dispatch(self.job))
             self.assertEqual((first["status"], replay["status"]), ("started", "already_running"))
@@ -107,7 +105,7 @@ class TerminalDedup(unittest.IsolatedAsyncioTestCase):
 
                 async def send(job_id):
                     return await server.phone_task(goal, app="千问", principal_id="owner", job_id=job_id,
-                        repeat=True, effect={"kind": "external", "task_type": "purchase_errand", "requested": True})
+                        repeat=True, task_type="purchase_errand")
 
                 with mock.patch.object(server, "PHONE_PROVIDER", "mac-resident"), \
                      mock.patch.object(server, "_online", side_effect=online), \
@@ -136,8 +134,7 @@ class TerminalDedup(unittest.IsolatedAsyncioTestCase):
                     return {'success': True, 'answer': 'fake action finished'}
                 async def send():
                     return await server.phone_task(goal, app='千问', principal_id='owner',
-                        job_id=jid, repeat=True, effect={'kind': 'external',
-                        'task_type': 'purchase_errand', 'requested': True})
+                        job_id=jid, repeat=True, task_type='purchase_errand')
                 with mock.patch.object(server, '_errand_task', side_effect=action) as work, \
                      mock.patch.object(server, '_start', wraps=server._start) as start:
                     first, second = await send(), await send()
@@ -162,7 +159,7 @@ class TerminalDedup(unittest.IsolatedAsyncioTestCase):
                     server._recover_interrupted()
                 with mock.patch.object(server, '_start') as start, mock.patch.object(server, '_online') as online:
                     result = await server.phone_task(goal, app='千问', principal_id='owner', repeat=True,
-                        effect={'kind': 'external', 'task_type': 'purchase_errand', 'requested': True})
+                        task_type='purchase_errand')
                 self.assertEqual((result['status'], result['original_job_id']), ('reconciliation_required', jid))
                 self.assertEqual(result['backend']['provider'], 'mac-resident')
                 start.assert_not_called()
@@ -184,8 +181,7 @@ class TerminalDedup(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(marker.exists())
                 async def dispatch():
                     return await server.phone_task(goal, app='千问', principal_id='owner',
-                        job_id=new, repeat=True, effect={'kind': 'read',
-                        'task_type': 'read_app', 'requested': True})
+                        job_id=new, repeat=True, task_type='read_app')
                 with mock.patch.object(server, '_start') as start, \
                      mock.patch.object(server, '_errand_task', new_callable=mock.AsyncMock) as action:
                     blocked = await dispatch()
@@ -211,7 +207,6 @@ class TerminalDedup(unittest.IsolatedAsyncioTestCase):
 
     async def test_pre_agent_login_failure_can_retry_after_login_without_waiving_unknown_agent_effects(self):
         goal, next_id = "打开千问提交预约", "job-444444444444"
-        effect = {"kind": "external", "task_type": "purchase_errand", "requested": True}
 
         @contextlib.asynccontextmanager
         async def phone(*_, **__):
@@ -225,7 +220,7 @@ class TerminalDedup(unittest.IsolatedAsyncioTestCase):
             yield None
 
         async def dispatch(jid):
-            return await server.phone_task(goal, app="千问", principal_id="owner", job_id=jid, effect=effect)
+            return await server.phone_task(goal, app="千问", principal_id="owner", job_id=jid, task_type="purchase_errand")
 
         logged_out = ET.fromstring('<hierarchy><node package="com.aliyun.tongyi" text="登录/注册"/></hierarchy>')
         logged_in = ET.fromstring("<hierarchy/>")
@@ -266,7 +261,7 @@ class TerminalDedup(unittest.IsolatedAsyncioTestCase):
         self.terminal()
         with mock.patch.object(server, "_start") as start:
             result = await server.phone_task(self.record["task"], app="千问", principal_id="owner", repeat=True,
-                effect={"kind": "external", "task_type": "purchase_errand", "requested": True})
+                task_type="purchase_errand")
         self.assertEqual((result["status"], result["original_job_id"]), ("reconciliation_required", self.job))
         start.assert_not_called()
 
@@ -285,7 +280,7 @@ class TerminalDedup(unittest.IsolatedAsyncioTestCase):
                 self.terminal()
                 with mock.patch.object(server, "_start") as start, mock.patch.object(server, "_online") as online:
                     result = await server.phone_task(self.record["task"], app="千问", principal_id="owner", repeat=True,
-                        effect={"kind": "external", "task_type": "purchase_errand", "requested": True})
+                        task_type="purchase_errand")
                 self.assertEqual((result["status"], result["original_job_id"]), ("reconciliation_required", self.job))
                 self.assertEqual(result["backend"]["provider"], "mac-resident")
                 start.assert_not_called()
@@ -309,7 +304,7 @@ class TerminalDedup(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(server._same_errand(self.record["task"], "千问", "owner"))
         with mock.patch.object(server, "_start") as start:
             result = await server.phone_task(self.record["task"], app="千问", ride_ok=True, principal_id="owner",
-                job_id=self.job, repeat=True, effect={"kind": "external", "task_type": "purchase_errand", "requested": True})
+                job_id=self.job, repeat=True, task_type="purchase_errand")
         self.assertEqual((result["status"], result["job_id"]), ("duplicate", self.job))
         start.assert_not_called()
 
@@ -406,12 +401,12 @@ class TerminalDedup(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await self.dispatch())["status"], "retryable")
                 for principal, goal in (("other-owner", self.record["task"]), ("owner", "查明天天气")):
                     with mock.patch.object(server, "_start") as start:
-                        result = await server.phone_task(goal, app="千问", principal_id=principal, effect={"kind": "external", "task_type": "purchase_errand", "requested": True})
+                        result = await server.phone_task(goal, app="千问", principal_id=principal, task_type="purchase_errand")
                     self.assertEqual(result["status"], "started")
                     start.assert_called_once()
                 if record.get("app") in server.APPS:
                     with mock.patch.object(server, "_start") as start:
-                        result = await server.phone_task(self.record["task"], app="高德", principal_id="owner", effect={"kind": "external", "task_type": "purchase_errand", "requested": True})
+                        result = await server.phone_task(self.record["task"], app="高德", principal_id="owner", task_type="purchase_errand")
                     self.assertEqual(result["status"], "started")
                     start.assert_called_once()
                 path.unlink()
@@ -428,7 +423,7 @@ class TerminalDedup(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(Path, "open", opening), mock.patch.object(server.logging, "error") as alert:
             for principal in ("owner", "other-owner", "owner"):
                 with mock.patch.object(server, "_start") as start:
-                    result = await server.phone_task("另一个任务", app="千问", principal_id=principal, effect={"kind": "external", "task_type": "purchase_errand", "requested": True})
+                    result = await server.phone_task("另一个任务", app="千问", principal_id=principal, task_type="purchase_errand")
                 self.assertEqual(result["status"], "retryable")
                 start.assert_not_called()
             alert.assert_called_once()
@@ -436,7 +431,7 @@ class TerminalDedup(unittest.IsolatedAsyncioTestCase):
             old = server.time.time() - server.RECENT_S - 1
             os.utime(path, (old, old))
             with mock.patch.object(server, "_start") as start:
-                result = await server.phone_task("另一个任务", app="千问", principal_id="owner", effect={"kind": "external", "task_type": "purchase_errand", "requested": True})
+                result = await server.phone_task("另一个任务", app="千问", principal_id="owner", task_type="purchase_errand")
             self.assertEqual(result["status"], "retryable")
             start.assert_not_called()
             alert.assert_called_once()

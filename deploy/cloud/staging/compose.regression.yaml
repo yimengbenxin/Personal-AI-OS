@@ -18,4 +18,5 @@ services:
       - ${PAIOS_STAGING_REGRESSION_SOURCE:?}/regression-init.py:/etc/cont-init.d/04-staging-regression:ro
       - ${PAIOS_STAGING_REGRESSION_SOURCE:?}/../../../integrations/hermes/personal_aios/watch.py:/opt/paios/integrations/hermes/personal_aios/watch.py:ro
       - ${PAIOS_STAGING_REGRESSION_PRIVATE:?}:/stage-private
+      - ${PAIOS_STAGING_REGRESSION_SOURCE:?}/../../../01-product-half-finished/backend/services/personal-aios-integration/src:/opt/paios/01-product-half-finished/backend/services/personal-aios-integration/src:ro
       - owner-data-staging:/stage-owner:ro

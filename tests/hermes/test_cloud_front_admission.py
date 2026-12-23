@@ -16,7 +16,7 @@ class CloudFrontAdmissionTests(unittest.TestCase):
     def render(self, root):
         cloud = root / "deploy/cloud"
         cloud.mkdir(parents=True)
-        for name in ("prepare-build.py", "staging_config.py", "cloud.json", "front.conf.in", "paios_roaming_guard.js.in", "paios-staging-snapshot.timer"):
+        for name in ("prepare-build.py", "release_migrations.py", "staging_config.py", "cloud.json", "front.conf.in", "paios_roaming_guard.js.in", "paios-staging-snapshot.timer"):
             shutil.copyfile(CLOUD / name, cloud / name)
         env = dict(os.environ, PAIOS_PUBLIC_API_URL="https://front.example.invalid:9443",
                    PAIOS_LEGACY_PUBLIC_API_URLS="https://legacy.example.invalid",
@@ -42,6 +42,7 @@ class CloudFrontAdmissionTests(unittest.TestCase):
                     # A location-level limit would replace both inherited limits.
                     self.assertNotRegex(locations, r"\blimit_conn\s+")
                     self.assertIn("proxy_set_header Authorization $http_authorization;", inherited)
+                    self.assertIn("proxy_set_header X-Client-Commit $http_x_client_commit;", inherited)
                     self.assertIn("client_max_body_size 1000000;", locations)
                     self.assertIn("client_max_body_size 5242880;", locations)
                     self.assertIn("client_body_buffer_size 1000000;", locations)

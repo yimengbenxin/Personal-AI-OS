@@ -8,6 +8,9 @@
         "capability.hosts.python",
         "capability.packages.meeting-assistant.server.server"
       ],
+      "env": {
+        "PAIOS_INTEGRATION_PORT": "${PAIOS_INTEGRATION_PORT}"
+      },
       "type": "stdio"
     }
   }

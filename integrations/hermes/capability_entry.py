@@ -1,4 +1,8 @@
-"""Hermes binding for the neutral capability entry; existing owners retain authority."""
+# role: adapter
+# responsibility: Hermes binding for the neutral capability entry; existing owners retain authority.
+# invariants: PUBLIC_IDS identity keys, lazy scoped yimi_call_context lookup, and gateway paths stay unchanged.
+# forbidden: Local policy decisions, caching authority, or binding stale ContextVar across scoped reloads.
+# entry_usage: Instantiate HermesCapabilityEntry(provider) and call identity(), context(), or report().
 from capability.sdk.python.entry import CapabilityEntry
 
 PUBLIC_IDS = ('session_id', 'task_id', 'turn_id', 'tool_call_id', 'api_request_id')
@@ -21,5 +25,4 @@ class HermesCapabilityEntry(CapabilityEntry):
         return self.provider._gateway_request('tool-context', {key: call.get(key) for key in PUBLIC_IDS})
 
     def report(self, source, receipt, call=None):
-        return self.provider._gateway_request('source-receipt',
-            {**self._transport_call(call), 'source': source, 'receipt': receipt})
+        return self.provider._gateway_request('source-receipt', {**self._transport_call(call), 'source': source, 'receipt': receipt})

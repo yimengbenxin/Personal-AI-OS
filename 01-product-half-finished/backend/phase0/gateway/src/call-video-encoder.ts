@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: core
+ * responsibility: Encode camera tracks into bounded archive segments using FFmpeg.
+ * invariants: Frame and queue byte limits constrain capture and empty segments fail.
+ * forbidden: Do not submit empty video as archive evidence.
+ * entry_usage: Use boundedCameraReader and one createCallVideoEncoder(trackId, archive) per track, await write(event, receivedAt), then finish().
+ */
 import {createCameraTransforms} from './call-camera-transform.ts';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';

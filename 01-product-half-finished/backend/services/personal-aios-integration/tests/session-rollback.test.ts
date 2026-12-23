@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {promises as fs} from 'node:fs';
@@ -17,7 +18,7 @@ const chunk=(seq:number):TrackChunk=>({track_id:'mic',stream_epoch:'audio',seq,m
   source_range:{kind:'interval',timebase_id:'samples',stream_epoch:'audio',start_ms:seq*100,end_ms:(seq+1)*100}});
 async function fixture(t:test.TestContext){
   const root=await fs.mkdtemp(join(tmpdir(),'paios-rollback-')),storage=new PosixStorage(root,{layout:'files'}),archive=new StreamArchive(storage,budget);
-  t.after(async()=>{await storage.close();await fs.rm(root,{recursive:true,force:true});});
+  scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{await storage.close();});
   const payloads=[Buffer.alloc(3200,1),Buffer.alloc(3200,2)],receipts=[];
   receipts.push(await archive.append(raw(payloads[0]!),trusted,at,chunk(0)));
   const visual=Buffer.from([4,8,12,16]),video:TrackChunk={track_id:'camera',stream_epoch:'visual',seq:0,modality:'visual',
@@ -47,7 +48,7 @@ test('rollback restores every pinned revision for a loose-only pre-fold reader a
   const result=await restoreSessionLayout(f.root,{apply:true,gatewayStopped:true});assert.equal(result.already_present,1);
   assert.equal(result.restored_files,result.files-result.already_present);assert.ok(result.restored_bytes>6400);
   const physical=new PosixStorage(f.root,{layout:'files'});
-  t.after(()=>physical.close());
+  scope(t).defer(()=>physical.close());
   const loose:StoragePort={read:(namespace,key)=>physical.readHot(namespace,key),publish:(namespace,key,bytes)=>physical.publish(namespace,key,bytes),
     list:namespace=>physical.listHot(namespace),removePending:key=>physical.removePending(key)};
   const oldReader=new StreamArchive(loose,budget);
@@ -80,7 +81,7 @@ test('rollback cannot report complete when a retained visual original is absent'
 });
 test('rollback requires the consolidated payload even for a singleton with no range mappings',async t=>{
   const root=await fs.mkdtemp(join(tmpdir(),'paios-singleton-rollback-')),storage=new PosixStorage(root,{layout:'files'}),archive=new StreamArchive(storage,budget);
-  t.after(async()=>{await storage.close();await fs.rm(root,{recursive:true,force:true});});
+  scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{await storage.close();});
   const receipt=await archive.append(raw(Buffer.alloc(3200,7)),trusted,at,chunk(0));
   const final=await finalizeSession(storage,archive,receipt.event.raw_ref,'fixture_end');await storage.close();assert.ok(final);
   assert.equal(final.objects.length,0);await fs.unlink(join(root,'objects',final.object_hash));

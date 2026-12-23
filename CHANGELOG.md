@@ -1,3 +1,17 @@
+# Personal-AI-OS 0.1.8
+
+这一版统一了实时全双工语音通话管线，整理了后台任务与提醒的持久存储，并完善了桌面、手机、手表与眼镜四端在日常使用中的衔接。
+
+实时通话方面，Qwen 与 GPT Live 接入同一套全双工通话流程，补强了语音降噪与抗干扰处理，并优化了通话期间打断与后台结果追加的衔接；未核实说话人仍受权限隔离，不会触发私人数据读取或外部操作。
+
+动作确认收口为单一入口门禁：仅首次给某人发消息、每笔付款和明确叫车意图进入入口确认，过门后不再重复弹窗，执行现场仍保留收件人与付款金额核对。微信原生发送升级为优先按窗口辅助元素定位并隔离附件目录，兼容新版微信 4.0 桌面端。米家能力包修复了 30 天凭证静默续期与接口出站白名单问题。
+
+服务端将运行绑定、终态、取消意图与冷数据统一收敛进 SQLite 工作记录表与只读快照入口，同时完善了定时提醒持久化与投递重试队列、原生工坊隔离执行以及单机受管发布形态。桌面端支持持续图形界面操作路由与 ACP 代理会话，Mac 端修复了菜单栏无窗启动、退出清理与二维码渲染；iPhone 与手表同步了骑行状态和高德地图拉起导航，眼镜端修复了权限与音频缓冲稳定性问题。
+
+许可协议方面，自 2026 年 12 月 20 日许可更新起，项目维护者有权重新授权的自有内容采用自定义许可 **AGPL 3.0-NoClaude-NOTICE（修订 3.0）**（详见 `LICENSE` 与 `NOTICE`）；旧版 Apache-2.0 授权、已有外部贡献及米家 MCP（GPL-3.0-or-later）等单独标注的组件继续沿用原有许可。升级前请保留时间线与数据库备份，并协调更新服务端与各客户端。
+
+Personal AI OS 0.1.8 unifies the real-time full-duplex voice call pipeline across Qwen and GPT Live with improved speech denoising, cleaner barge-in handling, and in-call background reply merging while keeping unverified speakers isolated. Outward action approval consolidates around a single entry gate (first send per recipient, every payment, and explicit ride intent) while preserving on-screen recipient and payment-amount verification. Native WeChat sending adopts AX-first window matching and isolated attachment staging for WeChat 4.0 desktop, and the Mi Home package fixes 30-day `passToken` silent renewal and API egress. On the server side, run bindings, terminal outcomes, cancellation intents, and cold payloads are unified under SQLite `work_records` with a shared read-only snapshot authority, alongside persistent reminders, delivery outbox retries, native workshop isolation, and single-host managed release parity. Client updates add continuous Mac GUI routing and ACP harness support, Mac menu-bar/QR fixes, Apple Watch ride status synchronization with AMap handoff from iPhone, and glasses stability and audio-buffer fixes. Project-owned portions covered by the maintainer license update now use the custom **AGPL 3.0-NoClaude-NOTICE (revision 3.0)** license (non-retroactive; prior Apache-2.0 grants, pre-existing external contributions, and separately licensed components such as the GPL-3.0-or-later Mi Home MCP service retain their original terms — see `LICENSE` and `NOTICE`). Keep a backup before upgrading and update the server and clients together.
+
 # Personal-AI-OS 0.1.7
 
 这一版里，打断依米说话后，已经取消的语音不会接着播。语音线路重连会保留这通电话。实时通话使用 Qwen 语音模型，长回答按顺序分段朗读。通话和语音付款的声纹按所用麦克风判断，没核实的声音只能进入受限通话。

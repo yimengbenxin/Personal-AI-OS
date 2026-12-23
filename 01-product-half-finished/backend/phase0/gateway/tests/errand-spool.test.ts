@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PosixStorage } from '../../../services/personal-aios-integration/src/storage.ts';
 import { ActivityJournal } from '../../../services/personal-aios-integration/src/activity-journal.ts';
-import { ContractError, DeliveryStageError, digest, utc } from '../../../services/personal-aios-integration/src/contracts.ts';
+import { ContractError, DeliveryStageError, utc } from '../../../services/personal-aios-integration/src/contracts.ts';
 import { createErrandSpool, errandNotice, parseErrandResult, type ErrandProgress, type ErrandResult } from '../src/errand-spool.ts';
 import { Ajv } from 'ajv';
 import { succeeded } from '../../../../../capability/sdk/ts/receipt.ts';
@@ -123,59 +123,58 @@ test('historical delivered records are validated without replay and unknown iden
   assert.deepEqual(calls,[]);assert.equal(errors.length,1);
 });
 
-test('historical principal recovery uses only exact protected job bindings and preserves the original bytes',async t=>{
+test('historical principal recovery uses the supplied work records and preserves the original bytes',async t=>{
   const dir=await mkdtemp(join(tmpdir(),'errand-recover-'));t.after(()=>rm(dir,{recursive:true,force:true}));
   const storage=new PosixStorage(join(dir,'protected'));t.after(()=>storage.close());
   const binding={job_id:'job-333333333333',principal_id:'historical-owner',origin_processed_event_id:'pe-history'};
-  await storage.publish('errand-origins',digest({principal_id:binding.principal_id,job_id:binding.job_id}),Buffer.from(JSON.stringify(binding)));
+  const journal=new ActivityJournal({directory:join(storage.root,'activity-journal'),storage});t.after(()=>journal.close());
+  journal.work.bind(binding);
   const {principal_id,...raw}=result(binding.job_id),bytes=JSON.stringify(raw,null,2),path=join(dir,`${raw.job_id}.delivered.json`);
   await writeFile(path,bytes);
-  const spool=createErrandSpool(dir,e=>{throw e;},{originStorage:storage,deliver:async()=>{throw Error('must not replay');}});
+  const spool=createErrandSpool(dir,e=>{throw e;},{work:journal.work,deliver:async()=>{throw Error('must not replay');}});
   t.after(()=>spool.close());await spool.sweep();
   const recovered=parseErrandResult(JSON.parse(await readFile(path,'utf8')));
   assert.equal(recovered.principal_id,binding.principal_id);
   assert.equal(await readFile(`${path}.principal-recovery`,'utf8'),bytes);
 });
 
-test('historical principal recovery reads the persisted work record after legacy bindings disappear',async t=>{
+test('historical principal recovery reads a persisted work record after the journal reopens',async t=>{
   const dir=await mkdtemp(join(tmpdir(),'errand-record-recover-'));t.after(()=>rm(dir,{recursive:true,force:true}));
   const storage=new PosixStorage(join(dir,'protected'));t.after(()=>storage.close());
-  const job=result('job-777777777777'),key=digest({principal_id:job.principal_id,job_id:job.job_id});
-  await storage.publish('errand-origins',key,Buffer.from(JSON.stringify({principal_id:job.principal_id,job_id:job.job_id,origin_processed_event_id:'pe-history'})));
-  for(let imports=0;imports<3;imports++){
-    const journal=new ActivityJournal({directory:join(storage.root,'activity-journal'),storage});
-    await journal.initialize();journal.close();
-  }
-  await storage.removeOriginals!([{namespace:'errand-origins',key}]);
+  const job=result('job-777777777777'),directory=join(storage.root,'activity-journal');
+  const original=new ActivityJournal({directory,storage});
+  original.work.bind({principal_id:job.principal_id,job_id:job.job_id,origin_processed_event_id:'pe-history'});original.close();
+  const journal=new ActivityJournal({directory,storage});t.after(()=>journal.close());await journal.initialize();
   const {principal_id,...unowned}=job,path=join(dir,`${job.job_id}.done.json`);
   await writeFile(path,JSON.stringify(unowned));const delivered:ErrandResult[]=[];
-  const spool=createErrandSpool(dir,error=>{throw error;},{originStorage:storage,deliver:async result=>{delivered.push(result);return true;}});
+  const spool=createErrandSpool(dir,error=>{throw error;},{work:journal.work,deliver:async result=>{delivered.push(result);return true;}});
   t.after(()=>spool.close());await spool.sweep();await spool.sweep();
   assert.deepEqual(delivered,[job]);assert.equal(JSON.parse(await readFile(join(dir,`${job.job_id}.delivered.json`),'utf8')).principal_id,principal_id);
 });
 
-test('a mismatched protected binding key cannot assign a historical result to an owner',async t=>{
+test('an unrelated work record cannot assign a historical result to an owner',async t=>{
   const dir=await mkdtemp(join(tmpdir(),'errand-binding-invalid-'));t.after(()=>rm(dir,{recursive:true,force:true}));
   const storage=new PosixStorage(join(dir,'protected'));t.after(()=>storage.close());
   const {principal_id,...raw}=result('job-888888888888'),bytes=JSON.stringify(raw),path=join(dir,`${raw.job_id}.done.json`);
-  await storage.publish('errand-origins',digest({principal_id:'another-owner',job_id:raw.job_id}),
-    Buffer.from(JSON.stringify({principal_id,job_id:raw.job_id,origin_processed_event_id:'pe-history'})));
+  const journal=new ActivityJournal({directory:join(storage.root,'activity-journal'),storage});t.after(()=>journal.close());
+  journal.work.bind({principal_id,job_id:'job-999999999999',origin_processed_event_id:'pe-history'});
   await writeFile(path,bytes);const errors:unknown[]=[],seen:ErrandResult[]=[];
-  const spool=createErrandSpool(dir,error=>errors.push(error),{originStorage:storage,deliver:async result=>{seen.push(result);return true;}});
+  const spool=createErrandSpool(dir,error=>errors.push(error),{work:journal.work,deliver:async result=>{seen.push(result);return true;}});
   t.after(()=>spool.close());await spool.sweep();
-  assert.deepEqual(seen,[]);assert.equal(await readFile(path,'utf8'),bytes);assert.equal(errors.length,1);
+  assert.deepEqual(seen,[]);assert.equal(await readFile(join(dir,`${raw.job_id}.invalid.json`),'utf8'),bytes);assert.equal(errors.length,1);
 });
 
 test('trusted historical recovery preserves the failed delivery and reports it once without executor replay',async t=>{
   const dir=await mkdtemp(join(tmpdir(),'errand-recovered-failure-'));t.after(()=>rm(dir,{recursive:true,force:true}));
   const storage=new PosixStorage(join(dir,'protected'));t.after(()=>storage.close());
   const binding={job_id:'job-666666666666',principal_id:'historical-owner',origin_processed_event_id:'pe-history'};
-  await storage.publish('errand-origins',digest({principal_id:binding.principal_id,job_id:binding.job_id}),Buffer.from(JSON.stringify(binding)));
+  const journal=new ActivityJournal({directory:join(storage.root,'activity-journal'),storage});t.after(()=>journal.close());
+  journal.work.bind(binding);
   const {principal_id,...unowned}=result(binding.job_id),delivery_failure={error_code:'FORMAL_TEXT_OUTPUT_INVALID',failed_at:unowned.finished_at};
   const bytes=JSON.stringify({...unowned,delivery_failure},null,2),path=join(dir,`${binding.job_id}.delivery-failed.json`);
   await writeFile(path,bytes);
   const failures:unknown[]=[],notices:unknown[]=[];
-  const spool=createErrandSpool(dir,error=>{throw error;},{originStorage:storage,
+  const spool=createErrandSpool(dir,error=>{throw error;},{work:journal.work,
     deliver:async()=>{assert.fail('failed deliveries must never replay');},
     failed:async(...args)=>{failures.push(args);return true;},notify:async notice=>{notices.push(notice);}});
   t.after(()=>spool.close());await spool.start();await spool.sweep();await spool.sweep();
@@ -190,20 +189,21 @@ test('conflicting protected job owners remain unknown and protected storage fail
   const dir=await mkdtemp(join(tmpdir(),'errand-ambiguous-'));t.after(()=>rm(dir,{recursive:true,force:true}));
   const storage=new PosixStorage(join(dir,'protected'));t.after(()=>storage.close());
   const {principal_id,...raw}=result('job-444444444444'),path=join(dir,`${raw.job_id}.delivered.json`),bytes=JSON.stringify(raw);
+  const journal=new ActivityJournal({directory:join(storage.root,'activity-journal'),storage});t.after(()=>journal.close());
   for(const principal_id of ['owner-one','owner-two']){
     const binding={job_id:raw.job_id,principal_id,origin_processed_event_id:'pe-history'};
-    await storage.publish('errand-origins',digest({principal_id,job_id:raw.job_id}),Buffer.from(JSON.stringify(binding)));
+    journal.work.bind(binding);
   }
   const valid=result('job-555555555555'),delivered:string[]=[];
   await writeFile(join(dir,`${valid.job_id}.done.json`),JSON.stringify(valid));
   await writeFile(path,bytes);const errors:unknown[]=[];
-  const listing=t.mock.method(storage,'list',async()=>{throw Error('storage offline');});
+  const lookup=t.mock.method(journal.work,'principals',()=>{throw Error('work records offline');});
   const broken=createErrandSpool(dir,e=>errors.push(e),{
-    originStorage:storage,
+    work:journal.work,
     deliver:async result=>{delivered.push(result.job_id);return true;}});
-  await broken.sweep();await broken.close();listing.mock.restore();assert.equal(await readFile(path,'utf8'),bytes);
+  await broken.sweep();await broken.close();lookup.mock.restore();assert.equal(await readFile(path,'utf8'),bytes);
   assert.deepEqual(delivered,[valid.job_id]);
-  const spool=createErrandSpool(dir,e=>errors.push(e),{originStorage:storage});t.after(()=>spool.close());await spool.sweep();
+  const spool=createErrandSpool(dir,e=>errors.push(e),{work:journal.work});t.after(()=>spool.close());await spool.sweep();
   assert.equal(await readFile(join(dir,`${raw.job_id}.invalid.json`),'utf8'),bytes);assert.equal(errors.length,2);
 });
 

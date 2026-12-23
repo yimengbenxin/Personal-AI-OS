@@ -151,8 +151,8 @@ test('provisioning ignores legacy voice routes; authority-owned Qwen routes foll
 
     t.mock.method(globalThis,'fetch',async(url:unknown,init:RequestInit)=>{
       assert.equal(url,'http://127.0.0.1:18897/api/model-settings/activate');
-      const body=JSON.parse(String(init.body));assert.equal(body.revision,2);
-      return Response.json({status:'effective',revision:2});
+      const body=JSON.parse(String(init.body));assert.equal(body.revision,owner.read().groups.brain.desired);
+      return Response.json({status:'effective',revision:body.revision});
     });
     assert.equal((await owner.activateIdle('brain',true)).effective,2);
     const nextFront=dashScopeVoiceConfiguration(owner,'voice.frontend',{instructions:'synthetic approved policy'});
@@ -170,6 +170,18 @@ test('provisioning ignores legacy voice routes; authority-owned Qwen routes foll
     assert.equal(secondSocket.headers.Authorization,`Bearer ${keyFor({id:'tts-v2',credential_ref:'tts-key-v2'})}`);
     assert.deepEqual(secondSocket.sent[0]!.payload,{task_group:'audio',task:'tts',function:'SpeechSynthesizer',
       model:'qwen-audio-3.0-tts-plus',parameters:{text_type:'PlainText',voice:'Cherry',format:'pcm',sample_rate:22050},input:{}});
+    const live=owner.draft(actor,{expected_revision:2,providers:[{id:'live-fixture',display_name:'Live fixture',wire_protocol:'openai_live',
+      base_url:'https://live.synthetic.invalid/v1',credential_ref:'tts-key-v2'}],roles:[
+      {...protocol(2)[1]!,disabled:true} as typeof snapshot.roles[number],
+      {id:'call.voice',profile:'owner',provider_ref:'live-fixture',model_id:'gpt-live-1',parameters:{voice:'marin'},ordered_fallbacks:[],activation_boundary:'brain_idle'}]});
+    owner.commitDraft(actor,live.draft_id,'select-live-without-qwen');await owner.activateIdle('brain',true);
+    await provision.release();provision=await provisionCentralResources(config);
+    const selected=provision.resources.voice as import('../src/voice/qwen-resources.mjs').QwenVoiceResources;
+    const liveFront=selected.createFront({instructions:'Fixture.',onEvent:()=>{}});
+    assert.deepEqual(liveFront.soundVoice,{model:'gpt-live-1',voice:'marin'});liveFront.close();
+    assert.equal(selected.frontVision,false);
+    assert.equal(authorityTtsSelection(provision.resources.model_settings!.authority!,'Fixture.',undefined,true).synthesis.voice,'Cherry',
+      'Live call readouts use reply.tts voice when Qwen is disabled');
     await provision.release();provision=undefined;writeFileSync(model.path,Buffer.from([9,0]));
     await assert.rejects(provisionCentralResources(config),/SPEECH_MODEL_PIN_MISMATCH/);
   }finally{

@@ -63,24 +63,33 @@ def register(ctx, provider):
         from .call_context import tool_context
         from cron.jobs import list_jobs
         from .cron import job_owner
-        # Its own call id, as dispatch_nested_tool: the outer call's identity is held for this tool's name (409 otherwise).
-        context = tool_context(provider, {**current_call(), 'tool_call_id': uuid4().hex})['context']
+        # Each nested tool needs a distinct execution identity.
+        call = current_call()
+        context = tool_context(provider, {**call, 'tool_call_id': uuid4().hex})['context']
         owner = provider._request("/internal/hermes/schedule-context", {"context": context})
         if owner.get("allow_owner_mutation") is not True:
             raise ValueError("SELF_OWNER_REQUEST_REQUIRED")
-        # Admission owns cross-continuity work and excludes the querying run.
         work = provider._request("/internal/hermes/tools/paios_task_amend",
                                  {"context": context, "args": {"action": "list"}})
         jobs = [{key: job.get(key) for key in ("id", "name", "state", "enabled", "next_run_at")}
                 for job in list_jobs(include_disabled=True)
                 if job.get("deliver", "").startswith("personal_aios:")
                 and job_owner(job)["principal_id"] == owner["principal_id"]]
+        if owner.get("platform_scheduled_tasks"):
+            context = tool_context(provider, {**call, 'tool_call_id': uuid4().hex})['context']
+            sched = provider._request("/internal/hermes/tools/paios_scheduled_task",
+                                      {"context": context, "args": {"action": "list", "include_completed": True}})
+            if not isinstance(sched.get("tasks"), list):
+                raise ValueError("SCHEDULE_STATUS_UNAVAILABLE")
+            jobs.extend({"source": "platform", "id": task["id"], "name": task["title"] or task["prompt"][:40],
+                         "state": task["state"], "enabled": task["enabled"], "next_run_at": task["next_fire_at"]}
+                        for task in sched["tasks"])
         return json.dumps({"active_runs": work["tasks"], "scheduled_jobs": jobs,
-            "scope": "Current owner's admitted nonterminal runs across all continuities, excluding this query; native cron job configuration. Delegated work remains part of its admitted run. Cron completed describes its trigger, not completion of an admitted run.",
+            "scope": "Current owner's admitted nonterminal runs across all continuities, excluding this query; platform schedules and native cron jobs. Delegated work remains part of its admitted run. Cron completed describes its trigger, not completion of an admitted run.",
             "complete": True}, ensure_ascii=False)
 
     schema = {"name": "paios_background_status",
-              "description": "Read my current background work before answering whether tasks are running. Uses owner admissions across continuities and native scheduled jobs. Read-only; failures mean unknown, never zero. A completed cron trigger does not complete an active admitted run.",
+              "description": "Read my current background work before answering whether tasks are running. Uses owner admissions across continuities and both platform schedules and native cron jobs. Read-only; failures mean unknown, never zero. A completed cron trigger does not complete an active admitted run.",
               "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}
     if ctx.register_tool("paios_background_status", "memory", schema, background_status) is None:
         raise RuntimeError("Personal-AIOS background status tool was not registered")

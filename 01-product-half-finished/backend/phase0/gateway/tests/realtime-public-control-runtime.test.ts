@@ -275,7 +275,7 @@ test('credential admission fences bootstrap signing and connect with the authori
   });
   await h.runtime.bootstrap(BASE_REQUEST, bearer);
   assert.deepEqual(events, ['device_credential', 'sign', 'sign', 'participant.connect']);
-  assert.deepEqual(fence.events, ['admission:1', 'admission.callback', 'admission.complete']);
+  assert.deepEqual(fence.events, ['admission:1', 'admission.callback', 'admission.complete', 'reconnect:1']);
   assert.equal(fence.tuples.length, 1);
   assert.deepEqual(fence.tuples[0], {
     sessionRef: REF, leaseRef: LEASE, continuityId: CONTINUITY,
@@ -284,7 +284,7 @@ test('credential admission fences bootstrap signing and connect with the authori
   const reconnect = h.state.reconnectGuard();
   assert.ok(reconnect);
   await reconnect({ realtimeSessionRef: REF, deviceLeaseRef: LEASE, continuityId: CONTINUITY, transportAliases: ALIASES, connectionEpoch: '1' });
-  assert.equal(fence.reconnectCalls(), 1);
+  assert.equal(fence.reconnectCalls(), 2);
   assert.equal(fence.events.at(-1), 'reconnect:1');
   await h.runtime.close();
   assert.equal(fence.closes(), 1);
@@ -439,7 +439,7 @@ test('refresh deadline releases credential admission before a held reconnect fin
     await h.runtime.bootstrap(BASE_REQUEST,bearer);assert.equal(active,0);
     t.mock.timers.enable({apis:['setTimeout']});hold=true;
     const rejected=assert.rejects(h.runtime.refresh(REFRESH_REQUEST,bearer),{code:'REALTIME_REFRESH_DEADLINE',status:503});
-    await connecting.promise;assert.equal(active,1);t.mock.timers.tick(4000);await rejected;
+    await connecting.promise;assert.equal(active,0,'credential admission must already be released before native reconnect I/O');t.mock.timers.tick(4000);await rejected;
     await new Promise<void>(resolve=>setImmediate(resolve));
     assert.equal(active,0,'expired refresh must release the credential admission transaction before native connect settles');
   }finally{release.resolve();await new Promise<void>(resolve=>setImmediate(resolve));await h.runtime.close();}
@@ -1206,4 +1206,115 @@ test('concurrent credential refreshes on the same binding do not report owner re
   const first=h.runtime.refresh(REFRESH_REQUEST,bearer);await entered.promise;
   const second=await h.runtime.refresh({...REFRESH_REQUEST,request_id:'parallel-refresh'},bearer);
   held.resolve();assert.equal((await first).status,'credential_refreshed');assert.equal(second.status,'credential_refreshed');
+});
+
+test('refresh calls onCredentialRefreshed with transportReconnected flag and fences post-connect verification outside withAdmission',async t=>{
+  let connected=true,inAdmission=0,connectInAdmission=-1;
+  const fence=admissionHarness();
+  const admission:RealtimeCredentialFenceAdmissionPort={
+    ...fence.admission,
+    async withAdmission<T>(tuple:RealtimeCredentialFenceTuple,callback:()=>Promise<T>):Promise<T>{
+      inAdmission++;try{return await fence.admission.withAdmission(tuple,callback);}finally{inAdmission--;}
+    },
+  };
+  const bootstraps:unknown[]=[],refreshes:{transportReconnected:boolean;gen:string|undefined}[]=[];
+  const h=makeRuntime({
+    bootstrapResults:[{...makeAuthority(BASE_REQUEST),credential_generation:'1'}],
+    credentialFenceAdmission:admission,
+    participantConnected:()=>connected,
+    participantConnectGate:async()=>{connectInAdmission=inAdmission;},
+    bootstrapConnected:{
+      onBootstrapConnected:async input=>{bootstraps.push(input);},
+      onCredentialRefreshed:async input=>{refreshes.push({transportReconnected:input.transportReconnected,gen:input.authority.credential_generation});},
+    },
+  });
+  t.after(()=>h.runtime.close());
+  await h.runtime.bootstrap(BASE_REQUEST,bearer);
+  assert.equal(connectInAdmission,0,'bootstrap participant.connect must run outside withAdmission');
+  assert.equal(bootstraps.length,1);assert.equal(refreshes.length,0);
+
+  // Online 10-minute refresh: stays connected, invokes onCredentialRefreshed({ transportReconnected: false }), never onBootstrapConnected.
+  await h.runtime.refresh(REFRESH_REQUEST,bearer);
+  assert.equal(bootstraps.length,1);
+  assert.deepEqual(refreshes,[{transportReconnected:false,gen:'2'}]);
+
+  // Disconnected refresh: reconnects outside withAdmission, runs verifyReconnect, invokes onCredentialRefreshed({ transportReconnected: true }).
+  connected=false;connectInAdmission=-1;
+  await h.runtime.refresh({...REFRESH_REQUEST,request_id:'refresh-reconnected'},bearer);
+  assert.equal(connectInAdmission,0,'refresh participant.connect must run outside withAdmission');
+  assert.equal(bootstraps.length,1);
+  assert.deepEqual(refreshes,[{transportReconnected:false,gen:'2'},{transportReconnected:true,gen:'2'}]);
+});
+
+test('stale-generation reconnect disconnects an orphaned retired participant without clobbering a live replacement',async t=>{
+  // 1) Binding released by a superseding bootstrap that fails before connecting: late refresh connect must disconnect.
+  {
+    let connected=true,holdConnect=false,failReplacementSign=false,connectCalls=0;
+    const enteredConnect=Promise.withResolvers<void>(),releaseConnect=Promise.withResolvers<void>();
+    const fence=admissionHarness();
+    const events:string[]=[];
+    const h=makeRuntime({
+      events,
+      bootstrapResults:[
+        {...makeAuthority(BASE_REQUEST),credential_generation:'1'},
+        {...makeAuthority({...BASE_REQUEST,request_id:'req-supersede-fail'},{session:{...REF,ref_id:'01900000-0000-7000-8000-000000000091'},lease:{...LEASE,ref_id:'01900000-0000-7000-8000-000000000092'},epoch:'1',aliases:NEW_ALIASES}),continuity_id:'continuity-2',credential_generation:'1'},
+      ],
+      credentialFenceAdmission:fence.admission,
+      participantConnected:()=>connected,
+      participantConnectGate:async()=>{
+        connectCalls++;
+        if(holdConnect){holdConnect=false;enteredConnect.resolve();await releaseConnect.promise;}
+        connected=true;
+      },
+      signGate:async()=>{if(failReplacementSign)throw new Error('REPLACEMENT_SIGN_FAILED');},
+    });
+    t.after(()=>h.runtime.close());
+    await h.runtime.bootstrap(BASE_REQUEST,bearer);
+    connected=false;holdConnect=true;
+    const staleRefresh=h.runtime.refresh({...REFRESH_REQUEST,request_id:'stale-reconnect-1'},bearer);
+    await enteredConnect.promise;
+    const disconnectsBefore=h.state.participantDisconnects(),verifyBefore=fence.reconnectCalls();
+    failReplacementSign=true;
+    await assert.rejects(h.runtime.bootstrap({...BASE_REQUEST,request_id:'req-supersede-fail'},bearer),/REPLACEMENT_SIGN_FAILED/);
+    releaseConnect.resolve();
+    await assert.rejects(staleRefresh,/REALTIME_REFRESH_BINDING_CHANGED/);
+    assert.equal(h.state.participantDisconnects(),disconnectsBefore+1,'orphaned retired reconnect must disconnect its participant');
+    assert.equal(fence.reconnectCalls(),verifyBefore,'retired reconnect must not run verifyReconnect');
+    assert.equal(connectCalls,2);
+  }
+
+  // 2) Superseding bootstrap connects a replacement generation while stale refresh connect is still pending:
+  //    replacement retires the stale reconnect cleanly and stale refresh must not disconnect the new generation.
+  {
+    let connected=true,holdStale=false;
+    const enteredStale=Promise.withResolvers<void>(),releaseStale=Promise.withResolvers<void>();
+    const fence=admissionHarness();
+    let disconnects=0,connects=0;
+    const h=makeRuntime({
+      bootstrapResults:[
+        {...makeAuthority(BASE_REQUEST),credential_generation:'1'},
+        {...makeAuthority({...BASE_REQUEST,request_id:'req-supersede-ok'},{session:{...REF,ref_id:'01900000-0000-7000-8000-000000000093'},lease:{...LEASE,ref_id:'01900000-0000-7000-8000-000000000094'},epoch:'1',aliases:NEW_ALIASES}),continuity_id:'continuity-3',credential_generation:'1'},
+      ],
+      credentialFenceAdmission:fence.admission,
+      participantConnected:()=>connected,
+      participantConnectGate:async()=>{
+        connects++;
+        if(holdStale){holdStale=false;enteredStale.resolve();await releaseStale.promise;}
+        connected=true;
+      },
+    });
+    t.after(()=>h.runtime.close());
+    await h.runtime.bootstrap(BASE_REQUEST,bearer);
+    connected=false;holdStale=true;
+    const staleRefresh=h.runtime.refresh({...REFRESH_REQUEST,request_id:'stale-reconnect-2'},bearer);
+    await enteredStale.promise;
+    // Superseding bootstrap disconnects the retired in-flight reconnect and connects the replacement generation.
+    await h.runtime.bootstrap({...BASE_REQUEST,request_id:'req-supersede-ok'},bearer);
+    disconnects=h.state.participantDisconnects();
+    assert.ok(disconnects>=1,'superseding bootstrap retires in-flight reconnect before connecting replacement');
+    releaseStale.resolve();
+    await assert.rejects(staleRefresh,/REALTIME_REFRESH_BINDING_CHANGED/);
+    assert.equal(h.state.participantDisconnects(),disconnects,'stale refresh must not disconnect the replacement generation');
+    assert.equal(connects,3);
+  }
 });

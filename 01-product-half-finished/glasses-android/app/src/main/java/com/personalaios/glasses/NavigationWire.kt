@@ -19,6 +19,7 @@ data class NavigationRoute(val id: String, val revision: Int, val points: List<N
                 val line = steps.getJSONObject(index).getJSONArray("polyline")
                 (0 until line.length()).map { line.getJSONObject(it).renderCoordinate() }
             }
+            require(points.isNotEmpty()) { "Navigation route has no points" }
             val overview = message.optJSONObject("overview")?.let { value ->
                 require(value.getInt("version") == 1)
                 val selected = value.getInt("selected"); require(selected in 0..1)
@@ -45,13 +46,13 @@ data class NavigationFix(val routeId: String, val revision: Int, val latitude: D
             require(message.getString("coordinate_system") == "wgs84")
             val position = message.getJSONObject("position")
             val nav = message.getJSONObject("nav")
-            val turn = when (nav.getString("maneuver")) {
+            val turn = when (nav.optString("maneuver")) {
                 "left", "slight_left", "sharp_left" -> NavTurn.LEFT
                 "right", "slight_right", "sharp_right" -> NavTurn.RIGHT
                 "uturn" -> NavTurn.UTURN
                 "arrive" -> NavTurn.ARRIVE
                 "straight", "depart" -> NavTurn.STRAIGHT
-                else -> error("Unknown navigation maneuver")
+                else -> NavTurn.STRAIGHT
             }
             return NavigationFix(nav.getString("nav_id"), nav.getInt("revision"),
                 position.getDouble("lat"), position.getDouble("lng"), position.optDouble("altitude_m", 0.0),

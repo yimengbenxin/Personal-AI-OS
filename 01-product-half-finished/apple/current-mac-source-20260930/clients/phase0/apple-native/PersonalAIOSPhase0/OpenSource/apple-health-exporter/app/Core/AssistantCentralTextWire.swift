@@ -187,7 +187,7 @@ struct CentralTextPacket: Equatable, Sendable {
 private final class CentralWireBundle: NSObject {}
 
 enum AssistantCentralTextWire {
-    static let contractSHA256 = "b1e8d9ab4afed55351d8ccfebb8c91db6263dfc804226475aba02792610626f2"
+    static let contractSHA256 = "1a0510cd81619754e89503d1041cd871ca2cbb8904cbb81b0a612e0e80e90f66"
     // Default JSONSerialization creates immutable containers and leaves.
     // This private value never escapes the schema owner and has no mutation API.
     private struct ImmutableContract: @unchecked Sendable {
@@ -316,6 +316,9 @@ enum AssistantCentralTextWire {
             guard let text = value as? String, text.unicodeScalars.count >= (definition["minLength"] as? Int ?? 0),
                   text.unicodeScalars.count <= (definition["maxLength"] as? Int ?? Int.max) else { return false }
             if let pattern = definition["pattern"] as? String, text.range(of: pattern, options: .regularExpression) == nil { return false }
+            if definition["format"] as? String == "uuid" {
+                return text.range(of: "\\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\z", options: .regularExpression) != nil
+            }
             if definition["format"] as? String == "paios-utc" {
                 let formatter = ISO8601DateFormatter()
                 formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -574,6 +577,20 @@ enum AssistantCentralTextWire {
         guard bytes.count <= limit else { throw CentralTextError.invalidPacket }
         return bytes
     }
+
+    static func truncateUTF8(_ text: String, maxBytes: Int) -> String {
+        guard maxBytes > 0 else { return "" }
+        if text.utf8.count <= maxBytes { return text }
+        var bytes = 0
+        var end = text.startIndex
+        for index in text.indices {
+            let count = text[index].utf8.count
+            if bytes + count > maxBytes { break }
+            bytes += count
+            end = text.index(after: index)
+        }
+        return String(text[..<end])
+    }
 }
 
 /// Hands a task to 千问 through the user's "交给千问" shortcut (App Intent, no RPA). Hermes writes one line
@@ -584,7 +601,8 @@ enum QwenHandoff {
     static let marker = "【交给千问】"
     static let replyPrefix = "【千问回复】"
     static let validity: TimeInterval = 30 * 60
-    static let maximumReplyCharacters = 4_000
+    static let maximumReplyUTF8Bytes = 6_000
+    static let maximumReplyJSONBytes = 6_500
 
     struct Pending: Codable, Equatable, Sendable {
         let nonce: String
@@ -621,6 +639,26 @@ enum QwenHandoff {
         guard host == "qwen-result" else { return replyPrefix + "（千问没有返回结果）" }
         let result = URLComponents(url: url, resolvingAgainstBaseURL: false)?
             .queryItems?.first { $0.name == "result" }?.value ?? ""
-        return replyPrefix + String(result.prefix(maximumReplyCharacters))
+        return trimReplyBody(result)
+    }
+
+    private static func trimReplyBody(_ body: String) -> String {
+        let trimmed = AssistantCentralTextWire.truncateUTF8(body, maxBytes: max(0, maximumReplyUTF8Bytes - replyPrefix.utf8.count))
+        let candidate = replyPrefix + trimmed
+        if jsonStringByteCount(candidate) <= maximumReplyJSONBytes { return candidate }
+        let characters = Array(trimmed)
+        var low = 0
+        var high = characters.count
+        while low < high {
+            let mid = (low + high + 1) / 2
+            let trial = replyPrefix + String(characters[..<mid])
+            if jsonStringByteCount(trial) <= maximumReplyJSONBytes { low = mid } else { high = mid - 1 }
+        }
+        return replyPrefix + String(characters[..<low])
+    }
+
+    private static func jsonStringByteCount(_ text: String) -> Int {
+        guard let data = try? JSONSerialization.data(withJSONObject: [text]) else { return text.utf8.count * 6 + 2 }
+        return data.count - 2
     }
 }

@@ -83,7 +83,7 @@ interface Entry {
   callDelivery?:{reply_epoch:number;accepted_at:string;via:'voice'|'text_notification'|'text'};
   delivery?: {reply_epoch:number; target:OutputContext['target']};
   open?: OpenReplyReceipt; services?: ServiceReceipt[]; evidence?: string[];
-  admissionDefault?: true;
+  admissionDefault?: true; spoken?: true;
   voiceChunk?: VoiceChunk; voice?: VoiceAttempt; voiceRefusal?: {reply_epoch: number; error: string}; voiceAdmission?: {queued_at_ms: number}; receipts?: ReceiptSnapshot;
   result?: AgentResult; chunks?: TextChunk[]; ack?: OutputAckReceipt; cancel?: OutputCancelReceipt;
   capabilityCheck?: CheckDecision;
@@ -240,16 +240,17 @@ export class OutputAuthority {
     return (await this.declare(ctx,args))!;
   }
   /** Admission owns delivery for authenticated prompts and required outcome reports; models may replace it. */
-  async openAdmittedPrompt(ctx:OutputContext,mode?:'text_and_voice'):Promise<void> {
+  async openAdmittedPrompt(ctx:OutputContext,options:{mode?:'text_and_voice';spoken?:true}={}):Promise<void> {
     await this.declare({...ctx,tool_call_id:'admission-default'},
-      {reply_mode:mode??(ctx.target.output_modes.includes('text')?'text':'voice')},true);
+      {reply_mode:options.mode??(ctx.target.output_modes.includes('text')?'text':'voice')},options);
   }
-  private async declare(ctx:OutputContext,args:OpenReplyRequest,admissionDefault=false):Promise<OpenReplyReceipt|undefined> {
+  private async declare(ctx:OutputContext,args:OpenReplyRequest,admissionDefault?:{spoken?:true}):Promise<OpenReplyReceipt|undefined> {
     check(args && typeof args === 'object' && !Array.isArray(args) &&
       [Object.prototype, null].includes(Object.getPrototypeOf(args)), 'INVALID_OPEN_REPLY');
     check(args.say === undefined || typeof args.say === 'string' && Buffer.byteLength(args.say) <= this.maxTextBytes, 'INVALID_OPEN_REPLY');
     args = {reply_mode:args.reply_mode,...(args.say===undefined?{}:{say:args.say})};
-    const entry = await this.transact(ctx, admissionDefault?'admission-open':`open:${ctx.tool_call_id}`, digest(args), async state => {
+    const spoken=admissionDefault?.spoken;
+    const entry = await this.transact(ctx, admissionDefault?'admission-open':`open:${ctx.tool_call_id}`, digest(spoken?{...args,spoken}:args), async state => {
       // Restoring an admitted run never replaces a model declaration or a sealed result.
       if(admissionDefault&&(state.active||state.sealed))return {operation:'',fingerprint:''};
       check(!state.sealed, 'OUTPUT_ALREADY_SEALED', 409);
@@ -274,9 +275,9 @@ export class OutputAuthority {
         status: error ? (error === 'TTS_NOT_CONFIGURED' ? 'failed' : 'rejected') : args.reply_mode === 'none' ? 'silent' : 'opened',
         reply_id: replyId, reply_epoch: epoch, route_version: ctx.target.route_version,
         authorized_targets: error || args.reply_mode === 'none' ? [] : [ctx.target.device_id],
-        error_code: error, phase: 'final_buffer', reply_mode: replyMode, say:args.say ?? ''};
+        error_code: error, phase: 'final_buffer', reply_mode: replyMode, ...(spoken?{}:{say:args.say ?? ''})};
       return {operation: '', fingerprint: '', open: receipt,
-        ...(admissionDefault?{admissionDefault:true as const}:{})};
+        ...(admissionDefault?{admissionDefault:true as const}:{}), ...(spoken?{spoken}:{})};
     });
     return entry.open!;
   }
@@ -289,7 +290,9 @@ export class OutputAuthority {
       return {status: 'rejected', error_code: 'OUTPUT_ALREADY_SILENT', next: '这一轮已经声明过静默。没有新内容要说就直接结束这一轮（不再调用工具）；子代理的结果会在这一轮结束后自动作为新的一轮送到你这里。'};
     const receipt = await this.open(ctx, args);
     return receipt.status === 'opened' && !!receipt.say?.trim()
-      ? {status: receipt.status, error_code: receipt.error_code, next: '已声明，say 会在这一轮结束时送达。没有别的话要说，就直接结束这一轮，不需要再声明 none。'}
+      ? {status: receipt.status, error_code: receipt.error_code, next: textSay(ctx, receipt)
+          ? '已声明，本次回复只会送出 say 的内容，不会发送后续最终正文。没有别的话要说就直接结束这一轮，不需要再声明 none。'
+          : '已声明，say 会在这一轮结束时送达。没有别的话要说，就直接结束这一轮，不需要再声明 none。'}
       : {status: receipt.status, error_code: receipt.error_code};
   }
   private allChunks(ctx: OutputContext, result: AgentResult): TextChunk[] {
@@ -439,7 +442,7 @@ export class OutputAuthority {
         reply_phase: interrupted ? 'interrupted' : success ? 'sealed' : 'failed',
         reply_mode: silent ? 'none' : open?.status === 'opened' ? open.reply_mode ?? 'text' : 'none',
         reply_text: success && !silent ? text! : '', ...(success && says.length > 1 ? {says} : {}),
-        say: success && !silent && !interrupted ? open?.say ?? '' : '',
+        say: success && !silent && !interrupted ? open?.say ?? (active?.spoken ? text! : '') : '',
         output_plan: success && !silent ? [{target_device_id: ctx.target.device_id, device_type: ctx.target.device_type,
           output_modes: open?.reply_mode === 'voice' ? ['voice'] : open?.reply_mode === 'text_and_voice' ? ['text','voice'] : ['text'], route_version: ctx.target.route_version}] : [],
         l3_updates: services.filter(r => r.kind === 'l3').map(r => r.summary),
@@ -493,10 +496,12 @@ export class OutputAuthority {
     }
     if (state.cancelled.includes(result.reply_epoch)) {result.reply_phase = 'interrupted'; result.reply_status = 'partial'; result.result_status = 'interrupted';}
     if (result.reply_phase !== 'sealed' || result.result_status !== 'completed' || result.reply_mode === 'none') result.say = '';
+    const spoken = state.entries.some(row => row.callDelivery?.reply_epoch === result.reply_epoch && row.callDelivery.via === 'voice');
     const textDone = count === 0 || state.rendered >= count;
-    const voiceDone = !wantsVoice || state.voice?.status === 'ready' && state.played >= this.voiceChunksIn(state).length;
-    result.delivery_status = wantsVoice && voiceDone && textDone ? 'played' : !wantsVoice && count > 0 && textDone ? 'rendered' :
-      state.rendered > 0 || state.played > 0 ? 'partial' : state.accepted > 0 || state.voiceAccepted > 0 ? 'accepted' : 'unknown';
+    const voiceDone = !wantsVoice || spoken || state.voice?.status === 'ready' && state.played >= this.voiceChunksIn(state).length;
+    result.delivery_status = (wantsVoice || spoken) && voiceDone && textDone ? 'played' :
+      !wantsVoice && count > 0 && textDone ? 'rendered' :
+      state.rendered > 0 || state.played > 0 || spoken ? 'partial' : state.accepted > 0 || state.voiceAccepted > 0 ? 'accepted' : 'unknown';
     return result;
   }
   private textSnapshot(state: State): TextDeliverySnapshot {

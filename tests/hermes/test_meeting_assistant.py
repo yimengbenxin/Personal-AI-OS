@@ -1,12 +1,13 @@
 """Frozen package/Keynote contracts, shared stdio and honest offline consent behavior."""
 import asyncio
-from copy import deepcopy
 import importlib
 import io
 import json
 import os
-from pathlib import Path
+import subprocess
 import sys
+from copy import deepcopy
+from pathlib import Path
 from urllib.error import HTTPError
 
 import jsonschema
@@ -28,6 +29,34 @@ CONTEXT = {'run_id': 'run:demo', 'session_id': 'session:demo', 'tool_call_id': '
 
 def args(case):
     return {'target_id': 'deck:demo', 'context': CONTEXT, **case['args']}
+
+
+def test_staging_fakes_cli_distinguishes_shared_host_entries_and_production_modules(tmp_path):
+    directory = tmp_path / PACKAGE.relative_to(ROOT)
+    directory.mkdir(parents=True)
+    for path in ['server/server.py', 'server/contract.py', 'server/port.py', 'fake/server.py']:
+        (directory / path).parent.mkdir(exist_ok=True)
+        (directory / path).touch()
+    (directory / 'mcp.json').write_bytes((PACKAGE / 'mcp.json').read_bytes())
+    manifest = json.loads((PACKAGE / 'plugin.json').read_text())
+    extension = manifest['extensions']['ai.yimi.capability']
+    command = [sys.executable, '-I', str(ROOT / 'capability/packages/load.py'),
+               '--staging-fakes', '--root', str(tmp_path), '--json']
+
+    def run():
+        (directory / 'plugin.json').write_text(json.dumps(manifest))
+        result = subprocess.run(command, check=False, capture_output=True, text=True)
+        response = json.loads(result.stdout)
+        assert response['schema_version'] == 'paios.capability-staging-fakes.v1'
+        assert result.returncode == (0 if response['ok'] else 1)
+        return response
+
+    assert run()['fakes'] == ['capability/packages/meeting-assistant/fake/server.py']
+    for module in ['server.server', 'server.port']:
+        extension['staging']['fake']['args'][-1] = f'capability.packages.meeting-assistant.{module}'
+        assert run()['error']['code'] == 'STAGING_FAKE_OVERLAPS_PRODUCTION'
+    del extension['staging']['fake']
+    assert run()['error']['code'] == 'STAGING_FAKE_MANIFEST_INVALID'
 
 
 def test_manifest_loads_shared_host_and_skill_without_deployment_changes(tmp_path):
@@ -68,18 +97,54 @@ def test_contract_matrix(case, backend):
         assert port.writes == 0
 
 
-def test_fake_confirmation_is_outside_model_tools_and_success_has_save_readback_and_one_write():
+@pytest.mark.parametrize('case,forgery', [
+    (1, {'snapshot_ref': 'snapshot:other'}),
+    (1, {'utterance_id': 'utterance:other'}),
+    (1, {'frame_refs': ['frame:demo', 'frame:other']}),
+    (2, {'base_snapshot_ref': 'snapshot:other'}),
+    (2, {'suggestion_ids': ['suggestion:other']}),
+])
+def test_fake_rejects_forged_meeting_references(case, forgery):
+    host = Host()
+    module.register(host, FakePlatform())
+    result = host.tools[CASES[case]['tool']][0](**{**args(CASES[case]), **forgery})
+    jsonschema.validate(result, RECEIPT)
+    assert result['status']['state'] == 'failed' and result['status']['reason_code']
+    assert not result['effects']
+
+
+def test_fake_discovery_to_confirmed_edit_has_save_readback_and_one_write():
     port = FakePlatform()
     host = Host()
     module.register(host, port)
-    call = args(CASES[3])
+
+    def content(tool, **arguments):
+        result = host.tools[tool][0](context=CONTEXT, **arguments)
+        jsonschema.validate(result, RECEIPT)
+        assert result['status']['state'] == 'succeeded'
+        return {row['key']: row['text'] for row in result['content']}
+
+    read = content('read_deck')
+    target = json.loads(read['slide_snapshot'])['target']['target_id']
+    snapshot = read['snapshot_ref']
+    word = json.loads(read['meeting_words'])[0]
+    frame = json.loads(read['meeting_frames'])[0]
+    located = content('locate_region', target_id=target, snapshot_ref=snapshot,
+                      utterance_id=word['utterance_id'], frame_refs=[frame['frame_ref']])
+    assert json.loads(located['pointing'])['snapshot_ref'] == snapshot
+    suggestion = json.loads(located['suggestion'])
+    planned = content('plan_text', target_id=target, base_snapshot_ref=snapshot, suggestion_ids=[suggestion['id']])
+    plan = json.loads(planned['text_plan'])
+    contract.validate_plan(plan)
+    call = {'target_id': target, 'context': CONTEXT, 'idempotency_key': 'call:chain',
+            'plan_id': plan['plan_id'], 'plan_sha256': plan['plan_sha256']}
     assert host.tools['apply_text'][0](**call, owner_requested=True)['status']['state'] == 'waiting'
     assert port.writes == 0 and not any('confirm' in name for name in host.tools)
     port.confirm()
     result = host.tools['apply_text'][0](**call)
     assert result['status']['state'] == 'succeeded'
     assert host.tools['apply_text'][0](**call) == result and port.writes == 1
-    assert host.tools['edit_status'][0](target_id='deck:demo', context=CONTEXT,
+    assert host.tools['edit_status'][0](target_id=target, context=CONTEXT,
                                       idempotency_key=call['idempotency_key']) == result
     native = json.loads(result['content'][0]['text'])
     contract.validate_native('edit_result', native)
@@ -222,15 +287,16 @@ def test_platform_bridge_uses_loopback_context_and_receipts_without_adding_autho
 
 def test_discovery_call_without_target_stays_with_the_platform_owner_authority():
     observed = []
-    class DiscoveryPlatform:
-        def invoke(self, tool, arguments):
-            observed.append((tool, arguments))
-            return module.failed(status={'reason_code': 'OWNER_REQUEST_REQUIRED'})
+
+    def request(body):
+        observed.append(body)
+        return module.failed(status={'reason_code': 'OWNER_REQUEST_REQUIRED'})
+
     host = Host()
-    module.register(host, DiscoveryPlatform())
+    module.register(host, module.Platform(request))
     result = host.tools['read_deck'][0](context=CONTEXT)
-    assert observed == [('read_deck', {'context': CONTEXT})]
+    assert observed == [{'method': 'invoke', 'tool': 'read_deck', 'args': {'context': CONTEXT}}]
     assert result['status']['reason_code'] == 'OWNER_REQUEST_REQUIRED'
     unwired = Host()
-    module.register(unwired)
+    module.register(unwired, module.UnwiredPlatform())
     assert unwired.tools['read_deck'][0](context=CONTEXT)['status']['reason_code'] == 'MEETING_ADAPTER_NOT_WIRED'

@@ -1,6 +1,14 @@
 import type {DatabaseSync,SQLInputValue} from 'node:sqlite';
 import {check,digest,isIdentifier} from '../contracts.ts';
+import type {PlatformOperation} from '../platform-operation.ts';
 import {inTransaction,openOwnerDatabase} from '../memory/owner-db-entry.ts';
+
+export function operations(contacts: ContactsStore | undefined): PlatformOperation[] {
+  return [{id: 'platform:contacts_search', async run(args, {principal_id}) {
+    check(contacts, 'CONTACTS_NOT_CONFIGURED', 503);
+    return contacts.search(principal_id, args as ContactsQuery);
+  }}];
+}
 
 export interface ContactRecord {id:string;name:string;phones:{number:string;label:string}[];relations:{label:string;name:string}[]}
 /** Only changed cards and deleted identifiers. The phone checkpoints its snapshot after the matching durable ACK. */

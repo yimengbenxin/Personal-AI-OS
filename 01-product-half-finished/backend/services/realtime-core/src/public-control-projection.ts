@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: core
+ * responsibility: Project realtime service results into public control responses.
+ * invariants: Binding references and receipts are validated and media stop remains distinct from continuity end.
+ * forbidden: Do not return internal service records as public responses.
+ * entry_usage: Instantiate new PublicControlProjection(service) and call bootstrap(request) or connectedRefresh(request).
+ */
 import type { RealtimeSessionService } from "./realtime-session-service.ts";
 import { snapshotOpaqueOwnerValue } from "./types.ts";
 import type {

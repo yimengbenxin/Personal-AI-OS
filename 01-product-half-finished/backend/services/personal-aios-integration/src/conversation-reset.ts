@@ -7,9 +7,9 @@ import {CONVERSATION_RESET_CUTOFF,isConversationEvent} from './archive-conversat
 import {Timeline} from './timeline.ts';
 import {AmbientJournal} from './ambient/journal.ts';
 import {CareAuthority} from './care/authority.ts';
+import {WorkRecords,collectAmendmentResetKeys,readHandoffCompletion} from './activity-journal-entry.ts';
 import {callAudioSource} from './archive.ts';
 import type {ResetCategory} from './owner-db.ts';
-
 interface Identity {principal_id:string;processed_event_id:string}
 export interface IntegrationResetOptions {
   storage_root:string;storage:StoragePort;cutoff?:string;apply?:boolean;
@@ -65,14 +65,15 @@ export async function resetIntegrationConversation(options:IntegrationResetOptio
       record.remove=true;const id={principal_id:d.principal_id,processed_event_id:d.processed_event_id};removed.set(digest(id),id);
     }
   }
-  const processedIds=new Set([...removed.values()].map(v=>v.processed_event_id)),dKeys=new Set(removed.keys()),admissionKeys=new Set<string>(),runIds=new Map<string,string>(),bindings=new Set<string>(),audio=new Set<string>(),watchKeys=new Set<string>(),amendmentKeys=new Set<string>();
+  const processedIds=new Set([...removed.values()].map(v=>v.processed_event_id)),dKeys=new Set(removed.keys()),admissionKeys=new Set<string>(),runIds=new Map<string,string>(),bindings=new Set<string>(),audio=new Set<string>(),watchKeys=new Set<string>();
   const processedOwners=new Map([...removed.values()].map(d=>[d.processed_event_id,d.principal_id]));
-  const keptAudio=new Set<string>(),events=new Map(records.filter(r=>r.namespace==='processed-events').map(r=>[r.key,r] as const));
-  for(const record of events.values())if(!record.remove){
-    const d=eventOf(record.value);if(!d)continue;const source=await callAudioSource(storage,d);if(!source)continue;
+  const keptAudio=new Set<string>(),events=new Map(records.filter(r=>r.namespace==='processed-events').map(r=>[r.key,r] as const)),opened=WorkRecords.openReadOnlyForStorage(root,'RESET_DATABASE_SCHEMA_UNSUPPORTED');
+  const runs=WorkRecords.readRunSnapshot(root,{work:opened?.work??null}); // reuse offline copy so WAL stays untouched
+  try{for(const record of events.values())if(!record.remove){const d=eventOf(record.value);if(!d)continue;
+    const source=await callAudioSource(storage,d,(principal,eventId)=>readHandoffCompletion(storage,principal,eventId,opened?.work));if(!source)continue;
     const key=digest({principal_id:d.principal_id,processed_event_id:source.processed_event_id});keptAudio.add(key);
     const original=eventOf(events.get(key)?.value);if(original&&raw.has(original.raw_ref))blockedRaw.add(original.raw_ref);
-  }
+  }}finally{opened?.close();} check(runs.ok,'RESET_RUN_SNAPSHOT_FAILED');
   for(const record of records){
     const d=eventOf(record.value);if(d&&Date.parse(d.received_at)>=before)continue;
     const source=record.value as {raw_ref?:string;call_turn?:boolean;event?:{raw_ref?:string};common?:{raw_ref?:string}}|undefined;
@@ -81,24 +82,23 @@ export async function resetIntegrationConversation(options:IntegrationResetOptio
       record.remove=false;if(sourceRef&&raw.has(sourceRef))blockedRaw.add(sourceRef);
     }else if(sourceRef&&raw.has(sourceRef)||['processed-event-sources','d-session-bindings'].includes(record.namespace)&&dKeys.has(record.key))record.remove=true;
     const v=record.value as {processed_event_id?:string;principal_id?:string;run_id?:string;result?:{processed_event_id?:string;run_id?:string};binding?:string}|undefined;
-    if(record.namespace==='admissions'&&v?.processed_event_id&&processedIds.has(v.processed_event_id))admissionKeys.add(record.key);
+    if(record.namespace==='admissions'&&v?.processed_event_id&&processedIds.has(v.processed_event_id)){
+      admissionKeys.add(record.key);const binding=runs.records['run-bindings'][record.key];if(binding&&v.principal_id)runIds.set(binding.run_id,v.principal_id);}
     if(record.namespace==='output-journal'&&v?.result?.processed_event_id&&processedIds.has(v.result.processed_event_id)&&v.binding){bindings.add(v.binding);const principal=processedOwners.get(v.result.processed_event_id);if(principal&&v.result.run_id)runIds.set(v.result.run_id,principal);}
     if(record.namespace.startsWith('watch-turn')&&record.remove)watchKeys.add(record.key);
-    if(record.namespace==='run-amendment-intents'&&v?.processed_event_id&&processedIds.has(v.processed_event_id))amendmentKeys.add(record.key);
   }
-  for(const record of records){if(record.namespace==='run-bindings'&&admissionKeys.has(record.key)){
-    const v=record.value as {run_id:string};const admission=records.find(r=>r.namespace==='admissions'&&r.key===record.key)!.value as {principal_id:string};runIds.set(v.run_id,admission.principal_id);}}
+  const amendmentKeys=collectAmendmentResetKeys(records,processedIds,runIds);
   const outputKeys=new Set<string>(),outputRanks=new Map<string,number>(),existingOutputs=new Set(records.filter(r=>r.namespace==='output-journal').map(r=>r.key));
   // OutputAuthority writes a gapless sequence per run. Each existing entry is visited once.
   for(const [run_id,principal_id] of runIds){const scope=digest({principal_id,run_id});for(let seq=0;;seq++){const key=digest({scope,seq});if(!existingOutputs.has(key))break;outputKeys.add(key);outputRanks.set(key,seq);}}
   const attempts=new Set(records.filter(r=>r.namespace==='run-attempts').map(r=>r.key)),attemptKeys=new Set(admissionKeys),attemptRanks=new Map<string,number>();
   for(const key of admissionKeys)for(let count=2;;count++){const next=digest({admission:key,attempt_seq:count});if(!attempts.has(next))break;attemptKeys.add(next);attemptRanks.set(next,count);}
   for(const record of records){
-    if((record.namespace==='admission-inputs'||record.namespace==='admissions'||record.namespace.startsWith('run-'))&&admissionKeys.has(record.key))record.remove=true;
-    if(['run-attempts','run-attempt-results'].includes(record.namespace)&&attemptKeys.has(record.key)||record.namespace.startsWith('watch-turn')&&watchKeys.has(record.key)||record.namespace.startsWith('run-amendment-')&&amendmentKeys.has(record.key))record.remove=true;
+    if(record.namespace.startsWith('run-amendment-'))record.remove=amendmentKeys.has(record.key);
+    else if((record.namespace==='admission-inputs'||record.namespace==='admissions'||record.namespace.startsWith('run-'))&&admissionKeys.has(record.key))record.remove=true;
+    if(['run-attempts','run-attempt-results'].includes(record.namespace)&&attemptKeys.has(record.key)||record.namespace.startsWith('watch-turn')&&watchKeys.has(record.key))record.remove=true;
     const value=record.value as {binding?:string;processed_event_id?:string}|undefined;
     if(record.namespace==='output-journal'&&(outputKeys.has(record.key)||value?.binding&&bindings.has(value.binding)))record.remove=true;
-    if(record.namespace==='run-amendment-intents'&&value?.processed_event_id&&processedIds.has(value.processed_event_id))record.remove=true;
     if(record.remove)for(const ref of record.audio_refs)audio.add(ref.slice(6));
   }
   // Content-addressed TTS may be shared by a surviving output. Its live reference wins.
@@ -113,7 +113,7 @@ export async function resetIntegrationConversation(options:IntegrationResetOptio
     categories.push(category);
   }
   const sources={removed_raw_refs:options.removed_raw_refs,known_raw_refs:options.known_raw_refs??options.removed_raw_refs};
-  const sqlite=(execute:boolean)=>[Timeline.resetConversation(join(root,'timeline'),before,execute),AmbientJournal.resetConversation(join(root,'ambient-journal'),before,execute,sources),CareAuthority.resetConversation(join(root,'care'),before,execute)].filter((r):r is ResetCategory=>r!==undefined);
+  const sqlite=(execute:boolean)=>[Timeline.resetConversation(join(root,'timeline'),before,execute),AmbientJournal.resetConversation(join(root,'ambient-journal'),before,execute,sources),CareAuthority.resetConversation(join(root,'care'),before,execute),WorkRecords.resetConversation(options,removed,runIds,execute)].filter((r):r is ResetCategory=>r!==undefined);
   const sqlitePreview=sqlite(false),blockers=[...(blockedRaw.size?['derivative_source_crosses_cutoff']:[]),...(sqlitePreview.some(r=>r.unresolved_sources)?['ambient_source_unresolved']:[]),...(sqlitePreview.some(r=>r.crossing_sources)?['ambient_source_crosses_cutoff']:[])];
   if(apply){check(storage.removeOriginals,'RESET_STORAGE_REMOVAL_UNSUPPORTED');
     check(!blockedRaw.size,'RESET_D_SOURCE_CROSSES_CUTOFF');

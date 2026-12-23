@@ -1,7 +1,14 @@
+# AI_NATIVE_SPEC
+# role: infra
+# responsibility: Provide the shared stdio MCP Host runtime for small Python capability packages selected by the deployment loader.
+# invariants: Enforces unique namespaced tool registration, binds receipt.v1.schema.json as outputSchema, strips reserved owner_requested hook arguments, and normalizes return values via to_mcp_result.
+# forbidden: Do not allow duplicate package tool names, leak owner_requested into tool implementations, or bypass receipt v1 wrapping.
+# entry_usage: Run as the shared Python MCP host process or imported by Python capability packages and host tests.
 """One stdio MCP host for small Python packages; the deployment loader chooses its modules."""
 import asyncio
 import importlib
 import json
+import logging
 import sys
 from pathlib import Path
 
@@ -53,8 +60,13 @@ class Host:
     async def watch(self):
         while True:
             await asyncio.sleep(1)
-            if self.refresh() and self.session:
-                await self.session.send_tool_list_changed()
+            try:
+                if self.refresh() and self.session:
+                    await self.session.send_tool_list_changed()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logging.getLogger(__name__).exception('CAPABILITY_HOST_WATCH_ERROR')
 
 
 async def main(modules):

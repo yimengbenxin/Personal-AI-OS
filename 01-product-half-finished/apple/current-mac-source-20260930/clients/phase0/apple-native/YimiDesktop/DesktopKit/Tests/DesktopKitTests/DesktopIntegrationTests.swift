@@ -45,7 +45,10 @@ final class DesktopIntegrationTests: XCTestCase {
         let presentation = try ToolContract.resource("presentation-tools.v1")
         let desktopTools = try XCTUnwrap(JSONDecoder().decode(Value.self, from: source).objectValue?["tools"]?.arrayValue)
         let presentationTools = try XCTUnwrap(presentation.objectValue?["tools"]?.arrayValue)
-        expectEqual(Value.array(desktopTools + presentationTools), .array(try ToolContract().tools))
+        let sky = try Data(contentsOf: repository.appendingPathComponent("integrations/contracts/sky-harness-tools.v1.json"))
+        expectEqual(sky, try Data(contentsOf: XCTUnwrap(Bundle.module.url(forResource: "sky-harness-tools.v1", withExtension: "json"))))
+        let skyHarnessTools = try XCTUnwrap(JSONDecoder().decode(Value.self, from: sky).objectValue?["tools"]?.arrayValue)
+        expectEqual(Value.array(desktopTools + presentationTools + skyHarnessTools), .array(try ToolContract().tools))
     }
     func testI5ChangedAuthorizedRootsReplaceNativeScope() async throws {
         try await fixture { desktop, _, root in

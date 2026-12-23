@@ -105,6 +105,7 @@ export async function pairDevice(input: {
   const media = mediaFor(key.capabilities);
   const pairedAt = new Date((input.now ?? Date.now)()).toISOString();
   const client = await input.pool.connect();
+  let destroy = false;
   try {
     await client.query('BEGIN');
     await client.query("SELECT pg_advisory_xact_lock(hashtextextended('paios.paired-device-enrollment', 0))");
@@ -202,10 +203,10 @@ export async function pairDevice(input: {
     await client.query('COMMIT');
     return pairing;
   } catch (error) {
-    await client.query('ROLLBACK').catch(() => undefined);
+    try { await client.query('ROLLBACK'); } catch { destroy = true; }
     throw error;
   } finally {
-    client.release();
+    client.release(destroy ? true : undefined);
   }
 }
 
@@ -254,7 +255,7 @@ function createMacPairingRequests(input: Parameters<typeof createGlassesEnrollme
         public_sha256:key.publicKeySha256,capabilities:key.capabilities,...(key.label===undefined?{}:{label:key.label})});
       const nonce=randomBytes(32).toString('base64url'),pollToken=randomBytes(32).toString('base64url');
       const client=await input.pool.connect();
-      let expiresAt:string;
+      let expiresAt:string,destroy=false;
       try{
         await client.query('BEGIN');
         await client.query("SELECT pg_advisory_xact_lock(hashtextextended('paios.paired-device-enrollment', 0))");
@@ -269,8 +270,8 @@ function createMacPairingRequests(input: Parameters<typeof createGlassesEnrollme
         await client.query('INSERT INTO mac_pairing_requests (nonce_sha256,poll_token_sha256,registration,expires_at) VALUES ($1,$2,$3,$4)',
           [sha256(nonce),sha256(pollToken),stored,expiresAt]);
         await client.query('COMMIT');
-      }catch(error){await client.query('ROLLBACK');throw error;}
-      finally{client.release();}
+      }catch(error){try{await client.query('ROLLBACK');}catch{destroy=true;}throw error;}
+      finally{client.release(destroy?true:undefined);}
       return {schema:'paios.mac-pairing-request.v1',origin:input.origin,nonce,poll_token:pollToken,expires_at:expiresAt,public_key_sha256:key.publicKeySha256};
     },
     previewMac:async(phoneToken:string,nonce:unknown)=>{

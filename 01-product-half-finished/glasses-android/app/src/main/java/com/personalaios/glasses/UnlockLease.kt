@@ -21,7 +21,7 @@ data class GlassesLockState(val enabled: Boolean = false, val locked: Boolean = 
         now < bannerUntil -> "已解锁 · 戴着有效，摘下会重新上锁"
         else -> null
     }
-    private companion object { val LOCAL_REASONS = setOf("offline", "connecting") }
+    internal companion object { val LOCAL_REASONS = setOf("offline", "connecting") }
 }
 
 /** Server lease projection and process-local cycle; reconnect invalidates local authorization. */
@@ -78,8 +78,8 @@ class UnlockLease(private val now: () -> Long = ::monotonicMillis,
         val cycle = if (message.has("lock_cycle")) message.wireLong("lock_cycle") else null
         val poll = message.wireLong("wear_poll_ms", 1)
         val until = if (message.has("approval_expires_in_ms")) now + message.wireLong("approval_expires_in_ms") else null
-        val reason = message.optString("reason").takeIf { it.isNotEmpty() }
-        require(reason == null || reason in setOf("awaiting_phone", "not_worn", "expired", "denied", "disabled"))
+        val reason = (if (message.isNull("reason")) null else message.optString("reason").takeIf { it.isNotEmpty() })
+            ?.takeUnless { it in GlassesLockState.LOCAL_REASONS }
         if (locked && !state.locked) relock(reason)
         current = true
         // Disabled locks have no lease. Enabled leases must echo this local cycle before content can be shown.

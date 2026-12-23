@@ -11,7 +11,7 @@ import {runtimeModelResources,type BundledWake} from './model-settings-installed
 type Projection={environment_id:string;revision:number;profile:string;group:'brain'|'build';config:unknown};
 export type PhoneProfile={provider:string;model:string;base_url:string;temperature:number;kwargs:Record<string,any>;key_file:string};
 export interface RunningModelSettings {
-  schema:string;environment_id:string;expected_revision:number;
+  schema:string;consumers:'legacy'|'authority';environment_id:string;expected_revision:number;
   projections:Record<'brain'|'build',Projection>;legacy_projections:Record<'brain'|'build',Projection>;
   phone:{source_file:string;profiles:Record<string,PhoneProfile>};local_states:unknown[];
   config:ActualVoiceBaseline&{voice_frontend:ActualVoiceBaseline['voice_frontend']&{key_file:string};tts?:ActualVoiceBaseline['tts']&{key_file:string};
@@ -56,7 +56,7 @@ export async function migrateRunningModelSettings(authority:ModelSettingsAuthori
   const state=authority.read(),saved=authority.readRevision(state.desired);
   check(running?.schema==='paios.running-model-settings.v1','MODEL_SETTINGS_ACTUAL_SOURCE_REQUIRED',409);
   // Saved revisions are immutable, so the environment and revision identify the captured snapshot exactly.
-  check(Array.isArray(running.local_states)&&running.projections?.brain&&running.projections?.build&&
+  check(['legacy','authority'].includes(running.consumers)&&Array.isArray(running.local_states)&&running.projections?.brain&&running.projections?.build&&
     running.legacy_projections?.brain&&running.legacy_projections?.build,
     'MODEL_SETTINGS_ACTUAL_SOURCE_INCOMPLETE',409);
   equal(running.environment_id,authority.environment_id,'environment_id');
@@ -73,7 +73,10 @@ export async function migrateRunningModelSettings(authority:ModelSettingsAuthori
   const summary=(desired:number,roles:ModelRole[],extra:object)=>({environment_id:authority.environment_id,source_revision:state.desired,
     desired,...extra,roles:roles.map(role=>({profile:role.profile,id:role.id,provider_ref:role.provider_ref,model_id:role.model_id})),
     continuity:{brain:true,build:true,source_verified:true}});
-  const completed=authority.committedReceipt(actor,adoptionNonce),find=(id:string)=>saved.snapshot.roles.find(role=>role.profile==='executor'&&role.id===id);
+  const completed=authority.committedReceipt(actor,adoptionNonce);
+  if(running.consumers==='authority'){validateModelSnapshot(saved.snapshot);
+    return summary(state.desired,saved.snapshot.roles,completed?{already_adopted:true,adoption_revision:completed.desired}:{native:true});}
+  const find=(id:string)=>saved.snapshot.roles.find(role=>role.profile==='executor'&&role.id===id);
   // Re-upgrade re-validates an adoption the saved revision still carries; one an N15 undo removed is adopted again below.
   const adopted=['det','cls','rec'].every(part=>find(`executor.ocr.${part}`))&&[...executorModelRoles.map(name=>`executor.fast.${name}`),'executor.thorough']
     .every(id=>!find(id)?.read_only&&find(id)?.activation_boundary==='brain_idle');

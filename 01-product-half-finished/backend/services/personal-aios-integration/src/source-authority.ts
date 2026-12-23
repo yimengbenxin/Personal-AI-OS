@@ -1,4 +1,4 @@
-import { canonical, check, id, sha256, type TrustedContext } from './contracts.ts';
+import { canonical, check, ContractError, id, inactiveSource, sha256, type TrustedContext } from './contracts.ts';
 
 export const TERMINAL_CAPABILITIES = ['display','speaker','microphone','continuous_audio','camera','notifications','health','contacts','location','owner_unlock','chat_ui','wear_state','local_wake','desktop_tools'] as const;
 export type TerminalCapability = typeof TERMINAL_CAPABILITIES[number];
@@ -77,5 +77,77 @@ export class StaticFixtureDeviceAuthority implements SourceDeviceAuthority {
     const registered = this.issued.get(source);
     check(registered && canonical(source) === canonical(registered), 'DEVICE_REGISTRY_BINDING_REQUIRED', 403);
     return source;
+  }
+}
+
+export interface DeviceHandleDirectoryOptions {
+  authority: SourceDeviceAuthority; revalidate: (device: RegisteredDevice) => Promise<RegisteredDevice>;
+  inventory?: (principal: string) => Promise<RegisteredDevice[]>;
+  connected?: (principal: string) => Promise<readonly RegisteredDevice[]>;
+}
+export interface ResolveDeviceOptions {
+  fallback?: boolean; revalidate?: (device: RegisteredDevice) => Promise<RegisteredDevice>; errorCode?: string;
+}
+const isRevoked = (e: unknown) => typeof e === 'object' && e !== null && 'code' in e && e.code === 'PAIRED_DEVICE_REVOKED';
+const scheduledUnavailable = (e: unknown) => inactiveSource(e) || e instanceof ContractError && ['SCHEDULE_OWNER_REQUIRED', 'SCHEDULE_SOURCE_REQUIRED', 'SCHEDULE_DEVICE_REQUIRED'].includes(e.code);
+const chatUiOrder = (a: RegisteredDevice, b: RegisteredDevice) => Number(b.device_type === 'phone') - Number(a.device_type === 'phone') || a.device_id.localeCompare(b.device_id);
+
+/** Domain-agnostic live/scheduled handle directory for paired devices. */
+export class DeviceHandleDirectory {
+  private readonly handles = new Map<string, RegisteredDevice>();
+  private readonly options: DeviceHandleDirectoryOptions;
+  constructor(options: DeviceHandleDirectoryOptions) { this.options = options; }
+  private key(principal: string, deviceId: string): string { return JSON.stringify([principal, deviceId]); }
+  remember(device: RegisteredDevice): RegisteredDevice { this.handles.set(this.key(device.principal_id, device.device_id), device); return device; }
+  forget(device: RegisteredDevice): void { const k = this.key(device.principal_id, device.device_id); if (this.handles.get(k) === device) this.handles.delete(k); }
+  cached(principal?: string): RegisteredDevice[] {
+    return [...this.handles.values()].filter(d => principal === undefined || d.principal_id === principal);
+  }
+  async inventoryOrCached(principal: string): Promise<RegisteredDevice[]> {
+    return this.options.inventory ? this.options.inventory(principal) : this.cached(principal);
+  }
+  async resolve(principal: string, deviceId: string, options: ResolveDeviceOptions = {}): Promise<RegisteredDevice> {
+    const revalidate = options.revalidate ?? this.options.revalidate, fallback = options.fallback === true;
+    const errorCode = options.errorCode ?? 'DEVICE_SOURCE_NOT_CONNECTED';
+    let revoked = false;
+    const verify = async (device: RegisteredDevice, trackRevoked: boolean): Promise<RegisteredDevice | undefined> => {
+      try { return this.remember(await revalidate(device)); }
+      catch (error) {
+        if (trackRevoked && isRevoked(error)) { this.forget(device); revoked = true; if (!fallback) throw error; return undefined; }
+        if (inactiveSource(error)) { this.forget(device); return undefined; }
+        throw error;
+      }
+    };
+    const scheduled = async (id: string, trackRevoked: boolean): Promise<RegisteredDevice | undefined> => {
+      if (!this.options.authority.scheduled) return undefined;
+      try {
+        const s = await this.options.authority.scheduled(principal, id);
+        return s.principal_id === principal && s.device_id === id ? verify(s, trackRevoked) : undefined;
+      } catch (error) {
+        if (trackRevoked && isRevoked(error)) { revoked = true; if (!fallback) throw error; return undefined; }
+        if (scheduledUnavailable(error)) return undefined;
+        throw error;
+      }
+    };
+    const held = this.handles.get(this.key(principal, deviceId));
+    if (held) { const active = await verify(held, true); if (active) return active; }
+    const connected = this.options.connected ? await this.options.connected(principal) : [];
+    const live = !revoked ? connected.find(d => d.principal_id === principal && d.device_id === deviceId) : undefined;
+    if (live) { const active = await verify(live, true); if (active) return active; }
+    const inventory = this.options.inventory ? await this.options.inventory(principal) : undefined;
+    if (!revoked) {
+      if (inventory && !inventory.some(d => d.principal_id === principal && d.device_id === deviceId)) revoked = true;
+      else { const active = await scheduled(deviceId, true); if (active) return active; }
+    }
+    if (fallback) {
+      const pick = (list: readonly RegisteredDevice[]) => list.filter(d => d.principal_id === principal && d.device_id !== deviceId && hasTerminalCapability(d, 'chat_ui')).sort(chatUiOrder);
+      for (const candidate of pick(connected)) { const active = await verify(candidate, false); if (active) return active; }
+      for (const candidate of pick(inventory ?? this.cached(principal))) {
+        const cached = this.handles.get(this.key(principal, candidate.device_id));
+        const active = (cached && await verify(cached, false)) ?? await scheduled(candidate.device_id, false);
+        if (active) return active;
+      }
+    }
+    throw revoked ? new ContractError('PAIRED_DEVICE_REVOKED', 403) : new ContractError(errorCode, 409);
   }
 }

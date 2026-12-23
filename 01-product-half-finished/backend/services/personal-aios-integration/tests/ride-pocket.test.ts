@@ -1,3 +1,4 @@
+import {TEST_HANG_TIMEOUT_MS} from './support/harness.ts';
 import {waitForCondition} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -100,7 +101,7 @@ test('synthetic v5 bicycling reaches the phone while glasses are unworn, advance
   assert.deepEqual(phone.findLast(body=>body.operation==='nav_control'),{operation:'nav_control',nav_id:started.nav_id,action:'stop'});
 });
 
-test('Mac ride/nav turn completes with absent phone and one-minute background fix; glasses advance and phone joins once',{timeout:60000},async t=>{
+test('Mac ride/nav turn completes with absent phone and one-minute background fix; glasses advance and phone joins once',{timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
   const f=await fixture(t);await f.runtime.locate(f.phone,f.fix(60000));
   const nav=await f.tool('paios_navigate',{destination:'西湖',mode:'bicycling'});
   const sensed=await f.tool('paios_senses',{sense:'phone_location'}),ride=await f.tool('paios_ride',{action:'start'});
@@ -124,7 +125,7 @@ test('Mac ride/nav turn completes with absent phone and one-minute background fi
   detach=await attach();await f.runtime.movementReady(f.phone);assert.equal(delivered.filter(body=>body.operation==='ride_control').length,1);detach();
 });
 
-test('connected but backgrounded phone: ride/nav return at once as sent-unconfirmed; 依米 returning replays them',{timeout:60000},async t=>{
+test('connected but backgrounded phone: ride/nav return at once as sent-unconfirmed; 依米 returning replays them',{timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
   const f=await fixture(t),phone:Record<string,any>[]=[];
   await f.runtime.watchCare(f.phone,async()=>true,undefined,undefined,undefined,undefined,undefined,
     {session:'phone',move:async(body,current)=>{if(!current||current())phone.push(body);}});
@@ -146,7 +147,7 @@ test('glasses navigation switch keeps the active route when no alternative exist
   assert.deepEqual(await f.tool('paios_navigate',{action:'switch'}),result);
 });
 
-test('expired/lost phone fix reports age and cannot start navigation; stop replaces pending start',{timeout:60000},async t=>{
+test('expired/lost phone fix reports age and cannot start navigation; stop replaces pending start',{timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
   const f=await fixture(t);await f.runtime.locate(f.phone,f.fix(120001));
   const sensed=await f.tool('paios_senses',{sense:'phone_location'});
   assert.equal(sensed.status,'unavailable');assert.equal(sensed.last_fix_age_ms,120001);assert.equal(sensed.location,undefined);
@@ -225,7 +226,7 @@ test('navigation completion cannot rewind a newer background fix while glasses r
 });
 
 for(const [name,args,budget] of [['paios_senses',{sense:'phone_location'},12000],['paios_ride',{action:'start'},16000],['paios_navigate',{destination:'西湖',mode:'bicycling'},40000]] as const)
-test(`${name} total deadline includes held registry and fences late device publication`,{timeout:60000},async t=>{
+test(`${name} total deadline includes held registry and fences late device publication`,{timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
   const f=await fixture(t);await f.runtime.locate(f.phone,f.fix(60000));
   const held=f.blockRegistry(),before=f.packets.length;t.mock.timers.enable({apis:['setTimeout']});
   const pending=f.tool(name,args);await held.entered;t.mock.timers.tick(budget);
@@ -247,7 +248,7 @@ test('a retained ride from an expired tool cannot start when the phone later rec
   assert.equal(commands.at(-1)!.error_code,'TERMINAL_TOOL_TIMEOUT');
 });
 
-test('a backgrounded phone with a stale binding still pushes ride and navigation to connected unworn glasses',{timeout:60000},async t=>{
+test('a backgrounded phone with a stale binding still pushes ride and navigation to connected unworn glasses',{timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
   const f=await fixture(t);await f.runtime.locate(f.phone,f.fix(30000));
   await f.runtime.watchCare(f.phone,async()=>true,undefined,undefined,undefined,undefined,undefined,{session:'phone',deliver:async()=>{},move:async()=>{throw new ContractError('SOURCE_BINDING_INACTIVE',403);}});
   await f.runtime.wearState(f.glasses,false);f.packets.length=0;
@@ -260,13 +261,15 @@ test('a backgrounded phone with a stale binding still pushes ride and navigation
   assert.deepEqual(f.packets.slice(count).map(body=>body.operation),['nav_route','move_hud']);
 });
 
-test('connected unworn glasses receive ride metrics, route overview, switch, turn updates and stop',{timeout:60000},async t=>{
+test('connected unworn glasses receive ride metrics, route overview, switch, turn updates and stop',{timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
   const f=await fixture(t,{worn:false,alternative:true}),phone:Record<string,any>[]=[];
   await f.runtime.watchCare(f.phone,async()=>true,undefined,undefined,undefined,undefined,undefined,
-    {session:'phone',move:async(body,current)=>{if(!current||current())phone.push(body);}});
+    {session:'phone',move:async(body,current)=>{if(!current||current()){phone.push(body);
+      if(body.operation==='nav_route')void f.runtime.move(f.phone,{operation:'nav_state',nav_id:String(body.nav_id),revision:Number(body.revision),state:'started',at:f.fix().observed_at});}}});
   await f.runtime.locate(f.phone,f.fix());await f.tool('paios_ride',{action:'start'});
   assert.equal(f.packets.at(-1)!.kind,'ride');
   const navigation=await f.tool('paios_navigate',{destination:'西湖',mode:'bicycling'});
+  assert.equal(navigation.phone_status,'started');
   const route=f.packets.find(body=>body.operation==='nav_route')!;
   assert.equal(route.overview.show,true);assert.equal(route.overview.alternatives.length,1);
   const ride_id=crypto.randomUUID(),at=f.fix().observed_at,metrics={speed_kmh:24,hr_bpm:130,avg_kmh:22,max_kmh:30,distance_m:500,moving_s:80,elapsed_s:90};
@@ -279,7 +282,7 @@ test('connected unworn glasses receive ride metrics, route overview, switch, tur
   assert.equal(hud.kind,'ride_nav');assert.equal(hud.ride.speed_kmh,24);assert.equal(hud.ride.hr_bpm,130);assert.equal(hud.nav.maneuver,'straight');
   assert.ok(f.packets.some(body=>body.operation==='move_say'));
   const switched=await f.runtime.move(f.glasses,{operation:'nav_control',action:'switch'}) as any;
-  assert.equal(switched.revision,2);assert.equal(f.packets.findLast(body=>body.operation==='nav_route')!.overview.selected,1);
+  assert.equal(switched.revision,2);assert.equal(switched.phone_status,'started');assert.equal(f.packets.findLast(body=>body.operation==='nav_route')!.overview.selected,1);
   assert.equal(f.packets.findLast(body=>body.operation==='move_hud')!.nav.revision,2);
   await f.tool('paios_navigate',{action:'stop'});assert.equal(f.packets.at(-1)!.nav,undefined);assert.equal(f.packets.at(-1)!.kind,'ride');
   await f.tool('paios_ride',{action:'stop'});assert.equal(f.packets.at(-1)!.kind,'walk_nav');assert.equal(f.packets.at(-1)!.ride,undefined);
@@ -290,7 +293,7 @@ test('connected unworn glasses receive ride metrics, route overview, switch, tur
   assert.ok(phone.some(body=>body.operation==='nav_control'&&body.action==='stop'));
 });
 
-test('take-off clears wear-scoped cards while both wear changes and reconnect replay current movement',{timeout:60000},async t=>{
+test('take-off clears wear-scoped cards while both wear changes and reconnect replay current movement',{timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
   const f=await fixture(t);await f.runtime.locate(f.phone,f.fix());
   await f.tool('paios_ride',{action:'start'});await f.tool('paios_navigate',{destination:'西湖',mode:'bicycling'});
   await f.runtime.ownerInput(f.glasses);
@@ -310,7 +313,7 @@ test('take-off clears wear-scoped cards while both wear changes and reconnect re
   detach();f.packets.length=0;await f.tool('paios_ride',{action:'stop'});assert.equal(f.packets.length,0);
 });
 
-test('movement delivery does not open payment, camera or private notifications on unworn glasses',{timeout:60000},async t=>{
+test('movement delivery does not open payment, camera or private notifications on unworn glasses',{timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
   const f=await fixture(t,{worn:false});await f.runtime.locate(f.phone,f.fix());
   assert.equal((await f.tool('paios_ride',{action:'start'})).glasses_status,'sent');
   assert.deepEqual(await f.tool('paios_glasses_pay',{}),{status:'failed',error_code:'GLASSES_NOT_CONNECTED'});

@@ -14,3 +14,6 @@ def test_supreme_rule_precedes_handbook_procedures():
     for contract in ('Agent Plugins v1', 'plugin.json', 'yimi-gateway', '影响类别 9 类',
                      '回执 6 类事实', '不能声明「花钱」和「改依米自己」两类'):
         assert contract in section
+    assert 'list/status/cancel/rebrief' not in handbook
+    assert 'delegate_task(action="list"|"stop"|"steer")' in handbook
+    assert 'paios_task_amend' in handbook

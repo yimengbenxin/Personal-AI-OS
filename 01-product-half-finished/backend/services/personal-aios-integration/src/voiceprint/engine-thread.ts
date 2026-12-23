@@ -15,6 +15,7 @@ interface Sherpa {
   SpeakerEmbeddingExtractor:new(config:object)=>{dim:number;createStream():NativeStream;isReady(stream:NativeStream):boolean;compute(stream:NativeStream,external:boolean):Float32Array};
   KeywordSpotter:new(config:object)=>{createStream():NativeStream;isReady(stream:NativeStream):boolean;decode(stream:NativeStream):void;getResult(stream:NativeStream):{keyword:string};reset(stream:NativeStream):void};
   AudioTagging:new(config:object)=>{createStream():NativeStream;compute(stream:NativeStream,topK:number):{name:string;prob:number}[]};
+  OfflineSpeechDenoiser:new(config:object)=>{sampleRate:number;run(wave:Wave):{samples:Float32Array;sampleRate:number}};
 }
 class Refusal extends Error {readonly code:string;readonly status:number;constructor(code:string,status=400){super(code);this.code=code;this.status=status;}}
 const need:(ok:unknown,code:string,status?:number)=>asserts ok=(ok,code,status=400)=>{if(!ok)throw new Refusal(code,status);};
@@ -47,6 +48,10 @@ const asr=lazy('asr',()=>{
 const speaker=lazy('speaker',()=>{
   need(config.speaker_only,'SPEECH_OPERATION_UNAVAILABLE',503);
   return new sherpa.SpeakerEmbeddingExtractor({model:config.speaker.model,numThreads:config.num_threads,provider,debug:0});
+});
+const denoiser=lazy('denoiser',()=>{
+  need(config.speaker_only&&config.denoiser,'SPEECH_DENOISER_NOT_CONFIGURED',503);
+  return new sherpa.OfflineSpeechDenoiser({model:{gtcrn:{model:config.denoiser.model},numThreads:config.num_threads,provider,debug:0}});
 });
 const tagging=lazy('tagging',()=>{
   need(!config.call_only&&!config.speaker_only&&config.tagging,'SPEECH_TAGGING_NOT_CONFIGURED',503);
@@ -90,9 +95,17 @@ const handlers:{[K in ThreadRequest['op']]:(request:Extract<ThreadRequest,{op:K}
     const result=model.getResult(s);
     return words_only?{text:result.text.replace(/<\|[^|]*\|>/gu,'').trim()}:senseVoiceTranscript(result);
   },
-  embed:({samples:input})=>{
-    need(samples(input).length>0,'SPEECH_INPUT_EMPTY');const model=speaker();
-    const s=model.createStream();s.acceptWaveform({sampleRate:rate,samples:input});s.inputFinished();
+  embed:({samples:input,denoise})=>{
+    need(samples(input).length>0,'SPEECH_INPUT_EMPTY');
+    let wave=input;
+    if(denoise){
+      need(input.length<=NATIVE_WINDOW_SAMPLES,'SPEECH_INPUT_BUDGET',413);
+      const enhanced=denoiser().run({samples:input,sampleRate:rate});
+      need(enhanced.sampleRate===rate&&enhanced.samples instanceof Float32Array&&enhanced.samples.length>0,'SPEECH_DENOISE_INVALID',502);
+      wave=enhanced.samples;
+    }
+    const model=speaker();
+    const s=model.createStream();s.acceptWaveform({sampleRate:rate,samples:wave});s.inputFinished();
     need(model.isReady(s),'SPEECH_INPUT_TOO_SHORT');
     return Float32Array.from(model.compute(s,false));
   },

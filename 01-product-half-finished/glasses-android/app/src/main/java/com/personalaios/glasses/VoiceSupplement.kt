@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: core
+ * responsibility: Coordinate call-based voiceprint supplementation and draft confirmation.
+ * invariants: Requests require worn, unlocked glasses and a tap commits only a checked draft.
+ * forbidden: Do not treat call completion as consent to save.
+ * entry_usage: Drive VoiceSupplement through request, grant and accept, use callToOpen() for the call and tap() for user actions.
+ */
 package com.personalaios.glasses
 
 import org.json.JSONObject

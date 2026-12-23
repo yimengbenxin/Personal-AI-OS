@@ -38,6 +38,14 @@ export class PairedDeviceAuthorityError extends Error {
 }
 const fail = (code: string, status?: number): never => { throw new PairedDeviceAuthorityError(code, status); };
 
+export type ClientBuilds = Partial<Record<'app'|'watch', Readonly<{commit:string;seen_at:string}>>>;
+export interface ClientBuildRecorder {
+  /** Invalid or unchanged builds are ignored; database failures log CLIENT_BUILD_RECORD_FAILED and resolve. */
+  recordClientBuild(deviceId:string,kind:'app'|'watch',commit:string|undefined):Promise<void>;
+}
+export const isClientBuildCommit = (value:unknown):value is string =>
+  typeof value === 'string' && /^[0-9a-f]{40}$/.test(value);
+
 export interface PairedDevice {
   readonly deviceId: string;
   readonly deviceType: 'phone'|'glasses'|'mac';
@@ -50,6 +58,7 @@ export interface PairedDevice {
   readonly governance: JsonRecord;
   readonly pairedAt: string;
   readonly label?: string;
+  readonly clientBuilds?: ClientBuilds;
 }
 
 /** Read-only view for the Hermes source resolver and Watch primary checks. */
@@ -132,7 +141,7 @@ export async function readActivePairedDevice(pool: Pool, deviceId?: string): Pro
 }
 export async function readActivePairedDevices(pool: Pick<Pool,'query'>): Promise<readonly PairedDevice[]> {
   const result = await pool.query(
-    "SELECT device_id::text, user_id::text, device_class, recipient_public_key, device_credential_ref, media, governance, paired_at, label " +
+    "SELECT device_id::text, user_id::text, device_class, recipient_public_key, device_credential_ref, media, governance, paired_at, label, client_builds " +
     "FROM paired_devices WHERE status = 'active' ORDER BY device_id");
   return Object.freeze(result.rows.map(row => {
     const governance = row.governance as JsonRecord;
@@ -140,7 +149,7 @@ export async function readActivePairedDevices(pool: Pick<Pool,'query'>): Promise
     const deviceType = row.device_class === 'mac' ? 'mac' : row.device_class === 'glasses' ? 'glasses' : 'phone';
     if (deviceType !== 'phone' && governance.terminal_capabilities === undefined) fail('PAIRED_DEVICE_CAPABILITIES_REQUIRED',503);
     const capabilities = terminalCapabilities({device_type:deviceType,capabilities:governance.terminal_capabilities as TerminalCapability[]|undefined});
-    return Object.freeze({ ...(row.label == null ? {} : {label:String(row.label)}), deviceType, capabilities, deviceId: String(row.device_id), userId: String(row.user_id), publicKey: String(row.recipient_public_key),
+    return Object.freeze({ ...(row.client_builds == null ? {} : {clientBuilds:frozen(row.client_builds as ClientBuilds)}), ...(row.label == null ? {} : {label:String(row.label)}), deviceType, capabilities, deviceId: String(row.device_id), userId: String(row.user_id), publicKey: String(row.recipient_public_key),
       deviceCredentialRef: frozen(row.device_credential_ref as JsonRecord), media: Object.freeze([...(row.media as string[])]),
       governance: frozen(governance), pairedAt: new Date(row.paired_at as string).toISOString() });
   }));
@@ -359,7 +368,7 @@ export async function createPairedDeviceAuthority(options: {
 
 /** Device dispatch uses the same enrolled authority ports; no second session, key or permission owner. */
 export async function createPairedTerminalAuthorities(options: {pool:Pool;listenerPool:Pick<Pool,'connect'>;now?:()=>number;leaseMs?:number;ownerUserId?:string}):
-  Promise<Omit<DeviceOwnerAuthority,'deviceId'|'readCurrentAuthority'|'readActiveAuthority'> & {readonly terminals:readonly DeviceOwnerAuthority[];register(deviceId:string,refresh?:boolean):Promise<DeviceOwnerAuthority>;forDevice(deviceId:string):DeviceOwnerAuthority;onRevoked(callback:(deviceId:string)=>Promise<void>):()=>void}> {
+  Promise<Omit<DeviceOwnerAuthority,'deviceId'|'readCurrentAuthority'|'readActiveAuthority'> & ClientBuildRecorder & {readonly terminals:readonly DeviceOwnerAuthority[];register(deviceId:string,refresh?:boolean):Promise<DeviceOwnerAuthority>;forDevice(deviceId:string):DeviceOwnerAuthority;onRevoked(callback:(deviceId:string)=>Promise<void>):()=>void}> {
   const records = await readActivePairedDevices(options.pool);
   const ownerUserId=options.ownerUserId??records[0]?.userId;
   if (!ownerUserId) fail('PAIRED_DEVICE_REQUIRED',503);
@@ -424,7 +433,16 @@ export async function createPairedTerminalAuthorities(options: {pool:Pool;listen
     current:()=>Object.freeze({ready:!listenerClosed&&listenerReady&&terminals.every(device=>device.readiness.isReady()),bound:terminals.length>0&&terminals.every(device=>device.readiness.current().bound),
       authorityReady:!listenerClosed&&listenerReady&&terminals.every(device=>device.readiness.current().authorityReady),closed:listenerClosed}),
     assertReady:()=>{if(listenerClosed||!listenerReady)fail('PAIRED_DEVICE_AUTHORITY_NOT_READY',503);for(const device of terminals)device.readiness.assertReady();}});
-  const aggregate:Omit<DeviceOwnerAuthority,'deviceId'|'readCurrentAuthority'|'readActiveAuthority'> & {readonly terminals:readonly DeviceOwnerAuthority[];register(deviceId:string,refresh?:boolean):Promise<DeviceOwnerAuthority>;forDevice(deviceId:string):DeviceOwnerAuthority;onRevoked(callback:(deviceId:string)=>Promise<void>):()=>void} = {get terminals(){return Object.freeze([...terminals]);},forDevice,readiness,
+  const aggregate:Omit<DeviceOwnerAuthority,'deviceId'|'readCurrentAuthority'|'readActiveAuthority'> & ClientBuildRecorder & {readonly terminals:readonly DeviceOwnerAuthority[];register(deviceId:string,refresh?:boolean):Promise<DeviceOwnerAuthority>;forDevice(deviceId:string):DeviceOwnerAuthority;onRevoked(callback:(deviceId:string)=>Promise<void>):()=>void} = {get terminals(){return Object.freeze([...terminals]);},forDevice,readiness,
+    recordClientBuild:async(deviceId,kind,commit)=>{
+      if(!isClientBuildCommit(commit))return;
+      try {
+        await options.pool.query("UPDATE paired_devices SET client_builds = COALESCE(client_builds, '{}'::jsonb) || " +
+          "jsonb_build_object($2::text, jsonb_build_object('commit', $3::text, 'seen_at', $4::text)) " +
+          "WHERE device_id = $1 AND (client_builds -> $2::text ->> 'commit') IS DISTINCT FROM $3::text",
+          [deviceId,kind,commit,new Date((options.now??Date.now)()).toISOString()]);
+      }catch{console.error(JSON.stringify({event:'CLIENT_BUILD_RECORD_FAILED',device_id:deviceId,kind}));}
+    },
     register:async(deviceId:string,refresh=false)=>{
       if (listenerClosed) fail('PAIRED_DEVICE_AUTHORITY_NOT_READY',503);
       const existing=terminals.find(device=>device.deviceId===deviceId);if(existing&&!refresh)return existing;

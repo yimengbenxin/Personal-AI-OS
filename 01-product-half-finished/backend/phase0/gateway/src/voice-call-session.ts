@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: core
+ * responsibility: Coordinate voice call lifecycle, speaker identity, turns and playout.
+ * invariants: Call epochs and identity revisions invalidate superseded responses.
+ * forbidden: Do not deliver stale replies into a new call.
+ * entry_usage: Wire state, transcript and turn callbacks into createVoiceCallSession(options) and await closeAll() on shutdown.
+ */
 import type {CallVoiceAttribution} from '../../../services/personal-aios-integration/src/owner-authority.ts';
 import {emitRuntimeEvent} from '../../../services/personal-aios-integration/src/self-events.ts';
 import type {TurnAudioReferences} from '../../../services/personal-aios-integration/src/voice/turn-collection.ts';
@@ -11,14 +18,15 @@ import {TURN_WINDOW_MAX_MS,type KeywordStream,type SpeechEmbeddingCache} from '.
 import type {SpeechVadStream} from '../../../services/personal-aios-integration/src/voiceprint/engine.ts';
 import { check, ContractError } from '../../../services/personal-aios-integration/src/contracts.ts';
 import {liveKitCloudRoomAdmission} from './livekit-cloud-participant.ts';
-import {createCallTurnManager,type CallSpeakerEvidence,type CallTurnPolicyConfig} from './call-turn-manager.ts';
+import {CALL_TURN_POLICY,createCallTurnManager,type CallTurnPolicyConfig} from './call-turn-manager.ts';
+import {callSpeechText,createContinuousSpeakerGate,decideContinuousInterrupt,interruptWindow,onsetVoice,type CallSpeakerEvidence,type ContinuousSpeakerGate} from './call-owner-onset.ts';
 import {createCallIdentityDecision,createCallSpeechIdentity,callSpeechChannel,type CallSpeechChannel} from './call-speech-identity.ts';
 import type {VoiceprintRegistry} from '../../../services/personal-aios-integration/src/voiceprint/registry.ts';
+import type {CallFrontSelection} from '../../../services/personal-aios-integration/src/voice/model-selection.ts';
 import type {CallTurnResources} from '../../../services/personal-aios-integration/src/voice/qwen-resources.mjs';
 import type {HermesClient} from '../../../services/personal-aios-integration/src/hermes-client-entry.ts';
 import {CALL_HANDOFF_TOOL,callHandoff,type CallHandoff} from './call-handoff.ts';
-import type {ThinkingModeConfiguration,VoiceCallFrontend,VoiceConversationMode} from '../../../services/personal-aios-integration/src/voice/contracts.ts';
-import type {FrontTranscript,FrontHandoff} from '../../../services/personal-aios-integration/src/voice/gpt-live-session.mjs';
+import type {ThinkingModeConfiguration,VoiceCallFrontend,CallFrontInit,FrontTranscript,FrontHandoff,VoiceConversationMode,VoiceInputDiagnostic} from '../../../services/personal-aios-integration/src/voice/contracts.ts';
 import {CallTurnTelemetry} from './call-turn-telemetry.ts';
 import {AudioFrame,AudioResampler} from '@livekit/rtc-node';
 
@@ -37,10 +45,11 @@ export const FALSE_WAKE_WINDOW_MS=5000;
 export type CallIdentity = 'pending'|'owner'|'owner_uncertain'|'guest';
 export interface CallTurnAudio {raw_ref:string;archive_revision:string;start_ms:number;end_ms:number;microphone_id?:string}
 export interface CallTurn {voice_attribution?:CallVoiceAttribution;call_id: string; turn: number; user: string; assistant: string; interrupted: boolean; assistant_heard?:'partial'|'unknown';reply_to_turn?:number;reply_to_message_id?:string;speaker?:string; addressed_to_assistant?:false; audio?:CallTurnAudio;audio_gap?:{reason:string};route?:'front_only'|'handoff';handoff?:CallHandoff;phase?:'handoff'|'complete';completed_before_handoff?:true}
-type NativeResult={id:string;epoch:number;submitted?:Promise<unknown>};
+type NativeResult={id:string;epoch:number};
 type PcmArchive=Promise<import('./personal-aios-formal-pcm.ts').PcmArchiveSnapshot|undefined>;
 type OpeningFrame={pcm:Int16Array;sent?:boolean;start?:number;end?:number;archive?:PcmArchive;microphone_id?:string;offset:number};
-export type FrontSession=VoiceCallFrontend&Partial<Pick<ReturnType<typeof import('../../../services/personal-aios-integration/src/voice/gpt-live-session.mjs').createGptLiveSession>,'commentary'>>;
+export type FrontSession=VoiceCallFrontend;
+type FrontCallbacks=CallFrontInit&{onEvent:(event:Record<string,unknown>)=>void};
 // The user points her at something on camera: look closer (the camera consumer bursts to 5 fps for a few seconds).
 const LOOK_PHRASE = /(你看|看看|看一下|看下|帮我看|瞧瞧|这是什么|这个是什么|看这)/;
 // What the live call heard: its live windows (server clock), kept long enough to cover the ambient lane's processing lag,
@@ -51,6 +60,7 @@ export const FIRST_AUDIO_CONFIRM_MS=800; // Confirm speech after 0.8 s for respo
 const PHONE_BUFFER_MS=1000;
 // The one unacknowledged microphone queue survives cancellation and reconnect, keeping the last 10 s at 16 kHz.
 const OPENING_KEEP_SAMPLES = 10 * 16000;
+const HISTORY_LINES=12,HISTORY_CHARS=1000;
 // A committed turn (up to 60 s) is uploaded one provider audio frame (192 kB PCM) at a time: each fits the transport's
 // 512 KiB live audio budget only once the previous frame left the process.
 const COMMIT_FRAME_SAMPLES = 96000;
@@ -78,11 +88,14 @@ const hasSpeech = (frames: Int16Array[]) => frames.some(frame => {
 const YIMI_PERSONA = readFileSync(new URL('../../../../../integrations/hermes/personal_aios/persona/yimi.md', import.meta.url), 'utf8').trim();
 const YIMI_PERSONA_SHARED = YIMI_PERSONA.split('\n<!-- 以下只给主脑 -->')[0]!.trim();
 const YIMI_CALL = readFileSync(new URL('../../../../../integrations/hermes/personal_aios/persona/yimi-call.md', import.meta.url), 'utf8').trim();
+const YIMI_CALL_DUPLEX = YIMI_CALL.replace(/需要主脑时先调用 handoff_to_brain，.*$/m,'').replace(/^- <main_agent>.*\n/m,'')+'\n\n'+
+  readFileSync(new URL('../../../../../integrations/hermes/personal_aios/persona/yimi-call-duplex.md', import.meta.url), 'utf8').trim();
+const VERBATIM_DELIVERY = '收到主脑交接的播报正文时，只读正文，不补充解释、开头或结尾，也不念正文标记。';
 const SPOKEN_DELIVERY = [
   '语音答复不要念内部编号、标识符或后台日志；只把与主人请求有关的事实和处理结果自然说清。',
   '默认先用一两句回答当前问题，不重复解释。对方明确要求数数、讲故事、朗读或逐项念清单时，按要求完整说完。',
   '说错了就简短纠正，不反复道歉；已经说明的处理意图和等待状态不重复承诺，有实际进展或结果再告知。',
-  '收到主脑交接的播报正文时，只读正文，不补充解释、开头或结尾，也不念正文标记。',
+  VERBATIM_DELIVERY,
   '咳嗽、呼吸、清嗓、碰撞声和背景杂音等非语音声音不当作提问，保持安静，不评论声音，也不因此道歉或承诺处理。对方明确询问声音时再回答。',
 ].join('\n');
 export const CALL_OBSERVE_TOOL={type:'function',name:'observe_call_turn',
@@ -116,11 +129,11 @@ export interface CallOpenOptions {conversation_mode?:ConversationMode;intent?:Vo
 export type CallPlayoutOptions=CallOpenOptions&{onPlayed?:(pcm:Int16Array,position?:'estimate')=>void};
 export interface CallStateExtra {intent?:VoiceOpenIntent;conversation_mode?:ConversationMode;thinking_status?:{state:ThinkingStatus;text:string;actions?:('retry'|'switch_to_chat')[]};processed_event_id?:string;reason?:CallReason;error_code?:string;mode?:'manual'|'ambient';video?:boolean;video_revision?:number;avatar?:boolean;avatar_revision?:number;rejoin_deadline?:string;media?:{provider:'artc';app_id:string;channel_id:string;user_id:string;token:string;token_expire_at:string;audio_input?:'gateway'}}
 export function createVoiceCallSession(options: {
+  onSkyHarnessCallClosed?:(call_id:string,harness_session_id:string)=>void;
   voiceAuthority?:ReturnType<typeof import('../../../services/personal-aios-integration/src/owner-authority.ts').callVoiceAuthority>;
   onReadoutFidelity?(source:CallOpenOptions['source'],call_id:string,evidence:ReadoutFidelity):Promise<void>;
-  room:()=>PublishingRoom|undefined;createFront:(callbacks:{instructions:string;instructionsFor?:(vision:boolean)=>string;delegationEnabled?:boolean;conversation_mode?:ConversationMode;onEvent(event:Record<string,unknown>):void;
-    onHandoff?(handoff:FrontHandoff):void;onInputTranscript?(input:FrontTranscript):void;tools?:unknown[];onTool?(name:string,args:unknown):unknown;
-    onClose?():void;onError?(error:unknown):void})=>FrontSession;
+  resolveCallFront?:()=>CallFrontSelection;
+  room:()=>PublishingRoom|undefined;createFront:(callbacks:FrontCallbacks)=>FrontSession;
   onReplyState?(source:NonNullable<CallOpenOptions['source']>,call_id:string,turn:number,active:boolean,closed?:boolean):void;
   onState(call_id:string,state:'opening'|'connecting'|'live'|'closing'|'closed'|'failed',extra?:CallStateExtra):void;
   onTranscript(call_id:string,turn:number,role:'user'|'assistant',text:string,interrupted?:boolean,identity?:CallIdentity,expects_mirror?:boolean):void;
@@ -149,15 +162,19 @@ export function createVoiceCallSession(options: {
   const rejoinWindow=(options.callRejoinWindowS??DEFAULT_CALL_REJOIN_WINDOW_S)*1000;
   check(Number.isSafeInteger(rejoinWindow/1000)&&rejoinWindow>=1000&&rejoinWindow<=2147483647,'CALL_REJOIN_WINDOW_INVALID');
   const admitted=()=>liveKitCloudRoomAdmission(options.room())?.admitted!==false;
-  type Call={conversationMode:ConversationMode;modeUpdates:Promise<void>;modeApplying?:PromiseWithResolvers<void>;modeControls:Map<string,{mode:ConversationMode;promise:Promise<void>}>;boundary?:PromiseWithResolvers<void>;mutedTurns:Set<number>;mutedMessages:Set<string>;avatar:boolean;thinkingStatus?:CallStateExtra['thinking_status'];thinkingEvent?:string;mirrorError?:unknown;mirrors:Map<Promise<void>,boolean>;captureGate?:PromiseWithResolvers<boolean>;wakeAudio:boolean;wakePending:boolean;wakeTimer?:ReturnType<typeof setTimeout>;id:string;front:FrontSession;output:CallPlayout;room:PublishingRoom;roomAdmission:ReturnType<typeof liveKitCloudRoomAdmission>;rebinding?:Promise<void>;source:CallOpenOptions['source'];continuity:string|undefined;rejoinDeadline?:number;rejoinRevision:number;peerGeneration:number;peerPresent:boolean;rejoinTimer?:ReturnType<typeof setTimeout>;budget:CallPcmBudget;live:boolean;connected:boolean;epoch:number;mode:'manual'|'ambient';intent:VoiceOpenIntent;identity:CallIdentity;
+  type Call={skyHarnessSessionId?:string;selection:CallFrontSelection|undefined;createFront:(callbacks:FrontCallbacks)=>FrontSession;vision:boolean;conversationMode:ConversationMode;modeUpdates:Promise<void>;modeApplying?:PromiseWithResolvers<void>;modeControls:Map<string,{mode:ConversationMode;promise:Promise<void>}>;boundary?:PromiseWithResolvers<void>;mutedTurns:Set<number>;mutedMessages:Set<string>;avatar:boolean;thinkingStatus?:CallStateExtra['thinking_status'];thinkingEvent?:string;mirrorError?:unknown;mirrors:Map<Promise<void>,boolean>;captureGate?:PromiseWithResolvers<boolean>;wakeAudio:boolean;wakePending:boolean;wakeTimer?:ReturnType<typeof setTimeout>;id:string;front:FrontSession;output:CallPlayout;room:PublishingRoom;roomAdmission:ReturnType<typeof liveKitCloudRoomAdmission>;rebinding?:Promise<void>;source:CallOpenOptions['source'];continuity:string|undefined;rejoinDeadline?:number;rejoinRevision:number;peerGeneration:number;peerPresent:boolean;rejoinTimer?:ReturnType<typeof setTimeout>;budget:CallPcmBudget;live:boolean;connected:boolean;epoch:number;mode:'manual'|'ambient';intent:VoiceOpenIntent;identity:CallIdentity;
     turn:number;nextTurn:number;mirroredTurn:number;localInput:number;user:string;assistant:string;readoutText:string;response?:string;responseMessage?:string;responseSourceTurn?:number;dropped:Set<string>;completed:Set<string>;completedNormally:Set<string>;speaking:boolean;playing:boolean;playbackRevision:number;
     audioResponse?:string;outputSamples:number;playbackBufferMs?:number;playbacks:{id:string;start:number;end:number;pcm:Int16Array[]}[];heardPending:Map<number,PromiseWithResolvers<void>>;streamedSamples:number;image?:string;openedAt:number;heardOpening:boolean;
     held?:{id:string;turn:number;pcm:{samples:Int16Array;credit:CallPcmReservation}[];timer?:ReturnType<typeof setTimeout>;done?:Record<string,unknown>;expired:boolean;completion:Promise<CallDelivery>;resolve:(outcome:CallDelivery)=>void};
     automatic:boolean;activityAt?:number;pendingWork:boolean;stopWork?:()=>void;neutralAcknowledged?:boolean;detectorAbort:AbortController;manager?:ReturnType<typeof createCallTurnManager>;played:Set<string>;
     vad?:ReturnType<typeof callVad>;reconnecting?:Promise<void>;cancelling?:Promise<void>;uploading?:Promise<void>;replying?:Promise<unknown>;closing?:Promise<void>;
-    startManual?():Promise<void>;startIdentity?():void;liveIdentity?:ReturnType<typeof createCallIdentityDecision>;continuous?:boolean;
+    startManual?():Promise<void>;startIdentity?():void;startOnset?():void;liveIdentity?:ReturnType<typeof createCallIdentityDecision>;speakerGate?:ContinuousSpeakerGate<PcmArchive>;continuous?:boolean;
     liveAudio:{start:number;end:number;archive?:PcmArchive;offset:number}[];
     liveInput?:{turn:number;transcript:FrontTranscript;archived?:Promise<void>};
+    liveTranscripts:{delta:string;start_ms:number;end_ms:number}[];
+    liveCompletedInput?:{transcript:FrontTranscript;answerStart:number};
+    liveAnswerStart?:number;
+    liveHandoffTimers:Set<ReturnType<typeof setTimeout>>;
     opening:OpeningFrame[];openingSamples:number;window:{start_ms:number;end_ms?:number};
     instructions:string;enrollment?:string|undefined;guestTurn:boolean;ready:PromiseWithResolvers<void>;contextReady?:Promise<void>;history:string[];inputTurns:Map<string,number>;inputText:Map<string,Promise<string>>;manualInputs:string[];turnIdentities:Map<number,CallIdentity>;voiceAttributions:Map<number,CallVoiceAttribution>;pendingTurns:Map<number,CallTurn>;turnAudio:Map<number,Promise<PromiseSettledResult<CallTurnAudio>>>;handoffTurns:Map<number,NativeResult|null>;acceptedOwnerTurn?:number;managerClosing?:'front'|'local';replayTurns:number[];replayReplies:boolean[];identityRevision:number;identifying?:Promise<boolean>;pickup?:Promise<unknown>;pickupGreeting?:boolean;pickupReminder?:boolean;pickupDelivery?:Promise<CallDelivery>;reconnectAt:number;reconnectAttempts:number};
   const awaitingDialOwner=(c:Call)=>c.mode==='ambient'&&c.intent==='dial'&&(c.identity==='pending'||c.identity==='owner_uncertain');
@@ -171,14 +188,21 @@ export function createVoiceCallSession(options: {
   let call:Call|undefined,openGeneration=0,lastGreeting='',lastManualWindow:Call['window']|undefined;
   const fail=(error:unknown)=>{try{options.onError(error);}catch{}};
   let lastState:{id:string;value:Parameters<typeof options.onState>[1];extra:CallStateExtra;source:CallOpenOptions['source'];continuity:string|undefined}|undefined;
+  const stateProjection=(c:Call,extra:CallStateExtra={},includeRejoinDeadline=true):CallStateExtra=>({
+    mode:c.mode,intent:c.intent,conversation_mode:c.conversationMode,
+    ...(c.thinkingStatus?{thinking_status:c.thinkingStatus}:{}),
+    ...(c.thinkingEvent?{processed_event_id:c.thinkingEvent}:{}),
+    ...(includeRejoinDeadline&&c.rejoinDeadline!==undefined?{rejoin_deadline:new Date(c.rejoinDeadline).toISOString()}:{}),
+    ...extra,
+  });
   const state=(c:Call,value:Parameters<typeof options.onState>[1],extra:CallStateExtra={})=>{
     if(c.source)options.onReplyState?.(c.source,c.id,c.turn,false,['closing','closed','failed'].includes(value));
     emitRuntimeEvent({voice_call_stage:'state',state:value,channel:c.source?.device_type??'unknown',at:now(),...(value==='closed'?{call_id:c.id,opened_at:c.openedAt}:{}),...(extra.error_code?{code:extra.error_code}:{})});
-    const projection={mode:c.mode,intent:c.intent,conversation_mode:c.conversationMode,...(c.thinkingStatus?{thinking_status:c.thinkingStatus}:{}),...(c.thinkingEvent?{processed_event_id:c.thinkingEvent}:{}),...(c.rejoinDeadline===undefined?{}:{rejoin_deadline:new Date(c.rejoinDeadline).toISOString()}),...extra};
+    const projection=stateProjection(c,extra,true);
     lastState={id:c.id,value,extra:projection,source:c.source,continuity:c.continuity};
     const sending=Promise.resolve(options.onState(c.id,value,projection));void sending.catch(fail);return sending;
   };
-  const ambientBusy=(c:Call)=>c.pickupReminder||c.playing||c.response!==undefined&&!c.completed.has(c.response)&&!c.dropped.has(c.response)||c.replying!==undefined||c.uploading!==undefined||[...c.mirrors.values()].includes(true)||handoffs.has(c)||options.pendingWork?.(c.id,c.source)===true;
+  const ambientBusy=(c:Call)=>c.skyHarnessSessionId!==undefined||c.pickupReminder||c.playing||c.response!==undefined&&!c.completed.has(c.response)&&!c.dropped.has(c.response)||c.replying!==undefined||c.uploading!==undefined||[...c.mirrors.values()].includes(true)||handoffs.has(c)||c.liveHandoffTimers.size>0||options.pendingWork?.(c.id,c.source)===true;
   const armAmbient=(c:Call,completed=false)=>{
     if(!c.automatic||call!==c||c.closing||!c.live)return;
     clearTimeout(c.wakeTimer);
@@ -195,7 +219,7 @@ export function createVoiceCallSession(options: {
   };
   const frontReply=(c:Call,start:()=>Promise<unknown>)=>{
     const front=c.front,epoch=c.epoch,previous=front.continuous?c.replying:undefined;
-    const run=()=>call===c&&!c.closing&&c.front===front&&c.epoch===epoch&&!c.modeApplying?start():Promise.resolve({cancelled:true});
+    const run=()=>call===c&&!c.closing&&!c.skyHarnessSessionId&&c.front===front&&c.epoch===epoch&&!c.modeApplying?start():Promise.resolve({cancelled:true});
     // Qwen owns its native response queue. Continuous providers need the call owner's one spoken-action order.
     const work=previous?previous.then(run,run):run();
     c.replying=work;armAmbient(c);
@@ -218,7 +242,7 @@ export function createVoiceCallSession(options: {
     admission?.admitted!==false&&c.rejoinDeadline===deadline&&(deadline===undefined||now()<deadline);
   const announceRejoin=async(c:Call,generation:number,room:PublishingRoom,admission:Call['roomAdmission'],deadline:number|undefined)=>{
     if(!rejoinCurrent(c,generation,room,admission,deadline))return;
-    const revision=++c.rejoinRevision,extra:CallStateExtra={mode:c.mode};
+    const revision=++c.rejoinRevision,extra=stateProjection(c,{},false);
     await options.onState(c.id,c.live?'live':'connecting',extra);
     if(c.rejoinRevision!==revision||!rejoinCurrent(c,generation,room,admission,deadline))return;
     c.peerPresent=true;delete c.rejoinDeadline;clearTimeout(c.rejoinTimer);
@@ -227,7 +251,7 @@ export function createVoiceCallSession(options: {
   const samePeer=(c:Pick<Call,'source'|'continuity'>,source:NonNullable<CallOpenOptions['source']>,continuity:string)=>
     c.source?.principal_id===source.principal_id&&c.source.device_id===source.device_id&&c.continuity===continuity;
   const voiced=(id:string,pcm:Int16Array|null)=>{try{options.onVoiceAudio?.(id,pcm);}catch(error){fail(error);}};
-  const remember=(c:Call,role:string,text:string)=>{c.history.push(`${role}: ${text.slice(0,1000)}`);while(c.history.length>12)c.history.shift();};
+  const remember=(c:Call,role:string,text:string)=>{c.history.push(`${role}: ${text.slice(0,HISTORY_CHARS)}`);while(c.history.length>HISTORY_LINES)c.history.shift();};
   const sendTurn=(c:Call,turn:CallTurn,audio?:Promise<PromiseSettledResult<CallTurnAudio>>,after?:Promise<void>)=>{
     const earlier=[...c.heardPending].filter(([number])=>number<turn.turn).map(([,pending])=>pending.promise);
     if(after)earlier.push(after);
@@ -256,6 +280,8 @@ export function createVoiceCallSession(options: {
         c.mirroredTurn=Math.max(c.mirroredTurn,number);
         recorded=sendTurn(c,{...turn,speaker,...(voice_attribution?{voice_attribution}:{})},audio);
         if(c.liveInput?.turn===number&&turn.route==='front_only'&&speaker==='owner'&&turn.user===c.liveInput.transcript.text)c.liveInput.archived=recorded;
+      }else if(c.continuous&&identity==='pending'&&turn.user){
+        remember(c,'未确认说话人',turn.user);
       }
       if(heard){void (recorded??Promise.resolve()).then(heard.resolve,heard.reject).finally(()=>{c.heardPending.delete(number);deliverTurns(c);});return;}
     }
@@ -264,8 +290,13 @@ export function createVoiceCallSession(options: {
   const telemetry=new WeakMap<Call,CallTurnTelemetry>();
   const waiting=new WeakMap<Call,{turn:number;timer:ReturnType<typeof setTimeout>}>();
   const clearWaiting=(c:Call,turn?:number)=>{const token=waiting.get(c);if(token&&(turn===undefined||token.turn===turn)){clearTimeout(token.timer);waiting.delete(c);}};
-  const activeInstructions=(c:Call)=>c.instructions;
-  const activeTools=(c:Call)=>c.enrollment?[]:frontTools(c.identity==='owner'&&!c.guestTurn);
+  const scopedFrontInstructions=(instructions:string,vision:boolean,duplex?:boolean,restricted?:boolean)=>{
+    const selected=duplex?instructions.replace(YIMI_CALL,()=>YIMI_CALL_DUPLEX).replace(VERBATIM_DELIVERY+'\n',''):instructions;
+    const scoped=duplex&&restricted?selected+'\n不得发起任何委派。':selected;
+    return vision?scoped:scoped+'\n当前语音前台不接收摄像头画面，不能声称当下看见。只能依据对方所说及主脑明确提供的事实回答。';
+  };
+  const activeInstructions=(c:Call)=>scopedFrontInstructions(c.instructions,c.front.vision!==false,c.front.continuous,c.identity!=='owner'||c.guestTurn||!!c.enrollment);
+  const activeTools=(c:Call,identity=c.identity)=>c.enrollment?[]:frontTools(identity==='owner'&&!c.guestTurn);
   const inputPending=(c:Call)=>c.speaking||c.inputTurns.size>0||!!c.uploading||c.manager?.inputPending()===true;
   const boundary=(c:Call)=>{if(!inputPending(c)){c.boundary?.resolve();delete c.boundary;}};
   const thinkingStatus=(id:string,value:ThinkingStatus,processed_event_id?:string)=>{
@@ -290,6 +321,23 @@ export function createVoiceCallSession(options: {
     return state(c,c.live?'live':'connecting');
   };
   const frontTools=(owner=true)=>owner?[CALL_HANDOFF_TOOL,CALL_OBSERVE_TOOL]:[];
+  const clearLiveTranscript=(c:Call)=>{
+    for(const timer of c.liveHandoffTimers)clearTimeout(timer);
+    c.liveHandoffTimers.clear();c.liveTranscripts=[];delete c.liveCompletedInput;delete c.liveAnswerStart;
+  };
+  const takeLiveTranscript=(c:Call,before:number):FrontTranscript|undefined=>{
+    const parts=c.liveTranscripts.filter(part=>part.end_ms<=before);
+    c.liveTranscripts=c.liveTranscripts.filter(part=>part.end_ms>before);
+    const text=parts.map(part=>part.delta).join('').trim();
+    if(text)return {text,start_ms:Math.min(...parts.map(part=>part.start_ms)),end_ms:Math.max(...parts.map(part=>part.end_ms))};
+  };
+  const recordLiveInput=(c:Call,input:FrontTranscript)=>{
+    c.user+=(c.user?' ':'')+input.text;c.turnIdentities.set(c.turn,c.identity);
+    if(c.identity==='owner')c.liveInput={turn:c.turn,transcript:input};
+    const audio=liveTurnAudio(c,input);if(audio)c.turnAudio.set(c.turn,audio);
+    if(!c.wakePending)options.onTranscript(c.id,c.turn,'user',input.text,undefined,c.identity);
+    if(LOOK_PHRASE.test(input.text))options.onAttention?.('look');
+  };
   const liveTurnAudio=(c:Call,input:FrontTranscript)=>{
     if(!options.resolveTurnAudio)return;
     const start=Math.round(input.start_ms*16),end=Math.round(input.end_ms*16);
@@ -304,19 +352,27 @@ export function createVoiceCallSession(options: {
   };
   const handoffAllowed=(c:Call)=>call===c&&!c.closing&&!c.enrollment&&c.identity==='owner'&&!c.guestTurn;
   const requestHandoff=(c:Call,note:CallHandoff|null,native?:FrontHandoff)=>{
-    check(handoffAllowed(c),'CALL_HANDOFF_DENIED',403);
-    const input=native?.pending_transcript,prior=c.liveInput;
+    if(c.skyHarnessSessionId)return false;
+    const input=native?.pending_transcript,prior=c.liveInput,toolHandoff=!!native&&note!==null;
+    if(!handoffAllowed(c)){
+      check(native&&c.front.note,'CALL_HANDOFF_DENIED',403);
+      if(c.identity==='pending'&&input&&input.text!==c.user.trim())remember(c,'未确认说话人',input.text);
+      void c.front.note({id:`denied:${native.delegation_id}`,kind:'result',task:native.delegation_id,text:'还没确认现在说话的是主人本人，这件事现在办不了。'}).catch(fail);
+      return false;
+    }
+    check(!native||input||toolHandoff,'GPT_LIVE_DELEGATION_TRANSCRIPT_UNAVAILABLE',422);
     const linked=input&&prior&&input.start_ms===prior.transcript.start_ms&&input.end_ms===prior.transcript.end_ms&&input.text===prior.transcript.text?prior:undefined;
-    const archived=linked?.archived,active=linked?.turn===c.turn&&c.user.trim()===input?.text;
-    const number=linked&&(archived||active)?linked.turn:native?++c.nextTurn:c.turn,user=input?.text??c.user.trim();
-    check(native||!handoffs.has(c),'CALL_HANDOFF_ALREADY_REQUESTED',409);
+    const archived=linked?.archived,active=toolHandoff||linked?.turn===c.turn&&c.user.trim()===input?.text;
+    const number=archived?linked!.turn:active||!native?c.turn:++c.nextTurn,user=input?.text??c.user.trim();
+    check(native&&!toolHandoff||!handoffs.has(c),'CALL_HANDOFF_ALREADY_REQUESTED',409);
     check(user||note?.intent,'CALL_HANDOFF_INPUT_REQUIRED',422);
     c.handoffTurns.set(number,native?{id:native.delegation_id,epoch:c.epoch}:null);
     if(native){
       c.acceptedOwnerTurn=Math.max(number,c.acceptedOwnerTurn??number);c.mirroredTurn=Math.max(c.mirroredTurn,number);
       if(archived||active)delete c.liveInput;
-      if(active)handoffs.set(c,null);
+      if(active)handoffs.set(c,note);
       else if(!archived){remember(c,'你',user);options.onTranscript(c.id,number,'user',user,undefined,'owner');}
+      if(toolHandoff)c.turnIdentities.set(number,'owner');
       ownerEngaged(c);
     }else handoffs.set(c,note);
     armAmbient(c);
@@ -325,11 +381,17 @@ export function createVoiceCallSession(options: {
     const voice_attribution=c.voiceAttributions.get(number);
     sendTurn(c,{call_id:c.id,turn:number,user:user||note!.intent,assistant:'',interrupted:false,speaker:'owner',route:'handoff',phase:'handoff',
       ...(note?{handoff:note}:{}),...(voice_attribution?{voice_attribution}:{}),...(archived?{completed_before_handoff:true as const}:{})},
-      input&&!archived?liveTurnAudio(c,input):undefined,archived);
+      toolHandoff?c.turnAudio.get(number):input&&!archived?liveTurnAudio(c,input):undefined,archived);
+    return true;
   };
   const tool=(c:Call,name:string,args:unknown)=>{
     check(call===c&&!c.closing,'VOICE_CALL_SUPERSEDED',409);
+    if(c.skyHarnessSessionId)return {accepted:false};
     check(!c.enrollment,'CALL_ENROLLMENT_TOOL_DENIED',403);
+    if(name==='handoff_to_brain'&&c.front.continuous){
+      const accepted=requestHandoff(c,handoffAllowed(c)?callHandoff(args):null,{delegation_id:crypto.randomUUID()});
+      return accepted?{accepted:true,status:'working',instruction:'主脑已接手。结果会以【主脑·…】消息送到。现在用一句话自然地应一声，然后继续陪主人。'}:{accepted:false};
+    }
     if(name==='observe_call_turn'){
       check(c.identity==='owner'&&!c.guestTurn,'CALL_OBSERVE_DENIED',403);
       const rid=c.response!;
@@ -377,9 +439,12 @@ export function createVoiceCallSession(options: {
   };
   const clearHeld=(c:Call,outcome:CallDelivery='discarded',transfer=false)=>{if(c.held?.timer)clearTimeout(c.held.timer);
     if(!transfer)for(const pcm of c.held?.pcm??[])pcm.credit.release(pcm.samples.length,false);c.held?.resolve(outcome);delete c.held;};
+  // Twice the largest error rate seen in a correct alignment on real recogniser output (8.22 %, 6 of 73), under the 25 % cap.
+  const HEARD_PREFIX_MAX_ERROR_RATE=0.16;
   const truncateReply=(c:Call,played:number|undefined):Promise<string|undefined>=>{
+    const front=c.front;
     const expected=(c.assistant||c.readoutText).trim(),playbacks=c.playbacks,bufferMs=c.playbackBufferMs??PHONE_BUFFER_MS;c.assistant='';c.readoutText='';c.playbacks=[];
-    return Promise.resolve().then(async()=>{
+    const heard=Promise.resolve().then(async()=>{
       const end=played===undefined?0:Math.max(0,played-bufferMs*24);
       const count=playbacks.reduce((n,p)=>n+Math.min(p.end-p.start,Math.max(0,end-p.start)),0);
       const audio=new Int16Array(count);let offset=0;
@@ -399,12 +464,30 @@ export function createVoiceCallSession(options: {
         }
         const normalize=(value:string)=>value.normalize('NFKC').replace(/[\p{P}\p{Z}\s]/gu,'').toLowerCase();
         const target=normalize(transcript);if(!target)return undefined;
-        const chars=Array.from(expected);let prefix='';for(let i=0;i<chars.length;i++){const char=chars[i]!;prefix+=char;const normalized=normalize(prefix);
-          if(normalized===target)return /[\p{Script=Latin}\p{N}]/u.test(char)&&/[\p{Script=Latin}\p{N}]/u.test(chars[i+1]??'')?undefined:prefix;
-          if(!target.startsWith(normalized))return undefined;}
-        return undefined;
+        const chars=Array.from(expected),source:string[]=[],ends:number[]=[];
+        for(let i=0;i<chars.length;i++)for(const ch of Array.from(normalize(chars[i]!))){source.push(ch);ends.push(i+1);}
+        if(!source.length)return undefined;
+        const heardChars=Array.from(target);
+        let prev=new Int32Array(source.length+1),curr=new Int32Array(source.length+1);
+        for(let j=0;j<=source.length;j++)prev[j]=j;
+        for(let i=1;i<=heardChars.length;i++){
+          curr[0]=i;const ch=heardChars[i-1]!;
+          for(let j=1;j<=source.length;j++)curr[j]=Math.min(prev[j]!+1,curr[j-1]!+1,prev[j-1]!+(ch===source[j-1]!?0:1));
+          [prev,curr]=[curr,prev];
+        }
+        let best=1;for(let j=2;j<=source.length;j++)if(prev[j]!<prev[best]!)best=j;
+        if(prev[best]!>Math.floor(HEARD_PREFIX_MAX_ERROR_RATE*Math.max(heardChars.length,best)))return undefined;
+        let cut=ends[best-1]!;
+        while(cut>0&&cut<chars.length&&/[\p{Script=Latin}\p{N}]/u.test(chars[cut-1]!)&&/[\p{Script=Latin}\p{N}]/u.test(chars[cut]!))cut--;
+        return cut?chars.slice(0,cut).join(''):undefined;
       }finally{audio.fill(0);for(const p of playbacks){for(const part of p.pcm)part.fill(0);p.pcm.length=0;}}
     }).catch(()=>undefined);
+    if(front.continuous&&front.heard)void heard.then(prefix=>{
+      if(call!==c||c.closing||c.front!==front||!c.connected)return;
+      const rest=prefix?expected.slice(prefix.length).trim():undefined;
+      return front.heard!(prefix?{prefix,...(rest?{rest}:{})}:{});
+    }).catch(fail);
+    return heard;
   };
   const playoutError=(c:Call,error:unknown)=>{fail(error);if(call===c&&!c.closing){interrupt(c,true);
     c.outputSamples=0;c.manager?.replyEnded();}};
@@ -447,11 +530,14 @@ export function createVoiceCallSession(options: {
     if(cancel&&!c.front.continuous)cancelFront(c);
     if(c.connected)flush(c);
   };
+  const trimOpening=(c:Call,limit:number)=>{
+    while(c.openingSamples>limit){const first=c.opening[0]!,drop=Math.min(first.pcm.length,c.openingSamples-limit);
+      if(drop===first.pcm.length)c.opening.shift();else{first.pcm=first.pcm.subarray(drop);first.offset+=drop;if(first.start!==undefined)first.start+=drop;}c.openingSamples-=drop;}
+  };
   const bufferInput=(c:Call,input:Int16Array[],archive?:PcmArchive,microphone_id?:string)=>{
     void archive?.catch(()=>{});
     for(const pcm of input){c.opening.push({pcm:pcm.slice(),offset:0,...(archive?{archive}:{}),...(microphone_id?{microphone_id}:{})});c.openingSamples+=pcm.length;}
-    while(c.openingSamples>OPENING_KEEP_SAMPLES){const first=c.opening[0]!,drop=Math.min(first.pcm.length,c.openingSamples-OPENING_KEEP_SAMPLES);
-      if(drop===first.pcm.length)c.opening.shift();else{first.pcm=first.pcm.subarray(drop);first.offset+=drop;if(first.start!==undefined)first.start+=drop;}c.openingSamples-=drop;}
+    trimOpening(c,OPENING_KEEP_SAMPLES);
   };
   // Keep the interrupting sentence local until cancellation is acknowledged or the replacement front is ready.
   const cancelFront=(c:Call)=>{
@@ -470,7 +556,9 @@ export function createVoiceCallSession(options: {
   const forward=(c:Call,pcm:Int16Array)=>{
     bufferInput(c,[pcm]);if(c.connected)flush(c);
   };
-  const flush=(c:Call)=>{if(!admitted())return;const buffered=c.opening.filter(frame=>!frame.sent);
+  const flush=(c:Call)=>{if(c.skyHarnessSessionId||!admitted())return;
+    if(c.front.inputAudioBurstMs!==undefined)trimOpening(c,c.front.inputAudioBurstMs*16);
+    const buffered=c.opening.filter(frame=>!frame.sent);
     if(buffered.length){const bytes=Buffer.concat(buffered.map(({pcm})=>Buffer.from(pcm.buffer,pcm.byteOffset,pcm.byteLength)));
       for(const frame of buffered)frame.sent=true;
       const front=c.front,epoch=c.epoch;
@@ -482,14 +570,15 @@ export function createVoiceCallSession(options: {
         }
         if(front.continuous){c.opening=[];c.openingSamples=0;}
       }catch(error){fail(error);}}};
-  type Prepared={front:FrontSession;ready:Promise<void>;closed:boolean;established:boolean;target?:{call:Call;epoch:number}};
+  type Prepared={selection:CallFrontSelection|undefined;front:FrontSession;ready:Promise<void>;closed:boolean;established:boolean;target?:{call:Call;epoch:number}};
   let prepared:Prepared|undefined;
   const unprepare=()=>{const p=prepared;prepared=undefined;if(p&&!p.closed){p.closed=true;p.front.close();}};
   const prepare=()=>{
     if(prepared||call)return;
-    const p:Prepared={front:undefined as unknown as FrontSession,ready:Promise.resolve(),closed:false,established:false};
+    const selection=options.resolveCallFront?.();
+    const p:Prepared={selection,front:undefined as unknown as FrontSession,ready:Promise.resolve(),closed:false,established:false};
     const target=()=>{const t=p.target;return t&&call===t.call&&!t.call.closing&&t.epoch===t.call.epoch?t.call:undefined;};
-    p.front=options.createFront({instructions:frontInstructions({identity:'pending',vision:options.vision!==false,expressive:options.expressive!==false}),delegationEnabled:false,tools:[],
+    p.front=(selection?.create??options.createFront)({instructions:frontInstructions({identity:'pending',vision:selection?.vision??options.vision!==false,expressive:options.expressive!==false}),delegationEnabled:false,tools:[],
       onHandoff:()=>{},onInputTranscript:()=>{},
       onTool:(name,args)=>{const c=target();check(c,'VOICE_CALL_SUPERSEDED',409);return tool(c,name,args);},
       onEvent:event=>{const c=target();if(c)handle(c,event);},onError:error=>{if(!p.closed&&(p.target?target():prepared===p)){const c=target();if(c)frontError(c,error);else fail(error);}},
@@ -508,18 +597,19 @@ export function createVoiceCallSession(options: {
   const connect=async(c:Call,mode=c.conversationMode,promotion?:{instructions:string})=>{
     let epoch=c.epoch+1;
     if(!promotion){
-      c.epoch=epoch;c.liveAudio=[];delete c.liveInput;
+      c.epoch=epoch;c.liveAudio=[];delete c.liveInput;clearLiveTranscript(c);
       for(const frame of c.opening){delete frame.sent;delete frame.start;delete frame.end;}
     }
     const started=now(),trace=(warmed:boolean)=>{try{emitRuntimeEvent({voice_call_stage:'front_connected',call:c.id.slice(-8),at:now(),duration_ms:now()-started,prepared:warmed});}catch{}};
     let front:FrontSession,disconnected=false;
     const valid=()=>call===c&&!c.closing&&epoch===c.epoch&&c.front===front;
+    if(prepared&&(prepared.selection?.revision!==c.selection?.revision||prepared.selection?.role!==c.selection?.role))unprepare();
     if(!promotion&&!c.history.length&&prepared&&!prepared.closed&&!prepared.front.continuous&&
       mode==='chat'&&(c.identity==='pending'||c.mode==='manual'&&!!prepared.front.setInstructions)){
       const p=prepared;prepared=undefined;p.target={call:c,epoch};c.front=front=p.front;
       await duringCall(c,Promise.all([p.ready,c.contextReady,c.startManual?.()]));
       check(valid(),'VOICE_CALL_SUPERSEDED',409);check(!p.closed,'VOICE_CALL_FRONT_CLOSED',502);
-      if(c.identity==='owner'&&p.front.instructionsMutable!==false)await duringCall(c,p.front.setInstructions!(c.instructions,{tools:c.enrollment?[]:frontTools()}));
+      if(c.identity==='owner'&&p.front.instructionsMutable!==false)await duringCall(c,p.front.setInstructions!(activeInstructions(c),{tools:c.enrollment?[]:frontTools()}));
       c.budget.refreshPressure();
       check(valid(),'VOICE_CALL_SUPERSEDED',409);check(!p.closed,'VOICE_CALL_FRONT_CLOSED',502);trace(true);
       return ()=>{check(valid(),'VOICE_CALL_SUPERSEDED',409);check(!p.closed,'VOICE_CALL_FRONT_CLOSED',502);};
@@ -527,18 +617,31 @@ export function createVoiceCallSession(options: {
     unprepare();
     if(c.contextReady)await duringCall(c,c.contextReady);
     check(call===c&&!c.closing&&(promotion||c.epoch===epoch),'VOICE_CALL_SUPERSEDED',409);
-    const instructions=promotion?.instructions??(c.guestTurn?frontInstructions({identity:'guest',enrollment:c.enrollment})+'\n主人已允许回答旁人，仅限公共常识和他们刚说的话。':c.instructions)+(!c.guestTurn&&c.identity==='owner'&&c.history.length?'\n通话仍在继续，不要重新问候。最近的通话：\n'+c.history.join('\n'):'');
-    const make=(identity:CallIdentity,instructions:string)=>options.createFront({conversation_mode:mode,instructions,instructionsFor:vision=>vision?instructions:instructions+'\n当前语音前台不接收摄像头画面，不能声称当下看见。只能依据对方所说及主脑明确提供的事实回答。',
+    const pendingInput=promotion?c.user.trim():'',history=pendingInput?[...c.history,`未确认说话人: ${pendingInput.slice(0,HISTORY_CHARS)}`].slice(-HISTORY_LINES):c.history;
+    const instructions=(promotion?.instructions??(c.guestTurn?frontInstructions({identity:'guest',enrollment:c.enrollment})+'\n主人已允许回答旁人，仅限公共常识和他们刚说的话。':c.instructions))+
+      (!c.guestTurn&&(promotion||c.identity==='owner'&&history.length)?'\n通话仍在继续，不要重新问候。'+(history.length?'\n最近的通话：\n'+history.join('\n'):''):'');
+    const make=(identity:CallIdentity,instructions:string)=>c.createFront({conversation_mode:mode,reader_instructions:options.thinking_mode?.reader_instructions,instructions,
+      instructionsFor:(vision,duplex)=>scopedFrontInstructions(instructions,vision,duplex,identity!=='owner'||c.guestTurn||!!c.enrollment),
       delegationEnabled:identity==='owner'&&!c.guestTurn&&!c.enrollment,
       tools:identity==='owner'?activeTools(c):[],onTool:(name,args)=>{check(valid(),'VOICE_CALL_SUPERSEDED',409);return tool(c,name,args);},
-      onHandoff:handoff=>{if(valid())try{requestHandoff(c,null,handoff);}catch(error){fail(error);}},
-      onInputTranscript:input=>{if(valid()){
-        c.user+=(c.user?' ':'')+input.text;c.turnIdentities.set(c.turn,c.identity);
-        if(c.identity==='owner')c.liveInput={turn:c.turn,transcript:input};
-        const audio=liveTurnAudio(c,input);if(audio)c.turnAudio.set(c.turn,audio);
-        if(!c.wakePending)options.onTranscript(c.id,c.turn,'user',input.text,undefined,c.identity);
-      }},
-      onEvent:event=>{if(valid()||event.type==='voice.provider_fallback'&&call===c&&!c.closing)handle(c,event);},onError:error=>{if(valid())frontError(c,error);},
+      onHandoff:handoff=>{
+        if(!valid())return;
+        if(handoff.pending_transcript||handoff.offset_ms===undefined){try{requestHandoff(c,null,handoff);}catch(error){fail(error);}return;}
+        // Input transcript deltas can trail the delegation on the primary socket.
+        const at=handoff.offset_ms,timer=setTimeout(()=>{
+          c.liveHandoffTimers.delete(timer);
+          if(valid()){
+            const prior=c.liveCompletedInput;
+            const input=takeLiveTranscript(c,at)??(prior&&prior.transcript.end_ms<=at&&at<=prior.answerStart?prior.transcript:undefined);
+            if(input)delete c.liveCompletedInput;
+            try{requestHandoff(c,null,{delegation_id:handoff.delegation_id,...(input?{pending_transcript:input}:{})});}catch(error){fail(error);}
+          }
+          armAmbient(c);
+        },500).unref();
+        c.liveHandoffTimers.add(timer);armAmbient(c);
+      },
+      onInputTranscript:input=>{if(valid())recordLiveInput(c,input);},
+      onEvent:event=>{if(valid()||call===c&&(event.type==='voice.input_audio_drop'||event.type==='voice.provider_fallback'&&!c.closing))handle(c,event);},onError:error=>{if(valid())frontError(c,error);},
       onClose:()=>{disconnected=true;if(!valid())return;c.connected=false;if(c.live&&!c.reconnecting&&!c.modeApplying)void reconnect(c);}});
     front=make(promotion?'owner':c.identity,instructions);
     let restricted:string|undefined;
@@ -550,6 +653,7 @@ export function createVoiceCallSession(options: {
     if(!promotion){c.front=front;if(restricted)c.identity='pending';}
     if(!front.continuous)c.budget.refreshPressure();
     try{
+      if(!front.continuous&&c.continuous){c.vad?.close();delete c.vad;c.speakerGate?.reset();delete c.speakerGate;}
       const manual=front.continuous?undefined:c.startManual?.();
       await duringCall(c,Promise.all([front.connect(),manual]));
       check(!disconnected,'VOICE_CALL_FRONT_CLOSED',502);
@@ -559,14 +663,14 @@ export function createVoiceCallSession(options: {
         check(front.continuous&&!disconnected,'VOICE_CALL_FRONT_CLOSED',502);
         const previous=c.front;epoch=c.epoch+1;
         interrupt(c,true);if(c.user.trim())finishTurn(c,false);
-        c.front=front;c.epoch=epoch;c.identityRevision++;c.identity='owner';c.instructions=instructions;c.liveAudio=[];delete c.liveInput;
+        c.front=front;c.epoch=epoch;c.identityRevision++;c.identity='owner';c.instructions=promotion.instructions;c.liveAudio=[];delete c.liveInput;clearLiveTranscript(c);
         previous.close();
       }else if(front.continuous){
         if(restricted)c.instructions=restricted;
         if(c.manager){await c.manager.close();delete c.manager;c.vad?.close();delete c.vad;}
-        c.continuous=true;c.startIdentity?.();
+        c.continuous=true;c.startIdentity?.();if(!c.vad)c.startOnset?.();
       }else{
-        if(restricted){c.identity='owner';await duringCall(c,front.setInstructions!(instructions,{tools:activeTools(c),conversation_mode:mode}));}
+        if(restricted){c.identity='owner';await duringCall(c,front.setInstructions!(scopedFrontInstructions(instructions,front.vision!==false),{tools:activeTools(c),conversation_mode:mode}));}
         c.continuous=false;c.liveIdentity?.close();await c.startManual?.();
       }
       if(c.front.vision===false)delete c.image;
@@ -598,7 +702,7 @@ export function createVoiceCallSession(options: {
     if(c.manager)void finishInputText(c);
     const audible=c.pendingTurns.get(c.turn-1);if(c.playing&&audible)audible.interrupted=true;
     c.replayTurns=c.manager?[]:[...c.inputTurns.values(),...c.replayTurns];if(!c.manager)c.inputTurns.clear();c.replayReplies=[];
-    c.connected=false;interrupt(c,true);c.epoch++;c.front.close();
+    c.connected=false;c.speakerGate?.reset();interrupt(c,true);c.epoch++;clearLiveTranscript(c);c.front.close();
     if(c.user||c.assistant)finishTurn(c,true);
     const work=Promise.resolve().then(async()=>{
       if(continuous)await Promise.all([...c.heardPending.values()].map(pending=>pending.promise));
@@ -606,7 +710,7 @@ export function createVoiceCallSession(options: {
         c.reconnectAttempts++;
         if(call!==c||c.closing)return;
         try{await connect(c);if(call!==c||c.closing){c.front.close();return;}c.connected=true;flush(c);if(!awaitingDialOwner(c))c.manager?.transportReady();check(c.connected,'VOICE_CALL_FRONT_CLOSED',502);return;}
-        catch{c.epoch++;c.front.close();if(attempt<2)await new Promise(resolve=>setTimeout(resolve,250*(attempt+1)));}
+        catch{c.epoch++;clearLiveTranscript(c);c.front.close();if(attempt<2)await new Promise(resolve=>setTimeout(resolve,250*(attempt+1)));}
       }
       if(call===c&&!c.closing)throw new ContractError('VOICE_CALL_RECONNECT_FAILED',502);
     }).catch(error=>{fail(error);if(call===c&&!c.closing)void close(c.id,'error','VOICE_CALL_RECONNECT_FAILED').catch(fail);});
@@ -623,7 +727,21 @@ export function createVoiceCallSession(options: {
   };
   const handle=(c:Call,event:Record<string,unknown>)=>{
     const type=String(event.type),rid=String(event.response_id??(event.response as {id?:string})?.id??'');
+    if(c.skyHarnessSessionId&&type.startsWith('response.'))return;
     if(type==='voice.input_activity'){if(c.identity==='owner')ownerEngaged(c);return;}
+    if(type==='voice.input_transcript.delta'){
+      const start_ms=Number(event.start_ms),end_ms=Number(event.end_ms);
+      if(end_ms>start_ms){
+        c.liveTranscripts=c.liveTranscripts.filter(part=>part.end_ms>end_ms-60000);
+        c.liveTranscripts.push({delta:String(event.delta??''),start_ms,end_ms});
+      }
+      return;
+    }
+    if(type==='voice.input_audio_drop'||type==='voice.input_audio_rate_limit'){
+      const {type:stage,...fields}=event as VoiceInputDiagnostic;
+      const diagnostic={voice_call_stage:stage,call_id:c.id,...fields,at:now()};
+      emitRuntimeEvent(diagnostic);options.onDiagnostic?.(diagnostic);return;
+    }
     if(type==='voice.provider_fallback'){
       const diagnostic={voice_call_stage:'provider_fallback',code:event.reason==='configuration_unavailable'?'OPENAI_CONFIGURATION_UNAVAILABLE_USING_QWEN':'OPENAI_UNREACHABLE_USING_QWEN',at:now()};
       emitRuntimeEvent(diagnostic);options.onDiagnostic?.(diagnostic);return;
@@ -663,6 +781,7 @@ export function createVoiceCallSession(options: {
     const suppressed=voiceContext?.suppressed===true;
     if(suppressed&&rid)c.dropped.add(rid);
     if(type==='response.created'){
+      delete c.liveAnswerStart;
       if(readout&&!c.playbacks.length)c.readoutText='';
       if(c.held&&c.held.id!==rid||c.response&&c.response!==rid&&!c.played.has(c.response))dropUnheard(c,false);
       c.response=rid;if(voiceContext?.source_turn===undefined)delete c.responseSourceTurn;else c.responseSourceTurn=voiceContext.source_turn;
@@ -723,8 +842,16 @@ export function createVoiceCallSession(options: {
     }else if(/^response\.(output_)?audio_transcript\.delta$/.test(type)&&typeof event.delta==='string'){
       if(!c.completed.has(rid)&&!c.dropped.has(rid)&&(!c.response||rid===c.response)){
         if(readout)c.readoutText+=event.delta;else c.assistant+=event.delta;
+        if(!voiceContext?.output_id&&typeof event.start_ms==='number')c.liveAnswerStart??=event.start_ms;
       }
     }else if((type==='response.done'||type==='voice.output_idle')&&!c.completed.has(rid)){
+      if(type==='voice.output_idle'){
+        const answerStart=c.liveAnswerStart;delete c.liveAnswerStart;
+        if(answerStart!==undefined&&!c.liveHandoffTimers.size){
+          const input=takeLiveTranscript(c,answerStart);
+          if(input){c.liveCompletedInput={transcript:input,answerStart};recordLiveInput(c,input);}
+        }
+      }
       if(c.source&&c.response===rid)options.onReplyState?.(c.source,c.id,sourceTurn,false);
       telemetry.get(c)?.usage(sourceTurn,rid,(event.response as {usage?:unknown})?.usage);
       // Native tool-only replies must retain their function items for the queued spoken continuation.
@@ -774,12 +901,14 @@ export function createVoiceCallSession(options: {
     const reset=(sid:string)=>{try{options.onPlaybackReset?.(id,sid);}catch(error){fail(error);}};
     const outputError=(error:unknown)=>{if(/VOICE_CALL_(?:PCM_|PLAYOUT_FAILED)/.test(String(error)))playoutError(c,error);else fail(error);};
     const identity:CallIdentity=mode==='ambient'?'pending':'owner';
-    const c:Call={conversationMode:extra.conversation_mode??'chat',modeUpdates:Promise.resolve(),modeControls:new Map(),mutedTurns:new Set(),mutedMessages:new Set(),avatar:extra.avatar===true,automatic,pendingWork:false,mirrors:new Map(),...(extra.wake_word&&!options.captureActive?.()?{captureGate:Promise.withResolvers<boolean>()}:{}),wakeAudio:extra.wake_word===true,wakePending:extra.wake_word===true,id,mode,intent,identity,room,roomAdmission:liveKitCloudRoomAdmission(room),source:extra.source,continuity:extra.continuity,rejoinRevision:0,peerGeneration:0,peerPresent:true,live:false,connected:false,epoch:0,turn:0,nextTurn:0,mirroredTurn:-1,localInput:0,user:'',assistant:'',readoutText:'',dropped:new Set(),completed:new Set(),completedNormally:new Set(),speaking:false,
+    let selection:CallFrontSelection|undefined;
+    try{selection=options.resolveCallFront?.();}catch(error){unprepare();throw error;}
+    const c:Call={selection,createFront:selection?.create??options.createFront,vision:selection?.vision??options.vision!==false,conversationMode:extra.conversation_mode??'chat',modeUpdates:Promise.resolve(),modeControls:new Map(),mutedTurns:new Set(),mutedMessages:new Set(),avatar:extra.avatar===true,automatic,pendingWork:false,mirrors:new Map(),...(extra.wake_word&&!options.captureActive?.()?{captureGate:Promise.withResolvers<boolean>()}:{}),wakeAudio:extra.wake_word===true,wakePending:extra.wake_word===true,id,mode,intent,identity,room,roomAdmission:liveKitCloudRoomAdmission(room),source:extra.source,continuity:extra.continuity,rejoinRevision:0,peerGeneration:0,peerPresent:true,live:false,connected:false,epoch:0,turn:0,nextTurn:0,mirroredTurn:-1,localInput:0,user:'',assistant:'',readoutText:'',dropped:new Set(),completed:new Set(),completedNormally:new Set(),speaking:false,
       playing:false,playbackRevision:0,outputSamples:0,playbacks:[],heardPending:new Map(),streamedSamples:0,openedAt:now(),heardOpening:false,detectorAbort:new AbortController(),played:new Set(),
       budget,output:options.createPlayout?options.createPlayout(room,id,reset,outputError,mode,budget,{...extra,onPlayed:(pcm,position)=>{if(!c.wakePending)options.onPlayedAudio?.(id,pcm,position);}}):createCallPlayout(room,id,reset,outputError,budget,pcm=>{if(!c.wakePending)options.onPlayedAudio?.(id,pcm);}),
       front:undefined as unknown as FrontSession,
-      enrollment:extra.enrollment_instructions,instructions:frontInstructions({enrollment:extra.enrollment_instructions,identity,vision:options.vision!==false,expressive:options.expressive!==false,...(typeof extra.context==='string'?{context:extra.context}:{})}),
-      guestTurn:false,ready:Promise.withResolvers<void>(),history:[],inputTurns:new Map(),inputText:new Map(),manualInputs:[],turnIdentities:new Map(),voiceAttributions:new Map(),pendingTurns:new Map(),turnAudio:new Map(),liveAudio:[],handoffTurns:new Map(),replayTurns:[],replayReplies:[],identityRevision:0,opening:[],openingSamples:0,window:{start_ms:extra.heard_start_ms??now()},reconnectAt:0,reconnectAttempts:0};
+      enrollment:extra.enrollment_instructions,instructions:frontInstructions({enrollment:extra.enrollment_instructions,identity,vision:selection?.vision??options.vision!==false,expressive:options.expressive!==false,...(typeof extra.context==='string'?{context:extra.context}:{})}),
+      guestTurn:false,ready:Promise.withResolvers<void>(),history:[],inputTurns:new Map(),inputText:new Map(),manualInputs:[],turnIdentities:new Map(),voiceAttributions:new Map(),pendingTurns:new Map(),turnAudio:new Map(),liveAudio:[],liveTranscripts:[],liveHandoffTimers:new Set(),handoffTurns:new Map(),replayTurns:[],replayReplies:[],identityRevision:0,opening:[],openingSamples:0,window:{start_ms:extra.heard_start_ms??now()},reconnectAt:0,reconnectAttempts:0};
     call=c;windows.push(c.window);
     telemetry.set(c,new CallTurnTelemetry(c.id,now,event=>{emitRuntimeEvent(event);options.onDiagnostic?.(event);}));
     // device_id binds this call to its terminal for the release ICE gate (call -> device -> LiveKit track -> participant).
@@ -788,7 +917,7 @@ export function createVoiceCallSession(options: {
     if(typeof extra.context==='function'&&!awaitingDialOwner(c)){const context=extra.context;c.contextReady=duringCall(c,Promise.resolve().then(()=>context(c.detectorAbort.signal))).then(context=>{
       ownerContext=context;
       check(call===c&&!c.closing,'VOICE_CALL_SUPERSEDED',409);
-      c.instructions=frontInstructions({enrollment:c.enrollment,identity,vision:options.vision!==false,expressive:options.expressive!==false,...(context?{context}:{})});
+      c.instructions=frontInstructions({enrollment:c.enrollment,identity,vision:c.vision,expressive:options.expressive!==false,...(context?{context}:{})});
       emitRuntimeEvent({voice_call_stage:'context_ready',call:c.id.slice(-8),at:now(),since_open_ms:now()-c.openedAt});
     });void c.contextReady.catch(()=>{});}
     try{
@@ -800,6 +929,68 @@ export function createVoiceCallSession(options: {
     const channel=()=>options.speechChannel?.(c.source)??callSpeechChannel(c.source,extra.video===true);
     const trustCall=c.intent==='dial';
     const priorSealing=[...sealing];
+    let sharedSpeechIdentity:ReturnType<typeof createCallSpeechIdentity>|undefined;
+    const speechIdentityForCall=()=>sharedSpeechIdentity??=createCallSpeechIdentity({registry:options.voiceprint,enrollment:!!c.enrollment,learning_call_id:c.id,
+      ...(c.source?{trust_scope:{principal_id:c.source.principal_id,device_id:c.source.device_id},...(trustCall?{call_id:c.id}:{})}:{}),
+      signal:c.detectorAbort.signal,channel,identify:async(samples,ms,signal,observed,cache,interruptOnly,microphone_id,learning)=>{await Promise.all(priorSealing);return options.identifySpeech!(samples,ms,signal,observed,cache,{source:c.source,call_id:c.id,trust_call:trustCall,...(microphone_id?{microphone_id}:{}),...(interruptOnly?{interrupt:true}:{}),...(learning===false?{learning:false}:{})});}});
+    c.startOnset=()=>{
+      const {openVad,identifySpeech,transcribeSpeech}=options;
+      if(!openVad||!identifySpeech)return;
+      const gate=createContinuousSpeakerGate<PcmArchive>({
+        emitFrames:frames=>{
+          for(const f of frames)bufferInput(c,[f.pcm],f.archive,f.microphone_id);
+          if(c.connected)flush(c);
+        },
+      });
+      c.speakerGate=gate;
+      const identify=speechIdentityForCall().identify,min=options.turns?.config.interrupt_min_speech_ms??CALL_TURN_POLICY.interrupt_min_speech_ms;
+      let utterance={start:now(),embeddings:new Map<number,Float32Array>(),blocked:false,verifying:false,ended:false,revision:-1};
+      c.vad=callVad(openVad,(_active,_barge,detail,onsetAt)=>{
+        if(call!==c||c.closing||!c.continuous||c.identity!=='owner'||c.enrollment)return;
+        if(!detail){
+          utterance={start:onsetAt??now(),embeddings:new Map(),blocked:false,verifying:false,ended:false,revision:c.playing?c.playbackRevision:-1};
+          gate.onUtteranceStart();
+          return;
+        }
+        const speech=utterance,isEnd=detail.reason==='end';
+        if(speech.ended)return;
+        const endSpeech=()=>{if(isEnd&&utterance===speech){speech.ended=true;gate.onUtteranceEnd();}};
+        if(speech.blocked||gate.state==='rejected'){endSpeech();return;}
+        if(gate.state==='idle'&&!isEnd)gate.onUtteranceStart();
+        const needGate=gate.state==='verifying';
+        const needInterrupt=!!transcribeSpeech&&c.connected&&c.playing&&!c.cancelling&&(speech.revision<0?(speech.revision=c.playbackRevision,true):speech.revision===c.playbackRevision);
+        if(!needGate&&!needInterrupt||!interruptWindow(detail,min)||detail.microphone_id===null){endSpeech();return;}
+        const verify=detail.reason==='verify';
+        if(verify&&speech.verifying)return;
+        if(verify)speech.verifying=true;
+        const front=c.front,epoch=c.epoch;
+        const voiceWork=identify(detail.samples,detail.samples.length/16,c.detectorAbort.signal,
+          new Date(speech.start+detail.speech_ms).toISOString(),speech.embeddings,true,detail.microphone_id??undefined);
+        const textWork=needInterrupt?transcribeSpeech!(detail.asr_samples,c.detectorAbort.signal).then(callSpeechText):Promise.resolve('');
+        void Promise.all([voiceWork,textWork]).then(([acoustic,text])=>{
+          if(call!==c||c.closing||c.epoch!==epoch||utterance!==speech||speech.ended)return;
+          const voice=onsetVoice(acoustic);
+          if(gate.state==='verifying'&&gate.applyVerdict(voice,detail.speech_ms,isEnd)==='rejected')speech.blocked=true;
+          if(voice.knownOther)speech.blocked=true;
+          if(needInterrupt&&!speech.blocked&&c.connected&&c.front===front&&c.playing&&c.playbackRevision===speech.revision&&!c.cancelling){
+            const reason=decideContinuousInterrupt({detail,voice,text,blocked:speech.blocked,interrupt_min_speech_ms:min});
+            if(reason){
+              const work=Promise.resolve().then(()=>front.cancel?.()).catch(fail).finally(()=>{if(c.cancelling===work)delete c.cancelling;});
+              c.cancelling=work;
+              emitRuntimeEvent({voice_call_stage:'interrupt_decision',call:c.id.slice(-8),reason,window_ms:detail.speech_ms,onset_to_confirm_ms:now()-speech.start,at:now()});
+              interrupt(c,true);
+            }
+          }
+          endSpeech();
+        }).catch(error=>{
+          if(call!==c||c.closing||c.epoch!==epoch||utterance!==speech||speech.ended)return;
+          speech.blocked=true;
+          if(gate.state==='verifying')gate.applyVerdict(onsetVoice(false),detail.speech_ms,true);
+          endSpeech();
+          fail(error);
+        }).finally(()=>{if(verify)speech.verifying=false;});
+      },fail,options.openKeywords,min,now);
+    };
     if(c.source)c.detectorAbort.signal.addEventListener('abort',()=>options.voiceprint?.closeTrustCall(c.source!,c.id),{once:true});
     const confirm=options.confirmSpeech&&c.source&&c.continuity?async(text:string,references:TurnAudioReferences,signal:AbortSignal)=>{
       const turn=++c.nextTurn, audio=references.length&&options.resolveTurnAudio?await options.resolveTurnAudio(references):undefined;
@@ -810,25 +1001,42 @@ export function createVoiceCallSession(options: {
       if(c.enrollment)return;
       const {openVad,identifySpeech}=options;
       if(!openVad||!identifySpeech){fail(new ContractError('GPT_LIVE_LOCAL_VOICE_AUTHORITY_REQUIRED',409));return;}
+      let confirmationRequested=false,promoting=false;
       c.liveIdentity=createCallIdentityDecision({open:openVad,signal:c.detectorAbort.signal,onError:fail,
-        identify:(samples,ms,signal,microphone_id)=>identifySpeech(samples,ms,signal,undefined,undefined,
-          {source:c.source,call_id:c.id,trust_call:trustCall,learning:false,...(microphone_id?{microphone_id}:{})}),
+        identify:(samples,ms,signal,microphone_id)=>speechIdentityForCall().identify(samples,ms,signal,undefined,undefined,undefined,microphone_id,false),
         decide:decision=>{
           const {confirmation,...result}=decision, diagnostic={voice_call_stage:'call_identity',call_id:c.id,elapsed_ms:now()-c.openedAt,...result};
           emitRuntimeEvent(diagnostic);options.onDiagnostic?.(diagnostic);
+          if(promoting||call!==c||c.closing||!c.continuous||c.identity!=='pending')return;
+          if(decision.verdict==='owner')promoting=true;
+          else{
+            if(confirmationRequested||!confirmation||!confirm||!options.transcribeSpeech||!trustCall&&confirmation.kind!=='uncertain')return;
+            confirmationRequested=true;
+          }
           const work=Promise.resolve().then(async()=>{
             const signal=c.detectorAbort.signal;
-            if(decision.verdict!=='owner'){
-              if(!confirmation||!confirm||!options.transcribeSpeech||!trustCall&&confirmation.kind!=='uncertain')return false;
-              const transcript=await options.transcribeSpeech(confirmation.samples,signal);
-              if(!await confirm(typeof transcript==='string'?transcript:transcript.text,confirmation.references,signal))return false;
+            if(confirmation){
+              const transcript=await options.transcribeSpeech!(confirmation.samples,signal);
+              const references=options.resolveTurnAudio?await confirmation.references:[];
+              if(promoting||!await confirm!(typeof transcript==='string'?transcript:transcript.text,references,signal)||promoting)return false;
+              promoting=true;c.liveIdentity?.close();
+              if(confirmation.embedding)await speechIdentityForCall().confirm(confirmation.samples,confirmation.samples.length/16,new Date(now()).toISOString(),confirmation.embedding,confirmation.microphone_id);
             }
-            if(call!==c||c.closing||!c.continuous)return false;
+            if(call!==c||c.closing||!c.continuous||c.identity!=='pending')return false;
             c.wakePending=false;c.captureGate?.resolve(true);ownerEngaged(c);
             const context=typeof extra.context==='function'&&!c.contextReady?await extra.context(signal):ownerContext;
             await c.modeApplying?.promise;
             const instructions=frontInstructions({identity:'owner',...(context?{context}:{})});
-            await connect(c,c.conversationMode,{instructions:`${instructions}\n通话仍在继续，不要重新问候。`});
+            await duringCall(c,c.ready.promise);
+            if(c.front.instructionsMutable!==false)await c.reconnecting;
+            const {front,epoch}=c;
+            if(front.setInstructions&&front.instructionsMutable!==false){
+              const current=()=>call===c&&!c.closing&&c.connected&&c.epoch===epoch&&c.front===front&&c.continuous&&c.identity==='pending';
+              check(current(),'VOICE_CALL_SUPERSEDED',409);
+              await duringCall(c,front.setInstructions(scopedFrontInstructions(instructions,front.vision!==false,true),{tools:activeTools(c,'owner')}));
+              check(current(),'VOICE_CALL_SUPERSEDED',409);
+              c.identityRevision++;c.identity='owner';c.instructions=instructions;
+            }else await connect(c,c.conversationMode,{instructions});
             return true;
           }).catch(error=>{if(!c.closing)fail(error);return false;});
           c.identifying=work;void work.finally(()=>{if(c.identifying===work)delete c.identifying;});
@@ -838,9 +1046,7 @@ export function createVoiceCallSession(options: {
     if(managed)c.startManual=async()=>{
     if(c.manager)return c.vad?.ready;
     check(options.openVad&&options.identifySpeech&&options.transcribeSpeech&&options.classifySpeech,'CALL_TURN_DETECTORS_REQUIRED');
-    const speechIdentity=createCallSpeechIdentity({registry:options.voiceprint,enrollment:!!c.enrollment,learning_call_id:c.id,
-      ...(c.source?{trust_scope:{principal_id:c.source.principal_id,device_id:c.source.device_id},...(trustCall?{call_id:c.id}:{})}:{}),
-      signal:c.detectorAbort.signal,channel,identify:async(samples,ms,signal,observed,cache,interruptOnly,microphone_id)=>{await Promise.all(priorSealing);return options.identifySpeech!(samples,ms,signal,observed,cache,{source:c.source,call_id:c.id,trust_call:trustCall,...(microphone_id?{microphone_id}:{}),...(interruptOnly?{interrupt:true}:{})});}});
+    const speechIdentity=speechIdentityForCall();
     c.manager=createCallTurnManager({
       control:(text,intent,alreadyCommitted)=>{
         if(call!==c||c.closing)return false;
@@ -876,13 +1082,13 @@ export function createVoiceCallSession(options: {
       observation:(text,speaker,references)=>observationTurn(c,text,speaker,references),
       stream:samples=>{
         if(!samples){if(c.streamedSamples&&c.connected)c.front.clearInput?.();c.streamedSamples=0;c.opening=[];c.openingSamples=0;return true;}
-        if(!c.connected||awaitingDialOwner(c)||c.modeApplying||c.uploading||c.guestTurn||!c.front.clearInput)return false;
+        if(c.skyHarnessSessionId||!c.connected||awaitingDialOwner(c)||c.modeApplying||c.uploading||c.guestTurn||!c.front.clearInput)return false;
         forward(c,Int16Array.from(samples,v=>Math.max(-32768,Math.min(32767,Math.round(v*32768)))));c.streamedSamples+=samples.length;return true;
       },
       commit:async(samples,owner,text,isCurrent,references,voice_attribution)=>{
         const previousUpload=c.uploading,upload=Promise.withResolvers<void>();c.uploading=upload.promise;
         const identityRevision=c.identityRevision;
-        const valid=()=>(call===c&&!c.closing||!!c.managerClosing)&&identityRevision===c.identityRevision&&isCurrent();
+        const valid=()=>!c.skyHarnessSessionId&&(call===c&&!c.closing||!!c.managerClosing)&&identityRevision===c.identityRevision&&isCurrent();
         let front:FrontSession,epoch:number,inputTurn:number;
         try{
           await previousUpload;await c.ready.promise;await c.modeApplying?.promise;if(!valid())return;
@@ -892,7 +1098,7 @@ export function createVoiceCallSession(options: {
           if(c.guestTurn===owner){
             finishInputText(c);
             if(!c.managerClosing){
-              c.guestTurn=!owner;c.connected=false;c.epoch++;c.front.close();c.opening=[];c.openingSamples=0;c.streamedSamples=0;
+              c.guestTurn=!owner;c.connected=false;c.epoch++;clearLiveTranscript(c);c.front.close();c.opening=[];c.openingSamples=0;c.streamedSamples=0;
               c.replayTurns=[];c.replayReplies=[];deliverTurns(c);
               const switching=connect(c).then(()=>{if(call===c&&!c.closing&&identityRevision===c.identityRevision)c.connected=true;});c.reconnecting=switching;
               try{await switching;}finally{if(c.reconnecting===switching)delete c.reconnecting;}
@@ -915,7 +1121,7 @@ export function createVoiceCallSession(options: {
             for(let offset=0;offset<pcm.length;offset+=COMMIT_FRAME_SAMPLES){
               await front.audioSent?.();while(c.cancelling)await c.cancelling;
               // A replaced front already replayed this turn through transportChanged.
-              if((call!==c||c.closing)&&c.managerClosing!=='front'||c.front!==front||c.epoch!==epoch||!c.connected)return;
+              if(c.skyHarnessSessionId||(call!==c||c.closing)&&c.managerClosing!=='front'||c.front!==front||c.epoch!==epoch||!c.connected)return;
               forward(c,pcm.subarray(offset,offset+COMMIT_FRAME_SAMPLES));
             }
             if(owner&&c.image&&front.vision!==false)front.appendImage?.(c.image);
@@ -997,6 +1203,7 @@ export function createVoiceCallSession(options: {
     const c=call;if(!c||c.id!==id)return closingCalls.get(id)??Promise.resolve(false);
     if(c.closing)return c.closing.then(()=>true);
     const done=Promise.withResolvers<void>();c.closing=done.promise;clearWaiting(c);c.stopWork?.();
+    if(c.skyHarnessSessionId)options.onSkyHarnessCallClosed?.(c.id,c.skyHarnessSessionId);
     const presented=done.promise.then(()=>true);closingCalls.set(id,presented);
     const failedState=error_code===undefined?undefined:state(c,'failed',{reason,error_code});
     c.captureGate?.resolve(false);c.boundary?.resolve();const closingState=failedState?Promise.allSettled([failedState]).then(()=>state(c,'closing',{reason})):state(c,'closing',{reason});if(c.live)c.window.end_ms=now();else windows.splice(windows.indexOf(c.window),1);
@@ -1007,11 +1214,11 @@ export function createVoiceCallSession(options: {
     c.liveIdentity?.close();
     if(!c.continuous&&c.replying&&!c.cancelling)try{const cancelled=c.front.cancel?.();if(cancelled){const work=Promise.resolve(cancelled);c.cancelling=work;
       void work.then(()=>{if(c.cancelling===work)delete c.cancelling;},error=>{if(c.cancelling===work)delete c.cancelling;fail(error);});}}catch(error){fail(error);}
-    c.live=false;clearTimeout(c.rejoinTimer);clearTimeout(c.wakeTimer);
+    c.live=false;clearTimeout(c.rejoinTimer);clearTimeout(c.wakeTimer);clearLiveTranscript(c);
     const terminal=c.wakePending?undefined:c.vad?.finish();
     const observation=terminal?c.manager?.finalObservation(terminal):undefined;
     const managerClose=Promise.allSettled([observation,...c.inputText.values()]).then(()=>c.manager?.close());
-    if(c.wakePending||!c.manager)c.vad?.close();c.opening=[];c.openingSamples=0;c.liveAudio=[];
+    c.speakerGate?.reset();if(c.wakePending||!c.manager)c.vad?.close();c.opening=[];c.openingSamples=0;c.liveAudio=[];
     const played=c.playing?c.output.playedSamples?.():undefined;
     const completedPlayback=played!==undefined&&c.playbacks.length>0&&c.playbacks.every(p=>c.completedNormally.has(p.id)&&played>=p.end);
     const closingOutput=c.output.close(),heard=c.playing&&c.playbacks.length&&!completedPlayback?truncateReply(c,played):undefined;c.playbacks=[];
@@ -1022,7 +1229,7 @@ export function createVoiceCallSession(options: {
       const observed=await Promise.allSettled([observation]);
       if(c.managerClosing==='front')try{c.front?.close();}catch(error){fail(error);}
       await c.manager?.observationsSettled();
-      delete c.managerClosing;c.detectorAbort.abort(new ContractError('VOICE_CALL_SUPERSEDED',409));c.connected=false;c.epoch++;
+      delete c.managerClosing;c.detectorAbort.abort(new ContractError('VOICE_CALL_SUPERSEDED',409));c.connected=false;c.epoch++;clearLiveTranscript(c);
       c.budget.reset();
       const texts=[...c.inputText].map(async([item,pending])=>{
         const text=(await pending).trim(),number=c.inputTurns.get(item);if(number===undefined)return;
@@ -1063,8 +1270,8 @@ export function createVoiceCallSession(options: {
     const pending=c.identity==='pending',reminderPickup=c.pickupReminder,revision=++c.identityRevision;
     if(pending&&identity==='owner'||awaitingDialOwner(c)&&identity!=='guest')c.manager?.transportChanged();else c.manager?.identityChanged();
     c.connected=false;
-    if(!pending||reminderPickup){clearIdentityTurns(c);interrupt(c,true);c.epoch++;c.front.close();c.history=[];c.opening=[];c.openingSamples=0;
-      c.instructions=frontInstructions({enrollment:c.enrollment,identity,vision:options.vision!==false,expressive:options.expressive!==false});}
+    if(!pending||reminderPickup){clearIdentityTurns(c);interrupt(c,true);c.epoch++;clearLiveTranscript(c);c.front.close();c.history=[];c.opening=[];c.openingSamples=0;
+      c.instructions=frontInstructions({enrollment:c.enrollment,identity,vision:c.vision,expressive:options.expressive!==false});}
     c.identity=identity;
     const work=Promise.resolve().then(async()=>{
       const owner=identity==='owner'?await duringCall(c,Promise.resolve(context?.())):undefined;
@@ -1074,8 +1281,8 @@ export function createVoiceCallSession(options: {
       await c.reconnecting;
       if(call!==c||c.closing||revision!==c.identityRevision)return false;
       clearIdentityTurns(c);
-      interrupt(c,true);c.epoch++;c.front.close();c.history=[];
-      c.instructions=frontInstructions({enrollment:c.enrollment,identity,vision:options.vision!==false,expressive:options.expressive!==false,...(owner?{context:owner}:{})});
+      interrupt(c,true);c.epoch++;clearLiveTranscript(c);c.front.close();c.history=[];
+      c.instructions=frontInstructions({enrollment:c.enrollment,identity,vision:c.vision,expressive:options.expressive!==false,...(owner?{context:owner}:{})});
       await connect(c);
       if(call!==c||c.closing||revision!==c.identityRevision)return false;
       c.connected=true;if(identity==='owner')c.manager?.identityReady();flush(c);if(!awaitingDialOwner(c))c.manager?.transportReady();return true;
@@ -1103,10 +1310,10 @@ export function createVoiceCallSession(options: {
         interrupt(c,true);if(c.user.trim()||c.assistant.trim())finishTurn(c,true);
         const apply=async(next:ConversationMode)=>{
           await c.cancelling;
-          if(!replace&&c.connected){const front=c.front,epoch=c.epoch;await front.setInstructions!(c.instructions,{tools:activeTools(c),conversation_mode:next});
+          if(!replace&&c.connected){const front=c.front,epoch=c.epoch;await front.setInstructions!(activeInstructions(c),{tools:activeTools(c),conversation_mode:next});
             return ()=>{check(call===c&&!c.closing&&c.connected&&c.front===front&&c.epoch===epoch,'VOICE_CALL_FRONT_CLOSED',502);};}
           // Immutable provider instructions change only through a fresh, scoped front. No microphone is admitted until confirmation.
-          c.connected=false;c.epoch++;c.front.close();
+          c.connected=false;c.epoch++;clearLiveTranscript(c);c.front.close();
           let verify!:()=>void;const connecting=connect(c,next).then(ready=>{verify=ready;});c.reconnecting=connecting;
           try{await connecting;check(call===c&&!c.closing,'VOICE_CALL_NOT_ACTIVE',409);return verify;}
           finally{if(c.reconnecting===connecting)delete c.reconnecting;}
@@ -1125,10 +1332,35 @@ export function createVoiceCallSession(options: {
     if(control)c.modeControls.set(control.id,{mode,promise:update});
     c.modeUpdates=update.catch(()=>{});return update;
   };
-  return {open,close,identify,prepare,unprepare,thinkingStatus,thinkingSettled,conversationMode:(id:string)=>call?.id===id?call.conversationMode:undefined,setConversationMode,usesWakeAudio:(id:string)=>call?.id===id&&call.wakeAudio,captureDecision:()=>call?.captureGate?.promise,resourceSnapshot:()=>call?{...call.manager?.snapshot(),call_id:call.id}:null,refreshOutputPressure:()=>call?.budget.refreshPressure(),active:()=>call?.live?call.id:undefined,pending:()=>call?.id,
+  const skyOwner=(c:Call)=>c.live&&!c.closing&&c.identity==='owner'&&!c.guestTurn&&c.source?.device_type==='mac';
+  const skyHarnessCallPort:import('../../../services/personal-aios-integration/src/sky-harness-contract.ts').SkyCallContextPort={
+    snapshot(principal,device){
+      const c=call;
+      if(!c||!skyOwner(c)||c.source?.principal_id!==principal||c.source.device_id!==device)return null;
+      return {call_id:c.id,device_id:device,owner_verified:true,recent_turns:[...c.history],...(c.continuity?{continuity:c.continuity}:{})};
+    },
+    async yieldCallFloor(id,session){
+      const c=call;
+      if(!c||c.id!==id||!skyOwner(c)||c.skyHarnessSessionId)return false;
+      c.skyHarnessSessionId=session;
+      c.manager?.transportChanged(false);c.speakerGate?.reset();
+      interrupt(c,true);cancelFront(c);await c.cancelling;
+      return call===c&&skyOwner(c)&&c.skyHarnessSessionId===session;
+    },
+    async resumeCallFloor(id,session,summary){
+      const c=call;
+      if(!c||c.id!==id||c.skyHarnessSessionId!==session)return;
+      delete c.skyHarnessSessionId;
+      if(c.closing)return;
+      c.manager?.transportReady();armAmbient(c,true);
+      if(summary&&skyOwner(c))await c.front.context(summary);
+    }
+  };
+  return {skyHarnessCallPort,open,close,identify,prepare,unprepare,thinkingStatus,thinkingSettled,conversationMode:(id:string)=>call?.id===id?call.conversationMode:undefined,setConversationMode,usesWakeAudio:(id:string)=>call?.id===id&&call.wakeAudio,captureDecision:()=>call?.captureGate?.promise,resourceSnapshot:()=>call?{...call.manager?.snapshot(),call_id:call.id}:null,refreshOutputPressure:()=>call?.budget.refreshPressure(),active:()=>call?.live?call.id:undefined,pending:()=>call?.id,
     reportPlaybackBuffer:(id:string,ms:number)=>{if(call?.id===id&&!call.closing)call.playbackBufferMs=ms;},
     // Closing waits for ambient capture finalization, which must be allowed to resume analysis.
     realtimeBusy:()=>!!call&&!call.closing,
+    utteranceActive:()=>!!call&&!call.closing&&(call.speaking||call.vad?.active?.()===true),
     trustCall:(scope:{principal_id:string;device_id:string},confirmed_at?:string)=>call&&call.intent==='dial'&&!call.closing&&!call.detectorAbort.signal.aborted&&(confirmed_at===undefined||call.openedAt<=Date.parse(confirmed_at))&&
       call.source?.principal_id===scope.principal_id&&call.source.device_id===scope.device_id?call.id:undefined,
     rejoinWindowS:rejoinWindow/1000,
@@ -1159,20 +1391,25 @@ export function createVoiceCallSession(options: {
       return windows.some(w=>span.start_ms<=(w.end_ms??Infinity)+HEARD_SLACK_MS&&span.end_ms>=w.start_ms-HEARD_SLACK_MS);
     },
     pushPcm:(pcm:Int16Array,archive?:Promise<import('./personal-aios-formal-pcm.ts').PcmArchiveSnapshot|undefined>,microphone_id?:string)=>{
-      const c=call;if(!c||c.closing||!admitted())return;
+      const c=call;if(!c||c.closing||c.skyHarnessSessionId||!admitted())return;
       if(c.live&&!c.connected&&!c.reconnecting&&!c.cancelling&&!c.identifying&&now()-c.reconnectAt>=10000)void reconnect(c);
       if(c.continuous)c.liveIdentity?.push(pcm,archive,microphone_id);
       else if(c.manager){c.vad??=detector(c);c.vad.push(pcm,archive,microphone_id);return;}
-      bufferInput(c,[pcm],archive,microphone_id);
-      if(c.connected)flush(c);
+      if(c.continuous&&c.identity==='owner'&&!c.enrollment&&c.speakerGate){
+        c.speakerGate.pushPcm({pcm,...(archive?{archive}:{}),...(microphone_id!==undefined?{microphone_id}:{})});
+      }else{
+        bufferInput(c,[pcm],archive,microphone_id);
+        if(c.connected)flush(c);
+      }
+      if(c.continuous)c.vad?.push(pcm,archive,microphone_id);
     },
-    pushImage:(jpeg:string)=>{if(admitted()&&call?.connected&&call.identity==='owner'&&!call.guestTurn&&call.front.vision!==false)try{if(managed)call.image=jpeg;if(!managed||call.streamedSamples>0)call.front.appendImage?.(jpeg);}catch(error){fail(error);}},
+    pushImage:(jpeg:string)=>{if(admitted()&&call?.connected&&!call.skyHarnessSessionId&&call.identity==='owner'&&!call.guestTurn&&call.front.vision!==false)try{if(managed)call.image=jpeg;if(!managed||call.streamedSamples>0)call.front.appendImage?.(jpeg);}catch(error){fail(error);}},
     request:async(text:string,target:{call_id:string;identity:Exclude<CallIdentity,'pending'>;audio?:CallTurnAudio})=>{
-      const c=call;if(!c||c.closing||!c.connected||c.id!==target.call_id||c.identity!==target.identity||c.guestTurn||
+      const c=call;if(!c||c.closing||c.skyHarnessSessionId||!c.connected||c.id!==target.call_id||c.identity!==target.identity||c.guestTurn||
         target.identity!=='owner'&&!c.manager?.guestsAllowed()||
         c.user||c.response||c.playing||c.uploading||c.speaking||!c.front.hear||!c.front.requestReply)return false;
       if(target.identity==='owner')ownerEngaged(c);
-      const epoch=c.epoch,valid=()=>call===c&&!c.closing&&c.epoch===epoch&&c.identity===target.identity;
+      const epoch=c.epoch,valid=()=>call===c&&!c.closing&&!c.skyHarnessSessionId&&c.epoch===epoch&&c.identity===target.identity;
       clearWaiting(c);
       if(target.identity==='owner')acceptOwnerTurn(c);
       telemetry.get(c)?.input(c.turn);
@@ -1180,21 +1417,27 @@ export function createVoiceCallSession(options: {
       c.user=text;c.turnIdentities.set(c.turn,c.identity);options.onTranscript(c.id,c.turn,'user',text,undefined,c.identity);
       await frontReply(c,async()=>{await c.front.hear!(text);if(valid())await c.front.requestReply!(valid);});return valid();
     },
-    respond:async(text:string,target?:{call_id:string;identity:Exclude<CallIdentity,'pending'>;turn?:number;message_id?:string;progress?:boolean;signal?:AbortSignal;voice_confirmation?:{confirmation_id:string;expires_at_ms:number}|null})=>{
-      const c=call,explicit=target!==undefined&&!target.progress,native=target?.turn===undefined?undefined:c?.handoffTurns.get(target.turn);
-      if(!native)await c?.modeApplying?.promise;
-      if(!c||call!==c||c.closing||c.enrollment||c.guestTurn||(c.conversationMode==='thinking'&&(target?.progress||target?.turn!==undefined&&c.mutedTurns.has(target.turn))||target?.message_id!==undefined&&c.mutedMessages.has(target.message_id))||target?.signal?.aborted||!explicit&&c.speaking||
+    respond:async(text:string,target?:{call_id:string;identity:Exclude<CallIdentity,'pending'>;turn?:number;message_id?:string;progress?:boolean;behind?:boolean;signal?:AbortSignal;voice_confirmation?:{confirmation_id:string;expires_at_ms:number}|null})=>{
+      const c=call,progress=target?.progress===true,explicit=target!==undefined&&!progress,turn=target?.turn;
+      if(c?.skyHarnessSessionId||progress&&(!c?.front?.continuous||!c.front.note))return false;
+      if(!progress)await c?.modeApplying?.promise;
+      if(c?.front?.continuous&&c.front.note){
+        let work:Promise<void>|undefined;
+        while((work=c.cancelling??(!progress?c.reconnecting:undefined)))await work;
+      }
+      if(!c||call!==c||c.closing||c.skyHarnessSessionId||c.enrollment||c.guestTurn||(c.conversationMode==='thinking'&&turn!==undefined&&c.mutedTurns.has(turn)||target?.message_id!==undefined&&c.mutedMessages.has(target.message_id))||target?.signal?.aborted||!explicit&&c.speaking&&!(c.front?.continuous&&c.front.note)||
         (target?.identity??'owner')!=='owner'&&!c.manager?.guestsAllowed()||
         !(c.identity===(target?.identity??'owner')||c.identity==='pending'&&target?.identity==='guest')||target&&c.id!==target.call_id)return false;
-      const revision=c.identityRevision,scope=c.identity;
-      const current=()=>call===c&&!c.closing&&c.identityRevision===revision&&c.identity===scope&&!target?.signal?.aborted;
-      if(native){
-        if(!explicit||!current()||c.mutedTurns.has(target!.turn!)||!c.connected||native.epoch!==c.epoch)return false;
-        clearWaiting(c,target!.turn!);
-        check(c.front.commentary,'CALL_FRONT_COMMENTARY_REQUIRED',502);
-        await (native.submitted??=c.front.commentary(text,{delegation_id:native.id}));
+      if(c.front?.continuous&&c.front.note&&(progress||c.conversationMode!=='thinking')){
+        if(!c.connected||turn!==undefined&&c.mutedTurns.has(turn))return false;
+        const native=turn===undefined?undefined:c.handoffTurns.get(turn),task=native?.epoch===c.epoch?native.id:undefined;
+        const id=progress?crypto.randomUUID():target?.message_id??(turn===undefined?crypto.randomUUID():`${c.id}:${turn}`);
+        if(!progress&&turn!==undefined)clearWaiting(c,turn);
+        await c.front.note({id,kind:progress?'progress':'result',text,...(task?{task}:{}),...(!progress&&target?.behind?{behind:true as const}:{})});
         return true;
       }
+      const revision=c.identityRevision,scope=c.identity;
+      const current=()=>call===c&&!c.closing&&!c.skyHarnessSessionId&&c.identityRevision===revision&&c.identity===scope&&!target?.signal?.aborted;
       if(explicit){
         const signal=AbortSignal.any([c.detectorAbort.signal,...(target?.signal?[target.signal]:[])]),cancelled=Promise.withResolvers<void>();
         const listener=addAbortListener(signal,()=>cancelled.resolve());

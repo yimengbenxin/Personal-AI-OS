@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import {waitForCondition} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -21,7 +22,7 @@ import {buildCallContext} from '../src/call-context.ts';
 import type {RegisteredDevice} from '../src/source-authority.ts';
 import {fileURLToPath} from 'node:url';
 
-async function directory(t:test.TestContext){const root=await fs.mkdtemp(join(tmpdir(),'paios-timeline-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));return root;}
+async function directory(t:test.TestContext){const root=await fs.mkdtemp(join(tmpdir(),'paios-timeline-'));scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));return root;}
 const unreachable=async()=>{throw Error('NO_ADMISSION');},noAdmission={readOnly:async()=>undefined};
 const item=(principal:string,id:string,at_ms:number)=>({principal_id:principal,item_id:id,kind:'owner' as const,via:'text' as const,text:id,at_ms});
 
@@ -35,13 +36,13 @@ test('existing timeline rows survive the call media migration and new media surv
   assert.deepEqual(store.page('owner').items[0]!.call,{id:'old',turn:0,role:'user'});
   store.append({...item('owner','video',now),via:'call',call:{id:'new',turn:0,role:'user',media:'video'}});
   await store.close();
-  store=new Timeline({directory:path},storage,unreachable,noAdmission);t.after(()=>store.close());
+  store=new Timeline({directory:path},storage,unreachable,noAdmission);scope(t).defer(()=>store.close());
   assert.deepEqual(store.page('owner').items.map(row=>row.call?.media),[undefined,'video']);
 });
 
 test('sensing observations stay in call context and never occupy owner chat pages',async t=>{
   const root=await directory(t),now=Date.now(),store=new Timeline({directory:join(root,'timeline')},new PosixStorage(root),unreachable,noAdmission);
-  t.after(()=>store.close());
+  scope(t).defer(()=>store.close());
   const source={principal_id:'owner',device_id:'glasses',device_type:'glasses'} as RegisteredDevice;
   store.append(item('owner','before',now));
   store.heard(source,[{burst_id:'cough',device_id:'glasses',speaker:null,event:'cough',start_ms:now,end_ms:now,count:1}],
@@ -65,7 +66,7 @@ test('sensing observations stay in call context and never occupy owner chat page
 test('erasing one source revokes shared sound aggregates and its emotion without erasing retained sources',async t=>{
   const root=await directory(t),now=Date.now(),storage=new PosixStorage(root);
   const store=new Timeline({directory:join(root,'timeline')},storage,unreachable,noAdmission),journal=AmbientJournal.open(join(root,'journal'));
-  t.after(async()=>{await store.close();journal.close();});
+  scope(t).defer(async()=>{await store.close();journal.close();});
   const device={principal_id:'owner',device_id:'glasses',device_type:'glasses'} as RegisteredDevice;
   const source=(n:number)=>({principal_id:'owner',device_id:'glasses',processed_event_id:`d:${n}`,segment_id:`s:${n}`,
     raw_ref:`l5:${String(n).repeat(64)}`,archive_revision:'a'.repeat(64)});
@@ -108,7 +109,7 @@ test('upgrade retracts cached observation seqs without deleting context, replay 
   assert.deepEqual(store.page('other',{after_seq:foreign.seq}).removals?.flatMap(value=>value.removed_seqs),[foreign.seq]);
   assert.equal(store.append({...item('owner','observation:legacy-0',now),kind:'notice',via:'ambient'}),undefined);
   const migrated=store.head('owner');await store.close();store=new Timeline(options,storage,unreachable,noAdmission);
-  t.after(()=>store.close());assert.equal(store.head('owner'),migrated);
+  scope(t).defer(()=>store.close());assert.equal(store.head('owner'),migrated);
   assert.equal(store.remove('owner',['d:legacy']),105);assert.deepEqual(store.observations('owner'),[]);
   assert.deepEqual(store.page('owner').items,[visible]);
 });
@@ -118,7 +119,7 @@ test('expired observation retractions use the existing reset protocol for an off
   const options={directory:path,now:()=>now,retention_days:1};let store=new Timeline(options,storage,unreachable,noAdmission);
   store.append({...item('owner','observation:old',now),kind:'notice',via:'ambient'});const cached=store.head('owner');await store.close();
   const db=new DatabaseSync(join(path,'timeline.sqlite'));db.prepare("DELETE FROM meta WHERE key='observations-context-only'").run();db.close();
-  store=new Timeline(options,storage,unreachable,noAdmission);t.after(()=>store.close());
+  store=new Timeline(options,storage,unreachable,noAdmission);scope(t).defer(()=>store.close());
   now+=2*86400_000;store.purge();
   assert.equal(store.page('owner',{after_seq:cached}).reset,true);assert.deepEqual(store.page('owner').items,[]);
 });
@@ -140,7 +141,7 @@ test('C2.2 timeline is owner-only WAL/FULL, write-once, persistent and refuses s
 
 test('C8.5 purge applies age and count per principal without deleting another principal history',async t=>{
   const root=await directory(t),now=10*86400_000,store=new Timeline({directory:join(root,'timeline'),now:()=>now,retention_days:2,max_items:2},new PosixStorage(root),unreachable,noAdmission);
-  t.after(()=>store.close());
+  scope(t).defer(()=>store.close());
   store.append(item('one','old',now-3*86400_000));
   for(const principal of ['one','two'])for(let i=0;i<3;i++)store.append(item(principal,`${principal}-${i}`,now-100+i));
   assert.equal(store.purge(),3);
@@ -149,7 +150,7 @@ test('C8.5 purge applies age and count per principal without deleting another pr
 
 test('C2.2 online checkpoint and staging archive include timeline conversation data without a store allowlist',async t=>{
   const root=await directory(t),source=join(root,'owner-data'),store=new Timeline({directory:join(source,'central-storage/timeline')},new PosixStorage(source),unreachable,noAdmission);
-  t.after(()=>store.close());store.append(item('owner','me-backup',Date.now()));
+  scope(t).defer(()=>store.close());store.append(item('owner','me-backup',Date.now()));
   const script=`import importlib.util,sys,sqlite3,tarfile,subprocess
 from pathlib import Path
 spec=importlib.util.spec_from_file_location('migration',sys.argv[1]);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
@@ -171,7 +172,7 @@ print('online and staging timeline restore passed')`;
 });
 
 test('C8.3 cursor pages preserve chronology, catch disconnects and repair a missed live item',async t=>{
-  const root=await directory(t),store=new Timeline({directory:join(root,'timeline')},new PosixStorage(root),unreachable,noAdmission);t.after(()=>store.close());
+  const root=await directory(t),store=new Timeline({directory:join(root,'timeline')},new PosixStorage(root),unreachable,noAdmission);scope(t).defer(()=>store.close());
   for(let i=1;i<=6;i++)store.append(item('owner',`me-${i}`,Date.now()));
   const ids=(page:ReturnType<Timeline['page']>)=>page.items.map(value=>value.item_id);
   assert.deepEqual(ids(store.page('owner',{limit:2})),['me-5','me-6']);assert.equal(store.page('owner',{limit:2}).has_more,true);
@@ -199,7 +200,7 @@ test('C10.3 queue caps and TTL are principal-scoped; expiry writes one durable n
   now+=60_001;assert.deepEqual(store.queue('owner','d:origin',{action:'list'}),{items:[]});
   const notices=store.page('owner').items;assert.equal(notices.length,7);assert.equal(notices[0]!.item_id,`notice-${rows[1]!.queue_id}`);
   assert.equal(notices[0]!.text,'排队的事已过期：task-1');assert.equal(notices[0]!.via,'queue');assert.equal(store.page('other').items.length,0);
-  await store.close();const reopened=new Timeline(options,storage,unreachable,noAdmission);t.after(()=>reopened.close());assert.equal(reopened.page('owner').items.length,7);
+  await store.close();const reopened=new Timeline(options,storage,unreachable,noAdmission);scope(t).defer(()=>reopened.close());assert.equal(reopened.page('owner').items.length,7);
 });
 
 test('C10.3 real admission runs each queued entry once across concurrent ready, interrupted handoff and restart',async t=>{
@@ -214,7 +215,7 @@ test('C10.3 real admission runs each queued entry once across concurrent ready, 
     {principal_id:'owner',device_id:'phone',device_type:'phone' as const,channel:'text',consent_ref:'consent',route_version:'route-phone',output_modes:['text'],token_sha256:sha256('phone')}];
   const open=async()=>{const admission=new RunAdmission(storage,native,policy),runtime=new PersonalAIOSRuntime({storage,archive:new RawArchive(storage,8192),admission,native,output:new OutputAuthority(storage,{listRunReceipts:async()=>({sources:[]})}),devices,skill:'fixed',max_read_bytes:8192});
     await runtime.configureTimeline({directory:join(root,'timeline')});return {runtime,admission};};
-  let {runtime,admission}=await open();t.after(()=>runtime.close());
+  let {runtime,admission}=await open();scope(t).defer(()=>runtime.close());
   const phone=await runtime.authenticate('phone'),source=await runtime.authenticate('mac');
   const accepted=await runtime.submit({schema_version:EVENT_SCHEMA,event_id:'queue-owner',device_id:'phone',device_type:'phone',captured_at:new Date().toISOString(),source:{channel:'text'},media_type:'text',mime:'text/plain;charset=utf-8',representation:'uploaded_original',payload:Buffer.from('when online do this')},phone,'owner-session',true);
   const first=Promise.withResolvers<void>();
@@ -261,7 +262,7 @@ test('C10.3 a pre-admission interrupted handoff expires after restart instead of
   const row=store.queue('owner','origin',{action:'add',task:'must expire',expires_in_minutes:1},{source_at_ms:Date.now(),run_id:"fixture-run",session_id:"fixture-session",tool_call_id:'fixture-add-6'}) as {queue_id:string};
   await assert.rejects(store.ready(source,async()=>source),/admission evidence unavailable/);await store.close();
   now+=60_001;
-  const reopened=new Timeline(options,storage,async()=>{submissions++;},noAdmission);t.after(()=>reopened.close());await reopened.recover();
+  const reopened=new Timeline(options,storage,async()=>{submissions++;},noAdmission);scope(t).defer(()=>reopened.close());await reopened.recover();
   await reopened.ready(source,async()=>source);
   assert.equal(submissions,1);assert.deepEqual(reopened.queue('owner','unused',{action:'list'}),{items:[]});
   assert.deepEqual(reopened.page('owner').items.map(item=>({id:item.item_id,text:item.text})),[{id:`notice-${row.queue_id}`,text:'排队的事已过期：must expire'}]);
@@ -270,7 +271,7 @@ test('C10.3 a pre-admission interrupted handoff expires after restart instead of
 test('C10.3 unresolved admission reserves queue capacity during concurrent add and failed handoff',async t=>{
   const root=await directory(t),started=Promise.withResolvers<void>(),finish=Promise.withResolvers<void>();
   const source={principal_id:'owner',device_id:'mac',device_type:'mac' as const,capabilities:MAC_CAPABILITIES,channel:'text',consent_ref:'consent',route_version:'route',output_modes:['text']};
-  const store=new Timeline({directory:join(root,'timeline')},new PosixStorage(root),async()=>{started.resolve();await finish.promise;throw Error('admission unavailable');},noAdmission);t.after(()=>store.close());
+  const store=new Timeline({directory:join(root,'timeline')},new PosixStorage(root),async()=>{started.resolve();await finish.promise;throw Error('admission unavailable');},noAdmission);scope(t).defer(()=>store.close());
   for(let n=0;n<8;n++)store.queue('owner','origin',{action:'add',task:`task-${n}`},{source_at_ms:Date.now(),run_id:"fixture-run",session_id:"fixture-session",tool_call_id:`fixture-add-7-${n}`});
   const work=store.ready(source,async()=>source);await started.promise;
   assert.throws(()=>store.queue('owner','origin',{action:'add',task:'ninth'},{source_at_ms:Date.now(),run_id:"fixture-run",session_id:"fixture-session",tool_call_id:'fixture-add-8'}),/DESKTOP_QUEUE_FULL/);
@@ -286,12 +287,12 @@ test('retained dedup keys survive purge and restart; immutable native replay tim
   assert.equal(store.purge(),1);const head=store.head('owner');await store.close();
   store=new Timeline(options,storage,unreachable,noAdmission);
   assert.equal(store.append({...item('owner','her-first',++now),source_at_ms:start}),undefined);assert.equal(store.head('owner'),head);
-  now+=2000;store.purge();await store.close();store=new Timeline(options,storage,unreachable,noAdmission);t.after(()=>store.close());
+  now+=2000;store.purge();await store.close();store=new Timeline(options,storage,unreachable,noAdmission);scope(t).defer(()=>store.close());
   assert.equal(store.append({...item('owner','her-first',now),source_at_ms:start}),undefined);assert.equal(store.head('owner'),head);
 });
 
 test('650 offline items recover in seven ordered bounded pages with principal isolation',async t=>{
-  const root=await directory(t),storage=new PosixStorage(root),options={directory:join(root,'timeline')};let store=new Timeline(options,storage,unreachable,noAdmission);t.after(()=>store.close());
+  const root=await directory(t),storage=new PosixStorage(root),options={directory:join(root,'timeline')};let store=new Timeline(options,storage,unreachable,noAdmission);scope(t).defer(()=>store.close());
   for(let n=1;n<=650;n++)store.append(item('owner',`item-${n}`,Date.now()));store.append(item('other','foreign',Date.now()));
   await store.close();store=new Timeline(options,storage,unreachable,noAdmission);
   let cursor=0,pages=0;const ids:string[]=[];
@@ -303,7 +304,7 @@ test('v1 store upgrades atomically, preserves sequence and blocks unknowable pre
   const root=await directory(t),storage=new PosixStorage(root),path=join(root,'timeline');let store=new Timeline({directory:path},storage,unreachable,noAdmission);
   const now=Date.now();store.append(item('owner','old',now));await store.close();
   const db=new DatabaseSync(join(path,'timeline.sqlite'));db.exec("DROP TABLE seen;DROP TABLE removals;DELETE FROM meta WHERE key<>'schema';UPDATE meta SET value='paios.timeline-store.v1' WHERE key='schema';");db.close();
-  store=new Timeline({directory:path,now:()=>now+1000},storage,unreachable,noAdmission);t.after(()=>store.close());
+  store=new Timeline({directory:path,now:()=>now+1000},storage,unreachable,noAdmission);scope(t).defer(()=>store.close());
   assert.equal(store.page('owner').items[0]!.seq,1);assert.equal(store.append(item('owner','unknown-purged',now)),undefined);
   assert.equal(store.append(item('owner','new',now+1001))!.seq,2);
 });
@@ -311,7 +312,7 @@ test('v1 store upgrades atomically, preserves sequence and blocks unknowable pre
 
 test('in-window dedup saturation applies backpressure instead of evicting replay protection',async t=>{
   const root=await directory(t),path=join(root,'timeline');let now=Date.now();
-  const store=new Timeline({directory:path,now:()=>now,replay_window_ms:1000},new PosixStorage(root),unreachable,noAdmission);t.after(()=>store.close());
+  const store=new Timeline({directory:path,now:()=>now,replay_window_ms:1000},new PosixStorage(root),unreachable,noAdmission);scope(t).defer(()=>store.close());
   const db=new DatabaseSync(join(path,'timeline.sqlite'));
   db.prepare("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<100000) INSERT INTO seen SELECT 'owner','synthetic-'||x,NULL,?,? FROM n").run(now,now);
   assert.throws(()=>store.append(item('owner','must-wait',now)),/TIMELINE_DEDUP_FULL/);assert.deepEqual(store.page('owner').items,[]);
@@ -323,7 +324,7 @@ test('proactive delivery retries use immutable source time after purge, dedup co
   const root=await directory(t),storage=new PosixStorage(root);let now=Date.now();const sourceAt=now,options={directory:join(root,'timeline'),now:()=>now,retention_days:1,replay_window_ms:1000};
   let store=new Timeline(options,storage,unreachable,noAdmission);store.outreach('owner','phone','scheduled-final','old final',sourceAt);
   now+=2*86400_000;assert.equal(store.purge(),1);const head=store.head('owner');await store.close();
-  store=new Timeline(options,storage,unreachable,noAdmission);t.after(()=>store.close());
+  store=new Timeline(options,storage,unreachable,noAdmission);scope(t).defer(()=>store.close());
   store.outreach('owner','phone','scheduled-final','old final',sourceAt);
   assert.deepEqual(store.page('owner').items,[]);assert.equal(store.head('owner'),head);
 });
@@ -339,7 +340,7 @@ test('A6.4 additive metadata migration preserves v2 history, sequence, restart a
   assert.equal(store.page('owner').items[0]!.seq,1);assert.equal(store.page('owner').items[0]!.attachments,undefined);
   const attachments=[{name:'发票.pdf',kind:'pdf' as const,size:1024}];
   assert.equal(store.append({...item('owner','with-attachments',now),attachments})!.seq,2);await store.close();
-  store=new Timeline({directory:path},storage,unreachable,noAdmission);t.after(()=>store.close());
+  store=new Timeline({directory:path},storage,unreachable,noAdmission);scope(t).defer(()=>store.close());
   assert.equal(store.append({...item('owner','with-attachments',now),attachments}),undefined);
   assert.deepEqual(store.page('owner',{after_seq:1}).items.map(row=>({seq:row.seq,attachments:row.attachments})),[{seq:2,attachments}]);
   assert.equal(store.head('owner'),2);assert.deepEqual(store.page('other').items,[]);
@@ -368,7 +369,7 @@ test('N16-16 a v2 store upgrades in place: rows, seqs, attachments, replay keys 
   // The root cause: the shipped v2 constraint has no place for a call line.
   assert.throws(()=>db.prepare("INSERT INTO items(principal_id,item_id,kind,via,text,at_ms) VALUES('owner','x','owner','call','x',1)").run(),/CHECK constraint failed/);
   db.close();
-  store=new Timeline({directory:path},storage,unreachable,noAdmission);t.after(()=>store.close());
+  store=new Timeline({directory:path},storage,unreachable,noAdmission);scope(t).defer(()=>store.close());
   assert.deepEqual(store.page('owner'),before);assert.equal(store.head('owner'),head);
   assert.deepEqual(store.page('owner',{after_seq:0}).removals,removals);
   assert.equal(store.append({...item('owner','me-typed',now),attachments,source_class:'mac'}),undefined,'replay keys survive the rebuild');
@@ -383,7 +384,7 @@ test('N16-16 a v2 store upgrades in place: rows, seqs, attachments, replay keys 
 
 test('N16-16 storage keeps call lines and ends well formed and pages them with their call',async t=>{
   const root=await directory(t),now=Date.now(),store=new Timeline({directory:join(root,'timeline')},new PosixStorage(root),unreachable,noAdmission);
-  t.after(()=>store.close());
+  scope(t).defer(()=>store.close());
   store.append({...item('owner','line',now),via:'call',call:{id:'call-1',turn:3,role:'user'}});
   store.append({...item('owner','answer',now),kind:'yimi',via:'call',call:{id:'call-1',turn:3,role:'main_agent'}});
   store.append({...item('owner','end',now),kind:'notice',via:'call',call:{id:'call-1',duration_ms:65_000}});
@@ -401,7 +402,7 @@ test('N16-16 storage keeps call lines and ends well formed and pages them with t
 
 test('an undelivered-reply notice is one owner item per request, stamped when it is told, and never written for a guest',async t=>{
   const root=await directory(t),now=Date.parse('2026-10-31T08:00:00.000Z'),store=new Timeline({directory:join(root,'timeline'),now:()=>now},new PosixStorage(root),unreachable,noAdmission);
-  t.after(()=>store.close());
+  scope(t).defer(()=>store.close());
   const request=(id:string,app?:Record<string,unknown>)=>({principal_id:'owner',device_id:'glasses',device_type:'glasses',origin:'device_observation',media_type:'app_event',
     user_identity:'unknown',processed_event_id:id,received_at:'2026-10-18T14:16:00.000Z',content:app?{app_event:app}:{},speakers:[],processing:{path_id:'direct_app'}}) as unknown as ProcessedEvent;
   // Thirteen days after the request: the notice is not placed at the request's own time, so the replay cutoff does not drop it.
@@ -414,7 +415,7 @@ test('an undelivered-reply notice is one owner item per request, stamped when it
 
 test('RQ-176 a long 依米 message arrives as ordered parts of about 300 characters with stable identities; code and call lines stay whole',async t=>{
   const root=await directory(t),store=new Timeline({directory:join(root,'timeline')},new PosixStorage(root),unreachable,noAdmission),now=Date.now();
-  t.after(()=>store.close());
+  scope(t).defer(()=>store.close());
   const sentence='这一步先把每个数逐个检查一遍，看它能不能被更小的数整除。',code='```python\n'+'print(sum(1 for n in range(2, 50000)))\n'.repeat(10)+'```';
   const text=[sentence.repeat(4),sentence.repeat(14),code,'结果是 5133 个。'].join('\n\n');
   const reply={principal_id:'owner',item_id:'her-processed:1',kind:'yimi' as const,via:'text' as const,text,at_ms:now,processed_event_id:'processed:1'};

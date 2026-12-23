@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {TEST_HANG_TIMEOUT_MS} from './support/harness.ts';
 import {spawn} from 'node:child_process';
 import {createServer} from 'node:http';
 import {promises as fs} from 'node:fs';
@@ -76,7 +77,7 @@ else for(const scenarioName of ['single','batch','legacy','legacyBatch','inversi
   try{await new Promise<void>((resolve,reject)=>{
     const child=spawn(process.execPath,[new URL(import.meta.url).pathname],{env:{...process.env,PAIOS_APPEND_FENCE_SCENARIO:scenarioName,PAIOS_APPEND_FENCE_ROOT:root},stdio:['ignore','pipe','pipe']});
     let output='';child.stdout.on('data',b=>output+=String(b));child.stderr.on('data',b=>output+=String(b));
-    const timer=setTimeout(()=>{child.kill('SIGKILL');reject(new Error(`${scenarioName} child hung: ${output}`));},10000);
+    const timer=setTimeout(()=>{child.kill('SIGKILL');reject(new Error(`${scenarioName} child hung: ${output}`));},TEST_HANG_TIMEOUT_MS);
     child.on('error',error=>{clearTimeout(timer);reject(error);});
     child.on('exit',code=>{clearTimeout(timer);if(code===0)resolve();else reject(new Error(`${scenarioName} exit ${code}: ${output}`));});
   });}finally{await fs.rm(root,{recursive:true,force:true});}

@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: infra
+ * responsibility: Normalize and uniquely resolve messaging send recipients (WeChat display/ID, email, Slack, generic channels) against platform-supplied directories.
+ * invariants: Strips Unicode decoration ranges from send-recipient-normalization.v1.json, preserves email local-part syntax, and throws explicit SEND_RECIPIENT_UNRESOLVED/AMBIGUOUS errors when not uniquely matched.
+ * forbidden: Do not trust tool-supplied directory evidence, guess among ambiguous contacts, or strip email +tags/dots.
+ * entry_usage: Imported by messaging capability packages, integration consent/send layers, and recipient contract tests.
+ */
 import {readFileSync} from 'node:fs';
 const {decoration_ranges:ranges}=JSON.parse(readFileSync(new URL('./send-recipient-normalization.v1.json',import.meta.url),'utf8')) as {decoration_ranges:[number,number][]};
 /** Channel directory evidence is supplied by the platform, never by a tool argument. */
@@ -7,6 +14,13 @@ export interface SendDirectory {platforms?:Record<string,SendContact[]>}
 /** Match the WeChat app card: dots, whitespace and emoji decoration do not identify a person. */
 export function wechatName(value:string):string {
   return [...value.normalize('NFC')].filter(char=>!ranges.some(([lo,hi])=>char.codePointAt(0)!>=lo&&char.codePointAt(0)!<=hi)).join('');
+}
+export function prepareWechatNameRecipient(raw:unknown):{target:string;display_name:string} {
+  if(typeof raw!=='string')throw new Error('SEND_RECIPIENT_UNRESOLVED');
+  const value=raw.trim().replace(/^(?:wechat|weixin):/iu,'').trim();
+  const display=value.replace(/^name:/iu,'').trim();
+  if(/^id:/iu.test(value)||!wechatName(display)||display==='搜索')throw new Error('SEND_RECIPIENT_UNRESOLVED');
+  return {target:'wechat:name:'+display.normalize('NFC'),display_name:display};
 }
 export function channelAddress(value:string):string {
   const split=value.indexOf(':');

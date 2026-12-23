@@ -85,7 +85,8 @@ test('expressive speech: on by default (speech emotion on the qwen-audio family,
   endpoint:'wss://workspace.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime',voice:'Tina',apiKey:'synthetic-offline-only',instructions:'只产候选。',WebSocket:Socket};
  const authority={authorizeWindow:async()=>true,authorizeFinal:async()=>true,onError:()=>{}};
  const update=async(call?:object)=>{sent.length=0;
-  const resources=createQwenVoiceResources({configuration:{...base,...(call?{call}:{})},...authority} as never) as unknown as
+  const resources=createQwenVoiceResources({configuration:{...base,call:call??{model:base.model,voice:base.voice,
+    turn_manager:{enabled:true,model:{path:'/synthetic',sha256:'0'.repeat(64)}}}},...authority} as never) as unknown as
    {frontExpressive:boolean;createFront(callbacks:object):{connect():Promise<unknown>;appendAudio(audio:string):void|number;appendImage(image:string):void;close():void}};
   const delivered:string[]=[];const front=resources.createFront({instructions:'x',onEvent:(event:{type:string})=>delivered.push(event.type)});await front.connect();
   if(!call){front.appendAudio(Buffer.alloc(640).toString('base64'));front.appendImage('camera-frame');
@@ -118,7 +119,7 @@ test('expressive speech: on by default (speech emotion on the qwen-audio family,
  const internal=await update({model:'qwen-audio-3.1-realtime-plus',dialect:'flat-smart-turn-internal-asr',voice:'longanqian_v3.1'});
  assert.deepEqual(internal.session.input_audio_transcription,{language:'zh'},'the call cannot inherit a different frontend ASR model');
  const configuredOmni=await update({model:'qwen3.8-omni-flash-realtime',voice:'Tina',silence_duration_ms:1800});
- assert.equal((configuredOmni.session.turn_detection as {silence_duration_ms:number}).silence_duration_ms,1800);
+ assert.deepEqual(configuredOmni.session.turn_detection, {type: 'server_vad', silence_duration_ms: 1800});
  const configuredAudio=await update({model:'qwen-audio-3.1-realtime-plus',dialect:'flat-smart-turn',voice:'longanqian_v3.1',silence_duration_ms:1800});
  assert.deepEqual(configuredAudio.session.turn_detection,plus.session.turn_detection,'audio smart_turn remains provider-controlled');
  const options={enable_search:true,temperature:0.8,presence_penalty:1.5};

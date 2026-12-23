@@ -41,7 +41,7 @@ export class PaymentAuthority {
   private readonly watchers=new Set<PaymentWatcher>();
   private readonly polls=new Map<string,Set<()=>void>>();private readonly payWindows=new Map<string,()=>void>();
   private readonly utterances=new Map<string,number>();private readonly verifying=new Map<string,AbortController>();
-  private flushing:Promise<void>|undefined;private ticking:Promise<void>|undefined;private readonly changes=new Set<string>();
+  private flushing:Promise<Map<string,unknown>>|undefined;private ticking:Promise<void>|undefined;private readonly changes=new Set<string>();
   private constructor(store:PaymentStore,options:OpenOptions){
     this.ownerConfirmation=options.owner_confirmation??'ask';this.time_zone=options.time_zone??DEFAULT_TIME_ZONE;
     this.store=store;this.config=parsePaymentConfig(options.config);this.now=options.now??Date.now;this.verifier=options.verifier;
@@ -80,7 +80,7 @@ export class PaymentAuthority {
   }
   async externalQuote(identity:{principal_id:string;run_id:string;child_id:string|null;task_id:string;tool_call_id:string},intentId:string,quoteReceiptRef:string,
     packageName:string,packageVersion?:string,versionDigest?:string):Promise<Record<string,unknown>>{
-    check(this.config.enabled,'PAYMENT_DISABLED',503);const intent=this.store.getIntent(intentId);
+    check(this.config.enabled,'PAYMENT_DISABLED',503);this.expireDue();const intent=this.store.getIntent(intentId);
     check(intent&&intent.principal_id===identity.principal_id&&intent.run_id===identity.run_id&&intent.child_id===(identity.child_id??''),
       'PAYMENT_INTENT_SCOPE_DENIED',403);
     check(intent.state==='open'&&intent.expires_at_ms>this.now(),'PAYMENT_INTENT_CLOSED',409);
@@ -98,7 +98,7 @@ export class PaymentAuthority {
     });
   }
   async externalCheckout(identity:{principal_id:string;run_id:string;child_id:string|null;task_id:string},intentId:string,orderReceiptRef:string):Promise<Record<string,unknown>>{
-    check(this.config.enabled,'PAYMENT_DISABLED',503);
+    check(this.config.enabled,'PAYMENT_DISABLED',503);this.expireDue();
     const intent=this.store.getIntent(intentId);check(intent,'PAYMENT_INTENT_NOT_FOUND',404);
     check(intent.principal_id===identity.principal_id&&intent.run_id===identity.run_id&&intent.child_id===(identity.child_id??''),
       'PAYMENT_INTENT_SCOPE_DENIED',403);
@@ -144,11 +144,11 @@ export class PaymentAuthority {
       return e&&p.state!=='failed'&&index>rows.findIndex(r=>r.id===e.order_receipt_ref)&&e.package===row.package&&e.merchant===data.merchant&&e.order_id===data.order_id;
     });if(!matches.length)return {status:'not_found'};check(matches.length===1,'PAYMENT_CHECKOUT_SCOPE_DENIED',403);
     const result=this.store.tx(()=>{
-      const payment=this.mustPayment(matches[0]!.payment_id),external=payment.external_checkout!;
-      if(payment.state==='paid'||index<=(external.status_indices[identity.run_id]??-1))return {payment_id:payment.payment_id,payment_status:external.payment_status};
-      const paid=data.payment_status==='paid',cancelled=payment.state==='cancelled',next=this.update(payment,{external_checkout:{...external,payment_status:data.payment_status as 'paid'|'unpaid'|'unknown',status_indices:{...external.status_indices,[identity.run_id]:index}},
-        state:paid?'paid':cancelled?'cancelled':'awaiting_owner',finished_at_ms:paid?this.now():cancelled?payment.finished_at_ms:null});
-      this.store.updateIntent(payment.intent_id,{state:paid||cancelled?'closed':'bound',closed_reason:paid?'paid':cancelled?'cancelled':null});
+      const payment=this.mustPayment(matches[0]!.payment_id),external=payment.external_checkout!,paid=data.payment_status==='paid',priorIndex=external.status_indices[identity.run_id]??-1;
+      if(payment.state==='paid'||!paid&&index<=priorIndex)return {payment_id:payment.payment_id,payment_status:external.payment_status};
+      const closed=payment.state==='cancelled'||payment.state==='expired',next=this.update(payment,{external_checkout:{...external,payment_status:data.payment_status as 'paid'|'unpaid'|'unknown',status_indices:{...external.status_indices,[identity.run_id]:Math.max(priorIndex,index)}},
+        state:paid?'paid':closed?payment.state:'awaiting_owner',...(paid?{reason:null}:{}),finished_at_ms:paid?this.now():closed?payment.finished_at_ms:null});
+      this.store.updateIntent(payment.intent_id,{state:paid||closed?'closed':'bound',closed_reason:paid?'paid':closed?payment.state:null});
       this.audit(identity.principal_id,'external_status_received',{payment_status:data.payment_status,status_receipt_ref:row.id},next);this.enqueueContext(next);this.enqueue(next,'external_status',{payment_status:data.payment_status});
       return {payment_id:next.payment_id,payment_status:data.payment_status};
     });await this.after(identity.principal_id);return result;
@@ -382,7 +382,7 @@ export class PaymentAuthority {
   private saveReplay(key:string,body:unknown,result:Record<string,unknown>):void{this.store.db.prepare('INSERT INTO meta(key,value) VALUES(?,?)').run(key,canonical({body:canonical(body),result}));}
   async checkpoint(c:Checkpoint):Promise<Record<string,unknown>>{
     check(this.config.enabled,'PAYMENT_DISABLED',503);this.validateCheckpoint(c);
-    const key=`checkpoint:${c.intent_id}:${c.job_id}:${c.seq}`,replay=this.replay(key,c);if(replay)return replay;
+    const key=`checkpoint:${c.intent_id}:${c.job_id}:${c.seq}`,replay=this.replay(key,c);if(replay)return replay;this.expireDue();
     const i=this.store.getIntent(c.intent_id);check(i,'PAYMENT_INTENT_NOT_FOUND',404);check(i.expires_at_ms>this.now(),'PAYMENT_INTENT_EXPIRED',410);
     check(i.state!=='closed','PAYMENT_INTENT_CLOSED',409);check(i.app===c.app,'PAYMENT_APP_INVALID',400);
     const response=this.store.tx(()=>{
@@ -520,15 +520,15 @@ export class PaymentAuthority {
   }
   private async cardDecision(s:RegisteredDevice,b:Record<string,unknown>):Promise<Record<string,unknown>>{
     const p=this.mustPayment(String(b.payment_id));check(p.principal_id===s.principal_id,'PAYMENT_NOT_FOUND',404);
-    check(p.checkout!=='external','PAYMENT_EXTERNAL_CHECKOUT_ONLY',409);
     if(b.decision==='cancel'){
       if(p.decision==='cancel'&&p.decided_by_device===s.device_id)return {payment_id:p.payment_id,state:p.state};
       check(p.state!=='paying','PAYMENT_ALREADY_PAYING',409);check(beforeTap(p),'PAYMENT_NOT_PENDING',409);
       return this.store.tx(()=>{const current=this.mustPayment(p.payment_id);check(beforeTap(current),'PAYMENT_NOT_PENDING',409);
-        const done=this.terminal(current,'cancelled',null,'pending');this.store.updatePayment(p.payment_id,{decision:'cancel',decided_by_device:s.device_id});
+        const done=this.terminal(current,'cancelled',null,current.checkout==='external'?'not_attempted':'pending');this.store.updatePayment(p.payment_id,{decision:'cancel',decided_by_device:s.device_id});
         this.audit(s.principal_id,'decision_received',{decision:'cancel',method:'card',device_id:s.device_id},done,s.device_type==='mac'?'owner_mac':'owner_phone',s.device_id);
         const result={payment_id:p.payment_id,state:done.state};this.store.db.prepare('INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(`decision:${p.payment_id}`,canonical(result));return result;});
     }
+    check(p.checkout!=='external','PAYMENT_EXTERNAL_CHECKOUT_ONLY',409);
     if(p.decision!==null){
       check(p.decided_by_device===s.device_id&&p.decision===b.decision,'PAYMENT_ALREADY_DECIDED',409);
       const row=this.store.db.prepare('SELECT value FROM meta WHERE key=?').get(`decision:${p.payment_id}`) as {value:string}|undefined;
@@ -677,7 +677,7 @@ export class PaymentAuthority {
     });await this.after(principal);
   }
   private enqueueContext(p:Payment,event:string=p.state):void{
-    const amount=String(p.amount_fen/100),line=p.external_checkout?(p.state==='cancelled'?`付款卡已关闭，商家订单未取消；付款状态：${p.external_checkout.payment_status}`:
+    const amount=String(p.amount_fen/100),line=p.external_checkout?(p.state==='cancelled'||p.state==='expired'?`付款卡已关闭，商家订单未取消；付款状态：${p.external_checkout.payment_status}`:
       p.state==='paid'?'外部订单已收到付款成功回执':`外部订单付款状态：${p.external_checkout.payment_status}。付款链接在设备上的付款卡，付款结果以官方查询为准`):
       event==='voice_result'?`声音核对结果：${p.reason??p.state}`:
       p.state==='granted'?'付款授权已通过，正在付款':p.state==='paid'?'已收到付款成功回执':p.state==='outcome_unknown'?'付款结果不明，不要再付一次':
@@ -689,21 +689,21 @@ export class PaymentAuthority {
     const key=`payment-update:${p.payment_id}:${p.version}:${event}`,{external_checkout:_private,...payment}=p;
     this.store.db.prepare('INSERT OR IGNORE INTO meta(key,value) VALUES(?,?)').run(key,canonical({intent:this.store.getIntent(p.intent_id),payment,event,extra}));
   }
-  private flushUpdates(ownerEvidence=true):Promise<void>{
-    return this.flushing??=this.flushOwned(ownerEvidence).finally(()=>{this.flushing=undefined;});
+  private async flushUpdates(ownerEvidence=true,principal?:string):Promise<void>{
+    const failures=await (this.flushing??=this.flushOwned(ownerEvidence).finally(()=>{this.flushing=undefined;}));
+    const relevant=principal===undefined?[...failures.values()]:failures.has(principal)?[failures.get(principal)]:[];
+    this.afterErrors(relevant);
   }
-  private async flushOwned(ownerEvidence:boolean):Promise<void>{
-    if(!this.ports||this.closed)return;
+  private async flushOwned(ownerEvidence:boolean):Promise<Map<string,unknown>>{
+    const failures=new Map<string,unknown>(),failedKeys=new Set<string>();
+    if(!this.ports||this.closed)return failures;
     while(!this.closed){
-    const rows=this.store.db.prepare("SELECT key,value FROM meta WHERE key LIKE 'payment-update:%' OR key LIKE 'payment-context:%' ORDER BY rowid").all() as {key:string;value:string}[];if(!rows.length)return;
-    for(const row of rows){
-      if(this.closed)return;
-      if(row.key.startsWith('payment-context:')){const c=JSON.parse(row.value) as {principal:string;text:string};await this.ports.context(c.principal,c.text);if(!this.closed)this.store.db.prepare('DELETE FROM meta WHERE key=?').run(row.key);continue;}
-      const v=JSON.parse(row.value) as {intent:PaymentIntent;payment:Payment;event:string;extra:Record<string,unknown>};
-      const methods=await this.methods(v.payment,ownerEvidence);
-      await this.ports.update(v.intent,v.payment,v.event,{methods:{voice:methods.voice.available,auto:methods.auto.available},...v.extra});if(!this.closed)this.store.db.prepare('DELETE FROM meta WHERE key=?').run(row.key);
+      const rows=(this.store.db.prepare("SELECT key,value FROM meta WHERE key LIKE 'payment-update:%' OR key LIKE 'payment-context:%' ORDER BY rowid").all() as {key:string;value:string}[]).filter(r=>!failedKeys.has(r.key));
+      if(!rows.length)break;
+      for(const row of rows){
+        if(this.closed)return failures;await this.flushRow(row,ownerEvidence,failedKeys,failures);}
     }
-    }
+    return failures;
   }
   private used(principal:string):number{const day=localDayBounds(this.now(),this.time_zone);return this.store.autoUsed(principal,day.start,day.end);}
   private async methods(p:Payment,ownerEvidence=true):Promise<import('./projection.ts').Methods>{
@@ -728,7 +728,7 @@ export class PaymentAuthority {
   }
   private macState(s:RegisteredDevice){return {enabled:!!this.keys.registered(s,'mac_payment')};}
   private async snapshots(s:RegisteredDevice,ownerEvidence=true,session_id?:string):Promise<PaymentProjection[]>{
-    await this.active(s);const active=this.store.activePayments(s.principal_id,PAYMENT_LIVE_LIMIT+1);
+    await this.active(s);this.expireDue();const active=this.store.activePayments(s.principal_id,PAYMENT_LIVE_LIMIT+1);
     if(s.device_type==='phone'&&hasTerminalCapability(s,'owner_unlock')||s.device_type==='mac'&&hasTerminalCapability(s,'chat_ui')){
       check(active.length<=PAYMENT_LIVE_LIMIT,'PAYMENT_CHECKPOINT_ACTIVE',409);
       const cards=[...active,...this.store.recentPayments(s.principal_id,this.now()-this.config.cards.recent_s*1000,PAYMENT_LIVE_LIMIT-active.length)];
@@ -808,12 +808,47 @@ export class PaymentAuthority {
       return this.grant(p,{method:'auto_switch',device_id:AUTO_SWITCH_ACTOR});
     this.enqueue(p,event,extra);return p;
   }
+  private async flushRow(row:{key:string;value:string},ownerEvidence:boolean,failedKeys:Set<string>,failures:Map<string,unknown>):Promise<void>{
+    const isContext=row.key.startsWith('payment-context:');
+    const parsed=JSON.parse(row.value) as {principal?:string;text?:string;intent?:PaymentIntent;payment?:Payment;event?:string;extra?:Record<string,unknown>};
+    const principal=isContext?parsed.principal!:parsed.payment!.principal_id;
+    const match=isContext?/^payment-context:([^:]+):(\d+):/.exec(row.key):null;
+    const paymentId=isContext?match?.[1]:parsed.payment!.payment_id;
+    const rowVersion=isContext?(match?Number(match[2]):undefined):parsed.payment!.version;
+    const latest=paymentId?this.store.getPayment(paymentId):undefined;
+    if(latest&&TERMINAL_STATES.includes(latest.state)&&rowVersion!==undefined&&rowVersion<latest.version){
+      this.store.db.prepare('DELETE FROM meta WHERE key=?').run(row.key);return;
+    }
+    try{
+      if(isContext)await this.ports!.context(principal,parsed.text!);
+      else{
+        const methods=await this.methods(parsed.payment!,ownerEvidence);
+        await this.ports!.update(parsed.intent!,parsed.payment!,parsed.event!,{methods:{voice:methods.voice.available,auto:methods.auto.available},...parsed.extra});
+      }
+      if(!this.closed)this.store.db.prepare('DELETE FROM meta WHERE key=?').run(row.key);
+    }catch(error){
+      if(this.closed)return;
+      const code=typeof error==='object'&&error!==null&&'code' in error&&typeof error.code==='string'?error.code:undefined;
+      const current=paymentId?this.store.getPayment(paymentId):undefined;
+      const dead=code==='PAIRED_DEVICE_REVOKED'||!!current&&TERMINAL_STATES.includes(current.state)&&
+        (code==='PAYMENT_SOURCE_NOT_CONNECTED'||code==='DEVICE_SOURCE_NOT_CONNECTED'||code==='ERRAND_SOURCE_NOT_CONNECTED'||inactiveSource(error));
+      if(dead){
+        this.store.tx(()=>{
+          this.store.db.prepare('DELETE FROM meta WHERE key=?').run(row.key);
+          this.audit(principal,'update_dropped',{key:row.key,reason:code??'PAYMENT_UPDATE_DROPPED'},current);
+        });
+        return;
+      }
+      failedKeys.add(row.key);
+      if(!failures.has(principal))failures.set(principal,error);
+    }
+  }
   private async after(principal:string,ownerEvidence=true):Promise<void>{
     if(this.closed)return;this.arm();const errors:unknown[]=[];
     for(const [id,wake] of this.polls)if(this.store.getPayment(id)?.principal_id===principal)for(const callback of [...wake])callback();
     for(const [id,abort] of this.verifying)if(this.store.getPayment(id)?.state!=='verifying'){abort.abort();this.verifying.delete(id);}
     for(const watcher of this.watchers)if(watcher.source.principal_id===principal)this.notify(watcher,ownerEvidence);
-    try{await this.flushUpdates(ownerEvidence);}catch(error){errors.push(error);}
+    try{await this.flushUpdates(ownerEvidence,principal);}catch(error){errors.push(error);}
     try{await this.windows(principal);}catch(error){errors.push(error);}
     this.arm();this.afterErrors(errors);
   }
@@ -821,7 +856,7 @@ export class PaymentAuthority {
     if(this.timer)clearTimeout(this.timer);this.timer=undefined;if(this.closed||!this.ports)return;const due:number[]=[];
     for(const row of this.store.db.prepare("SELECT intent_id FROM intents WHERE state<>'closed'").all() as {intent_id:string}[]){const i=this.store.getIntent(row.intent_id)!;
       if(i.state==='open')due.push(i.expires_at_ms);
-      for(const p of this.store.payments(i.intent_id))if(p.checkout!=='external'&&!TERMINAL_STATES.includes(p.state)){
+      for(const p of this.store.payments(i.intent_id))if(!TERMINAL_STATES.includes(p.state)){
         if(p.state==='paying'){const g=this.store.getGrant(p.payment_id)!;if(g.first_tap_at_ms!==null)due.push(g.first_tap_at_ms+this.config.result_timeout_s*1000);}
         else due.push(p.state==='granted'?this.store.getGrant(p.payment_id)!.expires_at_ms:p.expires_at_ms);
       }
@@ -834,15 +869,15 @@ export class PaymentAuthority {
   }
   /** Hard deadlines do not await identity, voice, or delivery. */
   private expireDue():void{
-    if(this.closed||!this.ports)return;this.leases.sweep();
+    if(this.closed)return;this.leases.sweep();
     this.store.tx(()=>{
       const rows=this.store.db.prepare("SELECT payment_id FROM payments WHERE state NOT IN ('paid','outcome_unknown','cancelled','expired','superseded','failed')").all() as {payment_id:string}[];
-      for(const row of rows){const p=this.mustPayment(row.payment_id),g=this.store.getGrant(p.payment_id);if(p.checkout==='external')continue;
+      for(const row of rows){const p=this.mustPayment(row.payment_id),g=this.store.getGrant(p.payment_id);
         if(p.state==='paying'){
           if(g?.first_tap_at_ms!==null&&g?.first_tap_at_ms!==undefined&&this.now()>=g.first_tap_at_ms+this.config.result_timeout_s*1000){this.update(p,{state:'outcome_unknown',finished_at_ms:this.now()});this.store.updateIntent(p.intent_id,{state:'closed',closed_reason:'outcome_unknown'});this.enqueueContext(this.mustPayment(p.payment_id));this.audit(p.principal_id,'result_reported',{grant_id:g.grant_id,outcome:'unknown',reason:'RESULT_TIMEOUT',signs:[]},p);this.changes.add(p.principal_id);}
-        }else if(!this.config.enabled){this.terminal(p,'failed','PAYMENT_DISABLED','pending');this.changes.add(p.principal_id);}
+        }else if(!this.config.enabled){this.terminal(p,'failed','PAYMENT_DISABLED',p.checkout==='external'?'not_attempted':'pending');this.changes.add(p.principal_id);}
         else if(p.state==='granted'?g&&g.expires_at_ms<=this.now():p.expires_at_ms<=this.now()){
-          const reason=p.state==='granted'&&g&&g.expires_at_ms<=this.now()?'GRANT_UNUSED':'EXPIRED';this.terminal(p,'expired',reason,'pending');this.changes.add(p.principal_id);
+          const reason=p.state==='granted'&&g&&g.expires_at_ms<=this.now()?'GRANT_UNUSED':'EXPIRED';this.terminal(p,'expired',reason,p.checkout==='external'?'not_attempted':'pending');this.changes.add(p.principal_id);
           if(reason==='GRANT_UNUSED'&&g)this.audit(p.principal_id,'grant_expired',{grant_id:g.grant_id,method:g.method,device_id:g.device_id,amount_fen:g.amount_fen,expires_at_ms:g.expires_at_ms},p);
         }
       }

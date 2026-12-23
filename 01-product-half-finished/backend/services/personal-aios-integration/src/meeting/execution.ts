@@ -85,8 +85,7 @@ export class MeetingExecution {
       await this.observations.guard(workspace.principal_id,workspace.scope_session_id);
       const scope=await this.scopes.prepare(context,workspace.target.target_id,'document.text.update','owner_data');
       check(scope,'MEETING_SCOPE_REQUIRED',403);
-      const allowed=await this.scopes.check({context,scope,effect:'owner_data',target:workspace.target.target_id,operation_kind:'document.text.update',
-        task_type:'document.text.update',owner_requested:false,scope_allowed:true,consent_required:true,invocation:'background'});
+      const allowed=await this.scopes.check({context,scope,effect:'owner_data',target:workspace.target.target_id,operation_kind:'document.text.update'});
       check(allowed.allowed,'MEETING_GRANT_REQUIRED',403);
       const grant=await this.scopes.store.grant({principal_id:workspace.principal_id,scope_session_id:workspace.scope_session_id,target_id:workspace.target.target_id});
       check(grant,'MEETING_GRANT_REQUIRED',403);

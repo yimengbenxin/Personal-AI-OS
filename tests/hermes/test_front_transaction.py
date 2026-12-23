@@ -23,10 +23,12 @@ GUARD = '/etc/paios-roaming/paios_roaming_guard.js'
 def stack(tmp_path, monkeypatch):
     root = tmp_path / 'stack'
     old, candidate = root / 'releases/old', root / 'releases/candidate'
+    contract = json.dumps({'service_roles': json.loads((ROOT / 'deploy/cloud/release-contract.json').read_text())['service_roles']})
     for selected in (old, candidate):
         (selected / '.release').mkdir(parents=True)
         (selected / '.release/env').write_text('')
         (selected / 'deploy/cloud/.build').mkdir(parents=True)
+        (selected / 'deploy/cloud/release-contract.json').write_text(contract)
     images = {name: 'sha256:' + 'c' * 64 for name in ('gateway', 'hermes', 'workshop')}
     (candidate / '.release/accepted.json').write_text(json.dumps({'images': images, 'commit': 'c' * 40}))
     config, guard = old / 'deploy/cloud/.build/front.conf', old / 'deploy/cloud/.build/paios_roaming_guard.js'
@@ -75,9 +77,10 @@ def stack(tmp_path, monkeypatch):
     monkeypatch.setattr(release, 'render', lambda *args: None)
     monkeypatch.setattr(release, 'watchdog_record', lambda *args: None)
     monkeypatch.setattr(release, 'stop_writers', lambda *args: None)
-    monkeypatch.setattr(release, 'start', lambda *args: None)
+    monkeypatch.setattr(release, 'start', lambda *args, **kwargs: None)
     monkeypatch.setattr(release.release_checks, 'drain', lambda *args, **kwargs: {'passed': True})
     monkeypatch.setattr(release.release_checks, 'postcheck', lambda *args, **kwargs: {'passed': True})
+    monkeypatch.setattr(release.release_compose, 'image_id', lambda ref: ref)
     monkeypatch.setattr(host, 'runner', lambda *args: lambda *args, **kwargs: None)
     monkeypatch.setattr(host, 'definition', lambda *args: {'services': {'postgres': {
         'command': ['postgres', '-p', '5432'], 'environment': {'POSTGRES_USER': 'fixture', 'POSTGRES_DB': 'fixture'}}}})

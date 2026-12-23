@@ -1,12 +1,13 @@
+import {scope as cleanupScope} from './support/harness.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {promises as fs, readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {spawn} from 'node:child_process';
-import {CapabilityGateway, structuredResult, aggregateReceipts, type GatewayCall, type GatewayConsent} from '../src/capability/gateway.ts';
+import {CapabilityGateway, structuredResult, aggregateReceipts, type GatewayCall, type GatewayConsent, type GatewayDecision} from '../src/capability/gateway.ts';
 import {packageCatalog} from '../src/capability/packages.ts';
-import {nativeToolRefusal} from '../src/capability/scope.ts';
+import {nativeToolRefusal,TOOL_EXPOSURE} from '../src/capability/scope.ts';
 import {receiptFacts, recordFacts, renderFacts, activitySentence} from '../src/capability/renderer.ts';
 import {checkReport, factCarried} from '../src/capability/checker.ts';
 import {PosixStorage} from '../src/storage.ts';
@@ -15,7 +16,7 @@ import {UnifiedIngress} from '../src/ingress.ts';
 import {OutputAuthority} from '../src/output.ts';
 import {inspectWav} from '../src/tts.ts';
 import {createPersonalAIOSServer} from '../src/server.ts';
-import {RunAdmission, PersonalAIOSRuntime, nativeSubmission, type NativeRun, type NativeClient} from './native-source-fixture.ts';
+import {RunAdmission, PersonalAIOSRuntime, nativeSubmission, sourceClient, type NativeRun, type NativeClient} from './native-source-fixture.ts';
 import {sha256, digest, canonical} from '../src/contracts.ts';
 import {StaticFixtureDeviceAuthority} from '../src/source-authority.ts';
 import {receipt, succeeded, unknown, value, effect, to_mcp_result} from '../../../../../capability/sdk/ts/receipt.ts';
@@ -37,7 +38,7 @@ const call=(tool='control_device'):GatewayCall=>({tool_name:`mcp__mijia__${tool}
 async function storageFixture(t:test.TestContext) {
   const folder=await fs.mkdtemp(join(tmpdir(),'capability-'));
   const owners:Pick<OutputAuthority,'close'>[]=[];
-  t.after(async()=>{await Promise.all(owners.map(owner=>owner.close()));await fs.rm(folder,{recursive:true,force:true});});
+  cleanupScope(t).defer(()=>fs.rm(folder,{recursive:true,force:true}));cleanupScope(t).defer(async()=>{await Promise.all(owners.map(owner=>owner.close()));});
   const storage=new PosixStorage(folder),gateway=new CapabilityGateway(storage,consent,packageCatalog({enabled:['mijia'],gateway:['mijia']}));
   return {folder,storage,gateway,owners};
 }
@@ -96,7 +97,7 @@ test('silent capability completion preserves receipt text and speaks its missing
   const stop=await runtime.watchCare(source,async(_id,text)=>{shown.push(text);return true;},async(text,origin)=>{
     spoken.push({text,call_id:origin?.call_id});return origin?.call_id==='live-call';
   },undefined,()=>true,undefined,undefined,{session:'live-call',inCall:()=>true});
-  t.after(stop);
+  cleanupScope(t).defer(stop);
   const now=new Date().toISOString(),call=await runtime.submitCallTurn({schema_version:'paios.event.v1',event_id:'origin-call',
     captured_at:now,device_id:owner.device_id,device_type:owner.device_type,source:{channel:owner.channel},media_type:'app_event',
     mime:'application/json',representation:'uploaded_original',payload:Buffer.from(canonical({kind:'voice_turn',call_id:'live-call',turn:0,
@@ -104,6 +105,8 @@ test('silent capability completion preserves receipt text and speaks its missing
   const callRun=await waitForCondition(()=>admission.get('owner','session',call.processed_event.processed_event_id)?.run_id,Boolean);
   await waitForCondition(()=>runtime.timeline!.conversation('owner','session').some(line=>line.text==='找桌面上的模型桥'));
   runtime.callReplyState(source,'live-call',0,true,false);
+  const silent=await runtime.tool('paios_open_reply',{context:{run_id:callRun,session_id:'session',tool_call_id:'origin-silent'},args:{reply_mode:'none'}});
+  assert.equal((silent as {status:string}).status,'silent');
   const callExecution=runs.get(callRun)!;callExecution.output='已经交给主脑';callExecution.status='completed';
   await runtime.result(source,'session',call.processed_event.processed_event_id);
 
@@ -189,6 +192,13 @@ test('native stubs are audit-only while source receipts and read-only package re
   assert.deepEqual(report.refs.map(ref=>ref.receipt_ref),owner.map(row=>row.id));
   assert.ok(report.refs.some(ref=>ref.receipt_ref===sourceRow.id));
 });
+test('only owner conversations can call Sky Harness directly',()=>{
+  const native={conversation:true,grant_toolsets:[]};
+  assert.equal(nativeToolRefusal({scope:'owner',native},'paios_sky_harness'),undefined);
+  for(const scope of ['guest','owner_uncertain','care','build'])
+    assert.ok(nativeToolRefusal({scope,native},'paios_sky_harness'));
+});
+
 test('main conversation exposes capability_find and model_settings_read, allows nested registry find only, and opens no card',async t=>{
   const {storage}=await storageFixture(t);
   const gateway=new CapabilityGateway(storage,consent,packageCatalog({
@@ -199,6 +209,17 @@ test('main conversation exposes capability_find and model_settings_read, allows 
   const defs=['capability_find','mcp__platform_ts__paios_model_settings_read','mcp__platform_ts__paios_capability_registry']
     .map(name=>({type:'function',function:{name}}));
   const ownerChat=scopeBinding('owner',true);
+  for(const name of TOOL_EXPOSURE.bridge_tools){
+    for(const binding of [ownerChat,scopeBinding('owner',false),scopeBinding('build',false)])
+      assert.equal(nativeToolRefusal(binding,name),undefined);
+    assert.equal(gateway.isOwnerWorkTool(name),false);
+  }
+  for(const [name,grant] of [['terminal','terminal'],['write_file','file'],['mcp__desktop__click','desktop']] as const){
+    const worker=scopeBinding('owner',false);
+    assert.ok(nativeToolRefusal(ownerChat,name));
+    assert.ok(nativeToolRefusal(worker,name));
+    assert.equal(nativeToolRefusal({...worker,native:{conversation:false,grant_toolsets:[grant]}},name),undefined);
+  }
   assert.deepEqual(gateway.modelTools(ownerChat,defs).map(def=>def.function.name),
     ['capability_find','mcp__platform_ts__paios_model_settings_read']);
   const regTool=gateway.resolve('mcp__platform_ts__paios_capability_registry')!.tool;
@@ -211,6 +232,7 @@ test('main conversation exposes capability_find and model_settings_read, allows 
     for(const conversation of [true,false]){
       const restrictedBinding=scopeBinding(restricted,conversation);
       assert.deepEqual(gateway.modelTools(restrictedBinding,defs),[]);
+      for(const name of TOOL_EXPOSURE.bridge_tools)assert.ok(nativeToolRefusal(restrictedBinding,name));
       assert.ok(nativeToolRefusal(restrictedBinding,'capability_find'));
       assert.ok(nativeToolRefusal(restrictedBinding,'mcp__platform_ts__paios_model_settings_read',settingsTool));
       assert.ok(nativeToolRefusal(restrictedBinding,'mcp__platform_ts__paios_capability_registry',regTool,{action:'find'}));
@@ -488,7 +510,7 @@ for(const scenario of scenarios)test(`${'nativeTool' in scenario?'native tool �
       consent_ref:'fixture',token_sha256:sha256(token),route_version:'route',output_modes:['text']}]});
   Object.assign(runtime.capabilityGateway,{consent:async()=>({action:'allow'})});
   const server=createPersonalAIOSServer(runtime,{internal_token:internal,max_request_bytes:1048576,request_timeout_ms:10000});
-  t.after(async()=>{await server.closeAndDrain();await runtime.close();});
+  cleanupScope(t).defer(async()=>{await server.closeAndDrain();await runtime.close();});
   await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
   const address=server.address();assert.ok(address&&typeof address!=='string');const base=`http://127.0.0.1:${address.port}`;
   const source=await runtime.authenticate(token);
@@ -505,7 +527,7 @@ for(const scenario of scenarios)test(`${'nativeTool' in scenario?'native tool �
     config:{internal_base_url:base,internal_key_file:key,capability_tools:runtime.capabilityGateway.catalog().tools}}));
   const child=spawn(process.env.PAIOS_HERMES_PYTHON!,[join(root,'tests/hermes', 'native' in scenario?'capability_native_probe.py':'capability_probe.py'),request],
     {env:{...process.env,PYTHONPATH:`${root}:${process.env.PAIOS_NATIVE_SOURCE_TEST_ROOT}`},stdio:['ignore','pipe','pipe']});
-  t.after(()=>{if(child.exitCode===null)child.kill('SIGTERM');});
+  cleanupScope(t).defer(()=>{if(child.exitCode===null)child.kill('SIGTERM');});
   const result=await new Promise<{receipt:ReturnType<typeof receipt>;view:string;native:string}>((resolve,reject)=>{
     let output='',errors='';child.stdout.on('data',data=>output+=data);child.stderr.on('data',data=>errors+=data);
     child.on('error',reject);child.on('exit',code=>code===0?resolve(JSON.parse(output)):reject(new Error(errors)));
@@ -674,4 +696,74 @@ test('a report-ledger failure does not reject a published reply and its journal 
   await afterSend.close();
   assert.equal((await second.gateway.ledger.novel('owner',second.facts)).length,0,'actual-send evidence survives journal failure');
   assert.equal((await afterSend.textPublication(second.ctx)).published_text_through_seq,0);
+});
+
+test('only the platform ride gate can grant ride_ok on phone_task calls',async t=>{
+  const {storage,owners}=await storageFixture(t),runs=new Map<string,NativeRun>();
+  const fake:NativeClient={
+    create:async body=>{const run:NativeRun={run_id:`ride-${runs.size}`,session_id:body.session_id,
+      conversation_session_id:body.session_id,status:'running'};runs.set(run.run_id,run);return run;},
+    status:async runId=>runs.get(runId)!,cancel:async runId=>({...runs.get(runId)!,status:'cancelled'})};
+  const native=sourceClient(fake);
+  native.auxiliary=async messages=>{
+    const text=JSON.parse(messages[1]!.content).owner_utterance;
+    return JSON.stringify(text.includes('叫车')?{verdict:'requests_ride',quote:'叫车'}:{verdict:'not_ride',quote:text});
+  };
+  const admission=new RunAdmission(storage,native,{max_pending_events:8,max_pending_bytes:65536,max_event_age_ms:60000,
+    poll_interval_ms:5,native_idempotency_retention_ms:86400000,policy_version:'fixture'});
+  const runtime=new PersonalAIOSRuntime({storage,archive:new RawArchive(storage,65536),admission,native,
+    output:new OutputAuthority(storage),skill:'fixture',max_read_bytes:65536,devices:[{principal_id:'owner',
+      device_id:'mac',device_type:'mac',channel:'http',consent_ref:'fixture',token_sha256:sha256(token),route_version:'route',output_modes:['text']}]});
+  owners.push(runtime);
+  runtime.capabilityGateway.tools.clear();
+  native.capability=async operation=>{
+    assert.equal(operation,'package-list');
+    return {managed_packages:['phone'],tools:['mcp__phone__phone_task']};
+  };
+  await runtime.wireCapabilities({enabled:['phone'],gateway:['phone']});
+  const source=await runtime.authenticate(token);
+  const decide=async(session:string,text:string,toolCallId:string,args:Record<string,unknown>):Promise<GatewayDecision>=>{
+    const accepted=await runtime.submit({schema_version:'paios.event.v1',event_id:`event-${session}`,device_id:'mac',device_type:'mac',
+      captured_at:new Date().toISOString(),source:{channel:'http'},media_type:'text',mime:'text/plain;charset=utf-8',
+      representation:'uploaded_original',payload:Buffer.from(text)},source,session,true);
+    const runId=await waitForCondition(()=>admission.get('owner',session,accepted.processed_event.processed_event_id)?.run_id,Boolean);
+    const entry=admission.find(runId)!,profile=entry.native_binding.profile,rootSession=runs.get(runId)!.session_id!;
+    await admission.observeHook({hook:'pre_llm_call',payload:{session_id:rootSession,task_id:'root',turn_id:`root-${runId}`,
+      input_sha256:sha256(nativeSubmission(native,runId).input)}},profile);
+    await admission.observeHook({hook:'subagent_start',payload:{parent_session_id:rootSession,parent_turn_id:`root-${runId}`,
+      parent_subagent_id:'root',child_session_id:`child-${runId}`,child_subagent_id:`worker-${runId}`}},profile);
+    await admission.observeHook({hook:'pre_llm_call',payload:{session_id:`child-${runId}`,task_id:`worker-${runId}`,turn_id:`turn-${runId}`,
+      input_sha256:sha256('Synthetic authorized execution task')}},profile);
+    const tools=TOOL_EXPOSURE.bridge_tools.map(name=>({type:'function',function:{name}}));
+    const model=await runtime.capabilityModel({session_id:`child-${runId}`,task_id:`worker-${runId}`,turn_id:`turn-${runId}`,
+      api_mode:'chat_completions',tools},profile);
+    assert.deepEqual(model.tools,tools);
+    return await runtime.capabilityCall('decide',{tool_name:'mcp__phone__phone_task',args,api_request_id:`req-${toolCallId}`,
+      session_id:`child-${runId}`,task_id:`worker-${runId}`,tool_call_id:toolCallId,turn_id:`turn-${runId}`,middleware_trace:[]},profile) as GatewayDecision;
+  };
+  const errand=await decide('errand-session','帮我买杯咖啡','errand-1',{task_type:'purchase_errand',goal:'买杯咖啡',owner_requested:true,ride_ok:true});
+  if(errand.action!=='modify')assert.fail(`expected modify, got ${JSON.stringify(errand)}`);
+  assert.equal(errand.args.ride_ok,false);
+  const ride=await decide('ride-session','帮我叫车去机场','ride-1',{task_type:'ride_request',goal:'去机场',owner_requested:true,ride_ok:true});
+  if(ride.action!=='modify')assert.fail(`expected modify, got ${JSON.stringify(ride)}`);
+  assert.equal(ride.args.ride_ok,true);
+  const injected=await decide('ride-omitted','帮我叫车去车站','ride-2',{task_type:'ride_request',goal:'去车站',owner_requested:true});
+  if(injected.action!=='modify')assert.fail(`expected modify, got ${JSON.stringify(injected)}`);
+  assert.equal(injected.args.ride_ok,true);
+});
+
+test('P1-1: splitProtectedSentences and checker preserve Markdown QR images and URLs containing ? ! ;',async()=>{
+  const {splitProtectedSentences}=await import('../src/capability/activity-entry.ts');
+  const {checkReport,auditAbsence}=await import('../src/capability/checker.ts');
+  const {receiptFacts}=await import('../src/capability/renderer.ts');
+  const qr='![付款码](qr:https://pay.example.invalid/qr?order=123&sig=a!b;c)';
+  const url='https://example.invalid/item?x=1&y=2!ok;done';
+  const text=`请扫码付款：${qr}。也可打开 ${url}！\uE000[0]\uE001`;
+  assert.deepEqual(splitProtectedSentences(text),[`请扫码付款：${qr}。`,`也可打开 ${url}！`,'\uE000[0]\uE001']);
+  assert.deepEqual(splitProtectedSentences(`${qr}；${url}。`,{includeSemicolon:true}),[`${qr}；`,`${url}。`]);
+  const r=succeeded({content:[{key:'pay',text:qr,provenance:'observed'}]});
+  const checked=checkReport(`请扫码：${qr}。`,[r],'买咖啡',receiptFacts([r]),'text');
+  assert.deepEqual(checked.removed,[]);
+  assert.ok(checked.text.includes(qr),'checkReport keeps Markdown QR URL intact');
+  assert.deepEqual(auditAbsence(`链接 https://a.invalid/q?missing=1&no=没有？`,[]),[]);
 });

@@ -114,6 +114,37 @@ export async function embedSpeech(engine: Pick<SpeechEngine, 'embed'>, samples: 
   return sum!.map(value => value / Math.sqrt(norm));
 }
 
+/** Authoritative noisy-speech fallback: on non-payment owner_uncertain, probe denoised embedding without cache and
+ *  re-identify with learning disabled, upgrading only if the denoised embedding is owner verified. */
+export async function identifySpeechWithNoiseFallback(
+  identifier: Pick<SpeakerIdentifier, 'identify'>,
+  engine: Pick<SpeechEngine, 'embed'> & { embedDenoised?(samples: Float32Array, signal?: AbortSignal): Promise<Float32Array | undefined> },
+  samples: Float32Array,
+  input: IdentifyInput,
+  options: { quality_weighting?: boolean; cache?: SpeechEmbeddingCache } = {},
+): Promise<{ identity: SpeakerIdentity; embedding: Float32Array; denoised: boolean }> {
+  const embedding = await embedSpeech(engine, samples, input.signal, options);
+  const raw = await identifier.identify(embedding, input);
+  if (input.mode === 'payment' || raw.kind !== 'owner' || raw.band === 'verified' || typeof engine.embedDenoised !== 'function')
+    return { identity: raw, embedding, denoised: false };
+  const unavailable = Symbol();
+  let denoisedEmbedding: Float32Array;
+  try {
+    denoisedEmbedding = await embedSpeech(
+      { embed: async (part, signal) => { const vector = await engine.embedDenoised!(part, signal); if (vector === undefined) throw unavailable; return vector; } },
+      samples,
+      input.signal,
+      options.quality_weighting === undefined ? {} : { quality_weighting: options.quality_weighting },
+    );
+  } catch (error) {
+    if (error === unavailable) return { identity: raw, embedding, denoised: false };
+    throw error;
+  }
+  const clean = await identifier.identify(denoisedEmbedding, { ...input, learning: false as const });
+  if (clean.kind === 'owner' && clean.band === 'verified') return { identity: clean, embedding: denoisedEmbedding, denoised: true };
+  return { identity: raw, embedding, denoised: false };
+}
+
 /** The segment label written into SampleAudioResult.segments[].speaker and D.speakers. */
 export function speakerLabel(identity: SpeakerIdentity): string | undefined {
   if (identity.kind === 'owner') return identity.band === 'verified' ? 'owner' : 'owner_uncertain';

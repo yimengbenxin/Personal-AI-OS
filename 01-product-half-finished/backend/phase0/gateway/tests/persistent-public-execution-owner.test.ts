@@ -111,3 +111,32 @@ test('playback interruption asks the registry for independent short voiceprint e
     {source:undefined,call_id:'call',trust_call:true,interrupt:true});
   assert.equal(result?.verdict,'owner');assert.deepEqual(modes,['interrupt']);
 });
+
+test('paired call speech forwards optional embedDenoised through the voiceprint fallback authority',async()=>{
+  const samples=new Float32Array(3200).fill(.1),signal=new AbortController().signal;
+  const rawVec=new Float32Array([1,0]),cleanVec=new Float32Array([0,1]);
+  let rawIdentity:SpeakerIdentity={kind:'owner',band:'uncertain',score:.52};
+  let cleanIdentity:SpeakerIdentity={kind:'owner',band:'verified',score:.71};
+  let denoisedCalls=0;const seenInputs:IdentifyInput[]=[];
+  const registry={owner:async()=>({enrolled:true}) as never,identify:async(embedding:Float32Array,input:IdentifyInput)=>{
+    seenInputs.push(input);return embedding[1]===1?cleanIdentity:rawIdentity;
+  }};
+  const embed=async()=>rawVec;
+  const embedDenoised=async(pcm:Float32Array,abort:AbortSignal)=>{assert.equal(pcm,samples);assert.equal(abort,signal);denoisedCalls++;return cleanVec;};
+
+  assert.deepEqual(await identifyPairedCallSpeech(registry,embed,samples,1000,signal,undefined,'call',undefined,{embedDenoised}),
+    {verdict:'owner',score:.71,embedding:cleanVec});
+  assert.equal(denoisedCalls,1);assert.equal(seenInputs.at(-1)!.learning,false);
+
+  cleanIdentity={kind:'owner',band:'uncertain',score:.58};
+  assert.deepEqual(await identifyPairedCallSpeech(registry,embed,samples,1000,signal,undefined,'call',undefined,{embedDenoised}),
+    {verdict:'uncertain',score:.52,embedding:rawVec});
+  assert.equal(denoisedCalls,2);
+
+  for(const skip of [{kind:'owner',band:'verified',score:.76},{kind:'unknown',reason:'unmatched'}] as SpeakerIdentity[]){
+    rawIdentity=skip;
+    const out=await identifyPairedCallSpeech(registry,embed,samples,1000,signal,undefined,'call',undefined,{embedDenoised});
+    assert.equal(out?.verdict,skip.kind==='owner'?'owner':'unknown');
+  }
+  assert.equal(denoisedCalls,2,'denoised fallback skipped when raw is already verified owner or unknown');
+});

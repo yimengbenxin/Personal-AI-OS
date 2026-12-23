@@ -8,7 +8,7 @@ import {PaymentStore} from '../src/payment/store.ts';
 import {PaymentKeys} from '../src/payment/keys.ts';
 import {ModelSettingsControl} from '../src/model-settings-control.ts';
 import {ModelSettingsAuthority} from '../src/model-settings.ts';
-import {resolveCallModel} from '../src/voice/model-selection.ts';
+import {resolveCallFront} from '../src/voice/model-selection.ts';
 import {canonical,check} from '../src/contracts.ts';
 import type {RegisteredDevice} from '../src/source-authority.ts';
 const phone:RegisteredDevice={principal_id:'owner',device_id:'phone',device_type:'phone',channel:'fixture',consent_ref:'consent',route_version:'route',output_modes:['text']};
@@ -101,8 +101,8 @@ test('a paired Mac tests and signs a new Live provider, egress and call selectio
  const saved=f.authority as ModelSettingsAuthority,state=saved.read();
  assert.equal(state.desired,2);assert.equal(state.providers[0]?.egress_proxy,'https://proxy.example');assert.deepEqual(state.roles,[role]);
  assert.equal(state.credentials[provider.credential_ref]?.test_status,'passed');
- await saved.activateIdle('brain',true);const live=resolveCallModel(saved);
- assert.equal(live?.model,'gpt-live-1');assert.equal(live?.voice,'marin');assert.equal(live?.egress_proxy,'https://proxy.example');
+ await saved.activateIdle('brain',true);const live=resolveCallFront(saved,{instructions:'Fixture.'}).create({instructions:'Fixture.',onEvent:()=>{}});
+ assert.deepEqual(live.soundVoice,{model:'gpt-live-1',voice:'marin'});live.close();
 });
 test('formal controls authorize the paired signing key, retain phone authorization, exact replay and payment isolation',async t=>{
   const f=fixture(t);

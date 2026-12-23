@@ -1,5 +1,10 @@
+import AppKit
 import Combine
+import CryptoKit
 import Foundation
+import LocalAuthentication
+import SwiftUI
+import Vision
 import XCTest
 
 @MainActor final class DesktopDeliveryTests: XCTestCase {
@@ -266,4 +271,246 @@ import XCTest
         }
     }
 
+    func testNativeApprovalRendersWithoutCanConfirmVoiceAndRemoteCardNamesPhone() async throws {
+        let (model, root) = try model(); defer { try? FileManager.default.trashItem(at: root, resultingItemURL: nil) }
+        let id = "01900000-0000-7000-8000-000000000001"
+        let confirmationID = String(repeating: "c", count: 64)
+        let governance = RealtimeWireGovernance(purposeScopes: ["personal_assistant"], consentRecordRefs: [id], policyDecisionRefs: [id], purposeTokenRefs: [id], capabilityGrantRefs: [id])
+        model.pairing = RealtimeDevicePairing(schema: RealtimeDevicePairing.schema, origin: "https://example.test", deviceID: id,
+            userID: id, token: "test-pairing-token-00000000", governance: governance, media: ["data"],
+            pairedAt: "2026-10-17T00:00:00Z", deviceType: "mac", capabilities: ["display", "desktop_tools"])
+        model.connected = true
+        XCTAssertFalse(model.canConfirmVoice)
+
+        var state = try consumer()
+        try state.accept(packet(["operation": "voice_confirmations", "confirmations": [
+            ["confirmation_id": confirmationID, "event_id": "d:" + String(repeating: "a", count: 64),
+             "expires_in_ms": 60000, "kind": "native_approval", "purpose": "send", "text": "发给林可：下午见"]]]))
+        await model.accept(state)
+        XCTAssertEqual(model.voiceConfirmations.map(\.id), [confirmationID])
+        XCTAssertEqual(model.presenceLabel, "等你确认")
+
+        let host = NSHostingView(rootView: DesktopVoiceConfirmationCards(model: model, touchIDAvailable: { false }).frame(width: 400))
+        host.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(host.fittingSize.height, 0, "native_approval card must still render when !canConfirmVoice")
+
+        let remotePhone = CentralPendingConfirmation(confirmation_id: "remote-1", kind: "native_approval",
+            text: "付款确认", expires_in_ms: 120000, answer_on: "phone")
+        let pngData = try DesktopUIRenderer.png(DesktopConfirmationCard(confirmation: remotePhone).frame(width: 360),
+                                                size: CGSize(width: 360, height: 140), scheme: .light)
+        let ocr = VNRecognizeTextRequest(); ocr.recognitionLanguages = ["zh-Hans", "en-US"]
+        try VNImageRequestHandler(cgImage: XCTUnwrap(NSBitmapImageRep(data: pngData)?.cgImage)).perform([ocr])
+        let recognized = (ocr.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined()
+        XCTAssertTrue(recognized.contains("请在手机上确认"), "Expected phone guidance in: \(recognized)")
+    }
+
+    func testPaymentCancelBypassesRefreshBusyAndExposesCountdownAndResultGuidance() async throws {
+        let (app, root) = try model(); defer { try? FileManager.default.trashItem(at: root, resultingItemURL: nil) }
+        let payment = app.payment
+        payment.touchIDAvailable = false
+
+        let refreshStarted = AsyncStream<Void>.makeStream()
+        let releaseRefresh = AsyncStream<Void>.makeStream()
+        var canceledIDs: [String] = []
+        payment.send = { [self] bytes, id in
+            let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+            let op = obj["operation"] as? String
+            if op == "payment_mac_get" {
+                refreshStarted.continuation.yield(())
+                for await _ in releaseRefresh.stream { break }
+                return try packet(["operation": "payment_mac_state", "enabled": false])
+            }
+            if op == "payment_decide" {
+                XCTAssertEqual(obj["decision"] as? String, "cancel")
+                if let pid = obj["payment_id"] as? String { canceledIDs.append(pid) }
+                return try packet(["operation": "payment_receipt", "control_id": id, "ok": true, "confirmation_surface": "mac"])
+            }
+            return try packet(["operation": "payment_receipt", "control_id": id, "ok": true])
+        }
+
+        let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("PersonalAIOSPhase0/OpenSource/apple-health-exporter/app/Tests/Fixtures/PaymentRound3/payment_cards.json")
+        var fields = try XCTUnwrap((JSONSerialization.jsonObject(with: Data(contentsOf: fixtures)) as? [String: Any])?["cards"] as? [[String: Any]])[0]
+        fields["state"] = "auto_pending"
+        fields["auto_in_ms"] = 15000
+        fields["delivery"] = "浦东世纪大道 100 号"
+        let card = try JSONDecoder().decode(CentralPaymentCard.self, from: JSONSerialization.data(withJSONObject: fields))
+
+        payment.receive(.attached(CentralTransportBinding(sessionID: "delivery-test", deviceID: "mac-test", connectionEpoch: "1",
+            expectedGatewayIdentity: "gateway", maxPacketBytes: 12288)))
+        var iter = refreshStarted.stream.makeAsyncIterator()
+        _ = await iter.next()
+        XCTAssertTrue(payment.busy, "refresh() holds busy while payment_mac_get is in flight")
+
+        await payment.decide(card, pay: false)
+        XCTAssertEqual(canceledIDs, [card.id], "Cancel must dispatch immediately without waiting for refresh()")
+        XCTAssertTrue(payment.submitted.contains(card.id))
+
+        releaseRefresh.continuation.yield(())
+
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertEqual(DesktopPaymentModel.autoPendingRemainingSeconds(autoInMilliseconds: 15000, receivedAt: t0, now: t0.addingTimeInterval(3.2)), 12)
+        XCTAssertEqual(DesktopPaymentModel.autoPendingRemainingSeconds(autoInMilliseconds: 15000, receivedAt: t0, now: t0.addingTimeInterval(16)), 0)
+        XCTAssertEqual(DesktopPaymentModel.resultLine(.paid, orderCancel: nil), "收银台已显示支付成功")
+        XCTAssertEqual(DesktopPaymentModel.resultLine(.cancelled, orderCancel: "failed"), "没有付款 · 平台订单没取消成功，请去平台核对")
+
+        let pngData = try DesktopUIRenderer.png(DesktopPaymentCard(payment: payment, card: card).frame(width: 420),
+                                                size: CGSize(width: 420, height: 260), scheme: .light)
+        let ocr = VNRecognizeTextRequest(); ocr.recognitionLanguages = ["zh-Hans", "en-US"]
+        try VNImageRequestHandler(cgImage: XCTUnwrap(NSBitmapImageRep(data: pngData)?.cgImage)).perform([ocr])
+        let recognized = (ocr.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined()
+        XCTAssertTrue(recognized.contains("送到"), "Expected delivery line in: \(recognized)")
+        XCTAssertTrue(recognized.contains("自动付款"), "Expected auto_pending countdown in: \(recognized)")
+        XCTAssertTrue(recognized.localizedCaseInsensitiveContains("iphone"), "Expected non-Touch-ID guidance in: \(recognized)")
+    }
+
+    func testCrossDeviceLiveCallCaptionsProjectWithoutLocalMicrophoneMode() async throws {
+        let (model, root) = try model(); defer { try? FileManager.default.trashItem(at: root, resultingItemURL: nil) }
+        var state = AssistantCentralTextConsumer()
+        try state.reset(binding: CentralTransportBinding(sessionID: "delivery-test", deviceID: "mac-test", connectionEpoch: "1",
+            expectedGatewayIdentity: "gateway", maxPacketBytes: 12288, callRejoinWindowS: 120))
+        try state.accept(packet(["operation": "call_state", "call_id": "glasses-call-1", "state": "live", "mode": "ambient"]))
+        try state.accept(packet(["operation": "call_transcript", "call_id": "glasses-call-1", "turn": 0, "role": "user", "text": "帮我看看今天日程", "final": true]))
+        XCTAssertNil(state.call.activeMicrophoneMode)
+        XCTAssertEqual(state.call.id, "glasses-call-1")
+        await model.accept(state)
+        XCTAssertTrue(model.timeline.contains { $0.text == "帮我看看今天日程" && $0.callID == "glasses-call-1" })
+    }
+
+    func testPaymentCancelSupersedesSuspendedTouchIDAndRegistrationWithoutDispatchingPay() async throws {
+        let keyStorage = InMemoryPaymentKeyStorage()
+        let payment = DesktopPaymentModel { AssistantPaymentKeys(deviceID: $0, storage: keyStorage) }
+        payment.touchIDAvailable = true
+        let id = "01900000-0000-7000-8000-000000000001"
+        let governance = RealtimeWireGovernance(purposeScopes: ["personal_assistant"], consentRecordRefs: [id], policyDecisionRefs: [id], purposeTokenRefs: [id], capabilityGrantRefs: [id])
+        let pairing = RealtimeDevicePairing(schema: RealtimeDevicePairing.schema, origin: "https://example.test", deviceID: id,
+            userID: "01900000-0000-7000-8000-000000000002", token: "test-pairing-token-00000000", governance: governance,
+            media: ["data"], pairedAt: "2026-10-17T00:00:00Z", deviceType: "mac", capabilities: ["display", "chat_ui", "desktop_tools"])
+        let recipientKey = Curve25519.KeyAgreement.PrivateKey()
+        let room = ReconnectRoom()
+        let coordinator = AssistantSessionCoordinator(bootstrapProvider: ReconnectBootstrap(), realtime: LiveKitSessionAdapter(roomOperator: room),
+            mediaPermissions: DesktopMediaPermissionProvider(), locationService: DesktopLocationProvider(), receipts: AppleReceiptStore(),
+            contactsSync: AssistantContactsSync(source: DeliveryNoContacts()),
+            ownerDataPairing: { pairing }, localWakeCapture: ({}, {}), careIdentity: { nil })
+        payment.connect(coordinator, pairing: pairing, recipient: { recipientKey })
+
+        let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("PersonalAIOSPhase0/OpenSource/apple-health-exporter/app/Tests/Fixtures/PaymentRound3/payment_cards.json")
+        let rawRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: fixtures)) as? [String: Any])
+        var cardFields = try XCTUnwrap((rawRoot["cards"] as? [[String: Any]])?.first)
+        cardFields["state"] = "awaiting_owner"
+        let card = try JSONDecoder().decode(CentralPaymentCard.self, from: JSONSerialization.data(withJSONObject: cardFields))
+
+        let binding = CentralTransportBinding(sessionID: "delivery-test", deviceID: id, connectionEpoch: "1",
+            expectedGatewayIdentity: "gateway", maxPacketBytes: 12288)
+
+        // Race 1: Cancel arrives while Touch ID authentication is suspended (even if cancel's network dispatch fails,
+        // so card.id leaves `submitted`, the superseded pay attempt still must NOT sign or dispatch).
+        let authEntered = AsyncStream<Void>.makeStream()
+        let releaseAuth = AsyncStream<Void>.makeStream()
+        payment.authenticate = { _ in
+            authEntered.continuation.yield(())
+            for await _ in releaseAuth.stream { break }
+            return LAContext()
+        }
+        var decisions: [String] = []
+        var failCancelOnce = true
+        let serverKey = Curve25519.KeyAgreement.PrivateKey()
+        let challengeNonce = Data(repeating: 0x22, count: 32).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        let publishEntered = AsyncStream<Void>.makeStream()
+        let releasePublish = AsyncStream<Void>.makeStream()
+        var macGetCount = 0
+
+        payment.send = { [self] bytes, reqID in
+            let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+            let op = obj["operation"] as? String
+            switch op {
+            case "payment_mac_get":
+                macGetCount += 1
+                return try packet(["operation": "payment_mac_state", "enabled": keyStorage.createdCount > 0])
+            case "payment_challenge_get":
+                return try packet([
+                    "operation": "payment_challenge",
+                    "request_id": reqID,
+                    "purpose": "mac_payment_publish_key",
+                    "nonce": challengeNonce,
+                    "expires_in_ms": 60_000,
+                    "server_public_key_b64": serverKey.publicKey.rawRepresentation.base64EncodedString(),
+                    "algorithm": "X25519-HKDF-SHA256-HMAC-SHA256"
+                ])
+            case "payment_mac_publish_key":
+                publishEntered.continuation.yield(())
+                for await _ in releasePublish.stream { break }
+                return try packet(["operation": "payment_receipt", "control_id": reqID, "ok": true])
+            case "payment_decide":
+                let decision = try XCTUnwrap(obj["decision"] as? String)
+                decisions.append(decision)
+                if decision == "cancel", failCancelOnce {
+                    failCancelOnce = false
+                    throw AssistantPaymentChannelError.timeout
+                }
+                return try packet(["operation": "payment_receipt", "control_id": reqID, "ok": true, "confirmation_surface": "mac"])
+            default:
+                return try packet(["operation": "payment_receipt", "control_id": reqID, "ok": true])
+            }
+        }
+
+        payment.receive(.attached(binding))
+        for _ in 0..<200 where macGetCount == 0 || payment.busy { try await Task.sleep(for: .milliseconds(5)) }
+
+        let firstPay = Task { await payment.decide(card, pay: true) }
+        var authIter = authEntered.stream.makeAsyncIterator()
+        _ = await authIter.next()
+        XCTAssertTrue(payment.busy)
+
+        await payment.decide(card, pay: false)
+        XCTAssertEqual(decisions, ["cancel"])
+        XCTAssertFalse(payment.submitted.contains(card.id), "Failed cancel cleared submitted, leaving only attemptGeneration to block stale pay")
+
+        releaseAuth.continuation.yield(())
+        await firstPay.value
+        XCTAssertEqual(decisions, ["cancel"], "Resumed Touch ID must never sign or dispatch pay after cancel began")
+        XCTAssertEqual(keyStorage.signCount, 0)
+
+        // Race 2: Touch ID completes, then Cancel arrives while key registration (`payment_mac_publish_key`) is suspended.
+        payment.authenticate = { _ in LAContext() }
+        let secondPay = Task { await payment.decide(card, pay: true) }
+        var pubIter = publishEntered.stream.makeAsyncIterator()
+        _ = await pubIter.next()
+
+        await payment.decide(card, pay: false)
+        XCTAssertEqual(decisions, ["cancel", "cancel"])
+
+        releasePublish.continuation.yield(())
+        await secondPay.value
+        XCTAssertEqual(decisions, ["cancel", "cancel"], "Resumed registration must never sign or dispatch pay after cancel")
+        XCTAssertEqual(keyStorage.signCount, 0)
+    }
+
+}
+
+private struct DeliveryNoContacts: AssistantContactsReading {
+    func requestAccess() async throws { throw AssistantContactsFailure.permission }
+    func snapshot() async throws -> AssistantContactsSnapshot { throw AssistantContactsFailure.permission }
+}
+
+private final class InMemoryPaymentKeyStorage: AssistantSecureEnclaveKeyStorage {
+    private final class Key: AssistantSecureEnclaveKey {
+        private let key = P256.Signing.PrivateKey()
+        let onSign: () -> Void
+        init(onSign: @escaping () -> Void) { self.onSign = onSign }
+        func publicKey() throws -> Data { key.publicKey.x963Representation }
+        func sign(_ bytes: Data) throws -> Data { onSign(); return try key.signature(for: bytes).derRepresentation }
+    }
+    private var stored: [AssistantPaymentKeys.Role: Key] = [:]
+    private(set) var createdCount = 0
+    private(set) var signCount = 0
+    func existing(_ role: AssistantPaymentKeys.Role, context: LAContext?) throws -> (any AssistantSecureEnclaveKey)? { stored[role] }
+    func create(_ role: AssistantPaymentKeys.Role, context: LAContext?) throws -> any AssistantSecureEnclaveKey {
+        createdCount += 1
+        let created = Key { [weak self] in self?.signCount += 1 }
+        stored[role] = created
+        return created
+    }
 }

@@ -8,10 +8,11 @@ import {VIDU_COMPONENT_RULES,VIDU_GESTURE_TOOL,loadActionNames} from '../src/vid
 import {createWireExtensions} from '../src/personal-aios-terminal-wire.ts';
 import {createFormalWireAjv} from '../src/personal-aios-formal-text.ts';
 import {RuntimeEventStore,installRuntimeEventStore} from '../../../services/personal-aios-integration/src/self-events.ts';
+import type {BrainNote} from '../../../services/personal-aios-integration/src/voice/contracts.ts';
 import type {FrontSession} from '../src/voice-call-session.ts';
 
 type Callbacks=Parameters<typeof createComponentVoiceFrontend>[1];
-const callbacks:Callbacks={instructions:'Initial public scope.',instructionsFor:vision=>vision?'Camera available.':'Camera unavailable.',
+const callbacks:Callbacks={instructions:'Initial public scope.',instructionsFor:(vision,duplex)=>duplex?'Duplex call.':vision?'Camera available.':'Camera unavailable.',
   conversation_mode:'chat',delegationEnabled:true,tools:[{name:'owner-tool'}],onEvent:()=>{}};
 const component={enabled:true,avatar:()=>true,action:()=>({sent:true})};
 const base=():FrontSession=>({connect:async()=>{},appendAudio:()=>{},respond:async()=>{},context:async()=>{},close:()=>{}});
@@ -24,19 +25,24 @@ test('component authority composes both direct and capability-selected initial i
     const text=captured.instructionsFor!(vision);assert.match(text,vision?/Camera available/:/Camera unavailable/);
     assert.ok(text.includes(VIDU_COMPONENT_RULES));assert.match(text,/数字人已打开/);
   }
+  assert.match(captured.instructionsFor!(false,true),/^Duplex call\./);
   assert.equal(captured.delegationEnabled,true);assert.equal(captured.tools!.at(-1),VIDU_GESTURE_TOOL);
 });
 
 test('component keeps inherited immutable capabilities and wraps the current setter after frontend fallback',async()=>{
   const updates:{text:string;tools:unknown[]|undefined}[]=[];
-  const live={...base(),continuous:true,vision:false,instructionsMutable:false};
+  const notes:BrainNote[]=[];
+  const live={...base(),continuous:true,vision:false,instructionsMutable:false,note:async(note:BrainNote)=>{notes.push(note);}};
   const qwen={...base(),vision:true,instructionsMutable:true,setInstructions:async(text:string,extra?:{tools?:unknown[]})=>{updates.push({text,tools:extra?.tools});}};
   const facade=Object.create(live) as FrontSession;
   facade.connect=async()=>{Object.setPrototypeOf(facade,qwen);};
   const wrapped=createComponentVoiceFrontend(()=>facade,callbacks,component);
+  const note={id:'note-result',kind:'result',text:'处理完成。',task:'delegation',behind:true} as const;
+  await wrapped.note!(note);assert.deepEqual(notes,[note]);
   assert.equal(wrapped.instructionsMutable,false);assert.equal(wrapped.vision,false);assert.equal(wrapped.continuous,true);
   assert.equal(wrapped.setInstructions,undefined);await wrapped.connect();
   assert.equal(wrapped.instructionsMutable,true);assert.equal(wrapped.vision,true);assert.equal(wrapped.continuous,undefined);
+  assert.equal(wrapped.note,undefined);
   await wrapped.setInstructions!('Updated public scope.',{tools:[{name:'fresh-tool'}]});
   assert.ok(updates[0]!.text.includes(VIDU_COMPONENT_RULES));assert.match(updates[0]!.text,/数字人已打开/);
   assert.deepEqual(updates[0]!.tools,[{name:'fresh-tool'},VIDU_GESTURE_TOOL]);

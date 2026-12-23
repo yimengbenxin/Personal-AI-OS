@@ -1,3 +1,4 @@
+import {scope as cleanupScope} from './support/harness.ts';
 import {waitForCondition} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -23,11 +24,12 @@ import {RawArchive} from '../src/archive.ts';
 import {OutputAuthority} from '../src/output.ts';
 import {EVENT_SCHEMA, sha256, ContractError} from '../src/contracts.ts';
 import {createPersonalAIOSServer} from '../src/server.ts';
+import {ReminderScheduler,ScheduledTaskScheduler} from '../src/assembly.ts';
 import {policy} from './sealed-replay-check.ts';
 import {packageNames, packagesRoot, manifest, cases, catalogStub, gatewayContextStub} from './ts-packages-fixture.ts';
 
 const allSchemas = () => enabledToolSchemas({memory: true, actions: true, ambient: true, visual: true, voiceprint: true,
-  health: true, contacts: true, places: true, movement: true, desktop_queue: true, model_settings: true});
+  health: true, contacts: true, reminders: true, scheduled_tasks: true, places: true, movement: true, desktop_queue: true, model_settings: true, sky_harness: true});
 const catalog = catalogStub(), now = '2026-10-24T12:00:00.000Z';
 const contracts = new URL('../../../../../capability/contracts/', import.meta.url);
 const ajv = new AjvModule.default({strict: true});
@@ -38,7 +40,7 @@ const receiptValid = validator('receipt.v1.schema.json');
 
 test('one manifest entry per TS tool, excluding payment, with one shared HTTP host and no new effect parameter', () => {
   const names = [...catalog.values()].map(tool => tool.name);
-  assert.equal(names.length, 32); assert.equal(new Set(names).size, 32);
+  assert.equal(names.length, 35); assert.equal(new Set(names).size, 35);
   assert.deepEqual([...names].sort(), allSchemas().map(tool => tool.name).filter(name => !['paios_payment', 'paios_glasses_pay'].includes(name)).sort());
   assert.ok([...catalog.values()].every(tool => tool.server === 'platform_ts'));
   for (const schema of allSchemas()) assert.equal('effect' in schema.parameters.properties, false);
@@ -63,6 +65,7 @@ for (const name of packageNames) {
     const input = {name: sample.tool, args: sample.args, result: sample.raw, policy, now};
     const receipt = mapResult(input);
     assert.equal(receipt.status.state, sample.expected.state);
+    if (name === 'ts-sky-harness' && sample.args.action === 'send') assert.equal(receipt.effects[0]?.kind, 'send');
     if (name === 'ts-model-settings' && sample.id === 'owner-model-change') assert.equal(receipt.effects[0]?.kind, 'self_change');
     assert.equal(receiptValid(receipt), true, ajv.errorsText(receiptValid.errors));
     assert.deepEqual(admitReceipt(receipt), receipt, 'package must already honor receipt invariants');
@@ -205,10 +208,12 @@ async function runtimeFixture(t: test.TestContext, scope = 'owner') {
     run.session_id=body.session_id;run.conversation_session_id=body.session_id;
     accepted.resolve(); return run;}, status: async () => run, cancel: async () => ({...run, status: 'cancelled'})};
   const admission = new RunAdmission(storage, native, policy);
-  const runtime = new PersonalAIOSRuntime({storage, archive: new RawArchive(storage, 8192), admission, native,
+  const scheduled_tasks = ScheduledTaskScheduler.open(join(folder, 'scheduled-tasks'));
+  const reminders = ReminderScheduler.open(join(folder, 'reminders'));
+  const runtime = new PersonalAIOSRuntime({storage, archive: new RawArchive(storage, 8192), admission, native, reminders, scheduled_tasks,
     output: new OutputAuthority(storage), devices: [{principal_id: 'owner', device_id: 'phone', device_type: 'phone', channel: scope === 'cron' ? 'background_scheduled' : 'text',
       consent_ref: 'fixture', route_version: 'fixture', output_modes: ['text'], token_sha256: sha256('fixture')}], skill: 'fixture', max_read_bytes: 8192});
-  t.after(async () => {await runtime.close(); await rm(folder, {recursive: true, force: true});});
+  cleanupScope(t).defer(()=>rm(folder, {recursive: true, force: true}));cleanupScope(t).defer(async()=>{await runtime.close();reminders.close();scheduled_tasks.close();});
   const source = await runtime.authenticate('fixture');
   const app = scope === 'care' ? {kind: 'proactive_care', care_id: 'care', signal: {type: 'sound', summary: 'fixture'}, recent: []} :
     ['guest', 'owner_uncertain'].includes(scope) ? {kind: 'voice_turn', speaker: scope === 'guest' ? 'speaker:guest' : 'owner_uncertain', user: '读取记录'} :
@@ -224,7 +229,7 @@ async function runtimeFixture(t: test.TestContext, scope = 'owner') {
   return {runtime, admission, reservedInput};
 }
 
-for (const scope of ['owner', 'guest', 'owner_uncertain', 'care', 'background', 'cron']) test(`all 32 tools: actual runtime admission equivalence in ${scope}`, async t => {
+for (const scope of ['owner', 'guest', 'owner_uncertain', 'care', 'background', 'cron']) test(`all 35 tools: actual runtime admission equivalence in ${scope}`, async t => {
   const {runtime} = await runtimeFixture(t, scope);
   const host = createTSMcpHost({toolSchemas: allSchemas, tool: runtime.tool.bind(runtime)}, () => catalog, 262144);
   let count = 0;
@@ -242,7 +247,7 @@ for (const scope of ['owner', 'guest', 'owner_uncertain', 'care', 'background', 
       reason: receipt.status.reason_code ?? null});
     assert.equal(receiptValid(receipt), true, `${tool.name}: ${ajv.errorsText(receiptValid.errors)}`);
   }
-  assert.equal(count, 32);
+  assert.equal(count, 35);
   if (['guest', 'owner_uncertain', 'care'].includes(scope)) assert.ok(decisions.some(row =>
     (row as {legacy: string}).legacy === 'RUN_SCOPE_TOOL_DENIED'), 'the intended admission scope must reach its real gate');
   t.diagnostic(JSON.stringify({scope, decisions}));
@@ -254,7 +259,7 @@ test('real HTTP MCP shares runtime, preserves the central contract, rolls back b
   const server = createPersonalAIOSServer(runtime, {internal_token: 'fixture-internal-key-abcdefghijklmn', max_request_bytes: 262144,
     request_timeout_ms: 10000, capability_catalog: () => current});
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => server.closeAndDrain());
+  cleanupScope(t).defer(() => server.closeAndDrain());
   const address = server.address(); assert.ok(address && typeof address !== 'string');
   const base = `http://127.0.0.1:${address.port}`;
   assert.equal((await fetch(`${base}/internal/capability/mcp`, {method: 'POST', body: '{}'})).status, 401);

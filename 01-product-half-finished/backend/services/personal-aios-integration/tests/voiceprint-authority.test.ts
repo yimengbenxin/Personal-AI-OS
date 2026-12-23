@@ -1,3 +1,4 @@
+import {scope as cleanupScope, TEST_HANG_TIMEOUT_MS} from './support/harness.ts';
 import {waitForCondition} from './native-run-stream-fixture.ts';
 // Voiceprint authority end to end through the actual Processor, archive, Runtime and Admission: who may write memory, what
 // frozen native profile binding, which D fields can carry identity, and the "确认是我" re-admission.
@@ -72,7 +73,7 @@ async function approvalFixture(t:test.TestContext,timeout=8,scheduled=false,cont
       HERMES_EXEC_ASK:'1',PYTHONDONTWRITEBYTECODE:'1',TMPDIR:directory,API_SERVER_HOST:'127.0.0.1',API_SERVER_PORT:String(port)},
     stdio:['ignore','pipe','pipe']});
   let log='';child.stdout.on('data',d=>{log+=String(d);});child.stderr.on('data',d=>{log+=String(d);});
-  t.after(async()=>{try{await fixtureRuntime?.close();}finally{if(child.exitCode===null){child.kill('SIGTERM');await new Promise<void>(resolve=>{
+  cleanupScope(t).defer(async()=>{try{await fixtureRuntime?.close();}finally{if(child.exitCode===null){child.kill('SIGTERM');await new Promise<void>(resolve=>{
     const timer=setTimeout(()=>child.kill('SIGKILL'),5000);child.once('exit',()=>{clearTimeout(timer);resolve();});});}
     await rm(directory,{recursive:true,force:true});}});
   await new Promise<void>((resolve,reject)=>{const timer=setTimeout(()=>reject(new Error(log)),30000);
@@ -110,7 +111,7 @@ async function approvalFixture(t:test.TestContext,timeout=8,scheduled=false,cont
   return {runtime,native,admission,storage,phone,foreign,notices,submit,pending,run,expireApproval,endpoint:`http://127.0.0.1:${port}`,key,log:()=>log};
 }
 
-test('I18 REVIEW: owner-created scheduled runtime denies the real native approval waiter without a phone card',{timeout:60000},async t=>{
+test('I18 REVIEW: owner-created scheduled runtime denies the real native approval waiter without a phone card',{timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
   const f=await approvalFixture(t,60,true),views:unknown[][]=[];
   const ownerSession=await f.submit('Set up the recurring owner task'),[setupApproval]=await f.pending();
   const ownerRun=await f.run(ownerSession);
@@ -119,7 +120,7 @@ test('I18 REVIEW: owner-created scheduled runtime denies the real native approva
   await f.runtime.confirmVoice(f.phone,{confirmation_id:setupApproval!.confirmation_id,choice:'deny'});
   await waitForCondition(()=>f.run(ownerSession),run=>run.status==='completed');
   const existingConfirmations=await f.storage.list('voice-confirmations');f.notices.length=0;
-  t.after(await f.runtime.watchVoiceConfirmations(f.phone,async rows=>{views.push(rows);},error=>assert.fail(String(error))));
+  cleanupScope(t).defer(await f.runtime.watchVoiceConfirmations(f.phone,async rows=>{views.push(rows);},error=>assert.fail(String(error))));
   const task=await f.runtime.scheduledTask({principal_id:'owner',device_id:f.phone.device_id,
     job_id:'scheduled-approval',occurrence_id:'once',captured_at:new Date().toISOString(),
     origin_processed_event_id,prompt:JSON.stringify({question:'Synthetic scheduled first trash consent'}),skills:['desktop-assistant']});
@@ -134,9 +135,9 @@ test('I18 REVIEW: owner-created scheduled runtime denies the real native approva
   assert.deepEqual(await f.storage.list('voice-confirmations'),existingConfirmations);
 });
 
-test('real native approval reaches owner phone and background notice; approve resumes the same run and the next action asks again', {timeout:60000},async t=>{
+test('real native approval reaches owner phone and background notice; approve resumes the same run and the next action asks again', {timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
   const f=await approvalFixture(t),views:unknown[][]=[];
-  const stop=await f.runtime.watchVoiceConfirmations(f.phone,async rows=>{views.push(rows);},error=>assert.fail(String(error)));t.after(stop);
+  const stop=await f.runtime.watchVoiceConfirmations(f.phone,async rows=>{views.push(rows);},error=>assert.fail(String(error)));cleanupScope(t).defer(stop);
   const question='execute_code script execution. The script can spawn subprocesses or mutate files without passing through terminal command approval; approval is one-shot for this run.';
   const chinese='执行代码可能启动进程或修改文件，且不会逐条经过终端命令审批。本次同意只对这次执行有效。',session=await f.submit(question);
   const [pending]=await f.pending();
@@ -145,7 +146,7 @@ test('real native approval reaches owner phone and background notice; approve re
     f.runtime.callContext(f.phone,session,undefined,undefined,undefined,scope)));
   assert.deepEqual(contexts.map(context=>context.includes(question)),[true,false,false,false,false]);
   await waitForCondition(async()=>f.notices,rows=>rows.some(text=>text.includes(chinese)));
-  t.after(await f.runtime.watchCare(f.phone,async()=>true));
+  cleanupScope(t).defer(await f.runtime.watchCare(f.phone,async()=>true));
   await waitForCondition(async()=>views,rows=>rows.some(row=>row.some(item=>(item as {text?:string}).text?.includes(chinese))));
   assert.deepEqual(await f.runtime.voiceConfirmations(f.foreign),[]);
   await assert.rejects(f.runtime.confirmVoice(f.foreign,{confirmation_id:pending!.confirmation_id,choice:'approve'}),/SCOPE_DENIED/);
@@ -195,7 +196,7 @@ test('real native approval reaches owner phone and background notice; approve re
   }
 });
 
-for(const choice of ['deny','timeout'] as const)test(`real native ${choice} settles and each simulated action requires a fresh answer`,{timeout:60000},async t=>{
+for(const choice of ['deny','timeout'] as const)test(`real native ${choice} settles and each simulated action requires a fresh answer`,{timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
   if(choice==='timeout')t.mock.timers.enable({apis:['Date'],now:Date.now()});
   const f=await approvalFixture(t,choice==='timeout'?2:8,false,choice==='timeout'),session=await f.submit('这次模拟操作可以吗？'),[pending]=await f.pending();
   if(choice==='deny')await f.runtime.confirmVoice(f.phone,{confirmation_id:pending!.confirmation_id,choice:'deny'});
@@ -208,7 +209,7 @@ for(const choice of ['deny','timeout'] as const)test(`real native ${choice} sett
   await waitForCondition(()=>f.storage.list('voice-confirmation-decisions'),keys=>keys.includes(pending!.confirmation_id));
   const decision=JSON.parse(Buffer.from(await f.storage.read('voice-confirmation-decisions',pending!.confirmation_id)).toString());
   assert.deepEqual([decision.source,decision.choice,decision.reason],['native','deny',choice==='deny'?'resolved':'timeout']);
-  const observed:string[]=[],stop=await f.runtime.watchCare(f.phone,async()=>true,undefined,async text=>{observed.push(text);return true;},()=>true);t.after(stop);
+  const observed:string[]=[],stop=await f.runtime.watchCare(f.phone,async()=>true,undefined,async text=>{observed.push(text);return true;},()=>true);cleanupScope(t).defer(stop);
   const second=await f.submit('再次模拟操作可以吗？'),[again]=await f.pending();
   assert.notEqual(again!.confirmation_id,pending!.confirmation_id);
   await waitForCondition(async()=>observed,rows=>rows.some(text=>text.includes('再次模拟操作可以吗？')));
@@ -255,13 +256,13 @@ async function fixture(t: test.TestContext, segments: Segment[] | (() => WorkerP
         device_type:'mac' as const,capabilities:unlock?['chat_ui','owner_unlock'] as const:['chat_ui'] as const})):[])],
     skill: 'controlled', max_read_bytes: 1000000, ...(options.ttl_ms ? {voice_confirmation: {ttl_ms: options.ttl_ms}} : {}),
     audio_route: async () => ({consumer: 'media', source_scope: 'continuity', capture_span: 'span', purpose_evidence_ref: 'evidence'})});
-  t.after(async () => {await runtime.close(); await processor.close(); health?.close(); contacts?.close(); await rm(directory, {recursive: true, force: true});});
+  cleanupScope(t).defer(()=>rm(directory, {recursive: true, force: true}));cleanupScope(t).defer(async()=>{await runtime.close(); await processor.close(); health?.close(); contacts?.close();});
   const glasses = await runtime.authenticate('glasses-token'), phone = await runtime.authenticate('phone-token');
   const stranger = await runtime.authenticate('stranger-token');
   const heard = async () => {
     const archived = await runtime.appendMedia(options.care ? {...raw,captured_at:new Date().toISOString()} : raw, glasses, chunk);
     if(options.directed){
-      t.after(await runtime.watchAmbientTurns(glasses,'session',()=>{}));
+      cleanupScope(t).defer(await runtime.watchAmbientTurns(glasses,'session',()=>{}));
       const record=await archive.readRecord(archived.event.raw_ref,glasses.principal_id,archived.event.archive_revision,{maxReadBytes:50000});
       assert.equal(record.kind,'stream');if(record.kind!=='stream')throw new Error('stream fixture required');
       const aligned=await alignSegment(archived.event,record.manifest,window,'wake_turn',maps,storage,
@@ -300,7 +301,7 @@ test('owner-verified speech is the principal\'s own request: attributable, owner
 test('uncertain owner: chat-only owner_uncertain scope without location, a pending "确认是我" on a paired display terminal', async t => {
   const f = await fixture(t, whole('owner_uncertain', 0.52), {directed:true});
   const stopPhone=await f.runtime.watchCare(f.phone,async()=>true),stopGlasses=await f.runtime.watchCare(f.glasses,async()=>true);
-  t.after(()=>{stopPhone();stopGlasses();});await f.runtime.ownerInput(f.phone);
+  cleanupScope(t).defer(()=>{stopPhone();stopGlasses();});await f.runtime.ownerInput(f.phone);
   const {processed_events: [d], events: [event]} = await f.heard();
   assert.deepEqual([d!.user_identity, principalAttribution(d!), runScope(d!)], ['unknown', null, 'owner_uncertain']);
   assert.equal(f.runtime.activeTerminal(f.phone),true,'uncertain glasses speech cannot move owner outreach');
@@ -631,7 +632,7 @@ test('a confirmation expires after its TTL and a decision belongs to the device 
   await assert.rejects(expired.runtime.confirmVoice(expired.phone, {confirmation_id: event!.voice_confirmation!.confirmation_id,auth:'face_id'}), /VOICE_CONFIRMATION_EXPIRED/);
   let now = 1000;
   const directory = await mkdtemp(join(tmpdir(), 'paios-voice-confirmations-'));
-  t.after(() => rm(directory, {recursive: true, force: true}));
+  cleanupScope(t).defer(() => rm(directory, {recursive: true, force: true}));
   const confirmations = new VoiceConfirmations(new PosixStorage(directory), {ttl_ms: 500, max_pending: 2, now: () => now});
   const d = (id: string) => ({principal_id: 'owner', processed_event_id: id, device_id: 'glasses'}) as ProcessedEvent;
   const first = await confirmations.open(d('d1'), 'session');
@@ -727,9 +728,9 @@ test('capability-upgrade uses paired owner surfaces and durably retries approved
 test('capability-upgrade denial and first winner persist across confirmation reconstruction, undecided TTL renews',async t=>{
   const f=await fixture(t,whole('owner',.9));let now=1000;
   const request:CapabilityUpgradeRequest={principal_id:'owner',device_id:'mac',capabilities:['chat_ui'],grant_ref:{version:'old'}};
-  const confirmations=new VoiceConfirmations(f.storage,{ttl_ms:100,now:()=>now});t.after(()=>confirmations.close());
+  const confirmations=new VoiceConfirmations(f.storage,{ttl_ms:100,now:()=>now});cleanupScope(t).defer(()=>confirmations.close());
   const first=await confirmations.openCapabilityUpgrade(request,'允许？');assert.ok(first);
-  const restored=new VoiceConfirmations(f.storage,{ttl_ms:100,now:()=>now});t.after(()=>restored.close());
+  const restored=new VoiceConfirmations(f.storage,{ttl_ms:100,now:()=>now});cleanupScope(t).defer(()=>restored.close());
   assert.equal((await restored.openCapabilityUpgrade(request,'允许？'))?.record.confirmation_id,first.record.confirmation_id);
   assert.equal((await restored.openCapabilityUpgrade(request,'允许？','auto'))?.approved,false);
   const auto=await restored.openCapabilityUpgrade({...request,grant_ref:{version:'automatic'}},'允许？','auto');
@@ -745,7 +746,7 @@ test('capability-upgrade denial and first winner persist across confirmation rec
   now=1200;const renewed=await restored.openCapabilityUpgrade(changed,'允许？');assert.ok(renewed);
   assert.equal(renewed.record.confirmation_id,newer.record.confirmation_id);assert.equal(renewed.record.expires_at_ms,1300);
   assert.equal(restored.list('owner').length,1);
-  const restarted=new VoiceConfirmations(f.storage,{ttl_ms:100,now:()=>now});t.after(()=>restarted.close());
+  const restarted=new VoiceConfirmations(f.storage,{ttl_ms:100,now:()=>now});cleanupScope(t).defer(()=>restarted.close());
   assert.equal((await restarted.openCapabilityUpgrade(changed,'允许？'))?.record.expires_at_ms,1300);
   const approvedRequest={...request,grant_ref:{version:'approved'}},approved=await restarted.openCapabilityUpgrade(approvedRequest,'允许？');assert.ok(approved);
   await restarted.decide(approved.record.confirmation_id,{principal_id:'owner',device_id:'phone'},'approve');
@@ -767,8 +768,8 @@ test('directed unknown and guest speech never open an identity card',async t=>{
 
 test('concurrent identity opens keep the latest conversation card and cannot resurrect a withdrawn card',async t=>{
   const f=await fixture(t,whole('owner_uncertain',.5));
-  const confirmations=new VoiceConfirmations(f.storage);t.after(()=>confirmations.close());
-  const views:string[][]=[];t.after(confirmations.watch('owner',()=>views.push(confirmations.list('owner').map(row=>row.processed_event_id))));
+  const confirmations=new VoiceConfirmations(f.storage);cleanupScope(t).defer(()=>confirmations.close());
+  const views:string[][]=[];cleanupScope(t).defer(confirmations.watch('owner',()=>views.push(confirmations.list('owner').map(row=>row.processed_event_id))));
   const d=(n:number)=>({principal_id:'owner',device_id:'glasses',processed_event_id:`replace-${n}`}) as ProcessedEvent;
   const records=await Promise.all([1,2,3].map(n=>confirmations.open(d(n),'conversation')));
   assert.deepEqual(confirmations.list('owner').map(row=>row.processed_event_id),['replace-3']);
@@ -782,10 +783,10 @@ test('concurrent identity opens keep the latest conversation card and cannot res
 
 test('a tap arriving after the withdrawal snapshot cannot approve the old identity card',async t=>{
   const f=await fixture(t,whole('owner_uncertain',.5));
-  const confirmations=new VoiceConfirmations(f.storage);t.after(()=>confirmations.close());
+  const confirmations=new VoiceConfirmations(f.storage);cleanupScope(t).defer(()=>confirmations.close());
   const d=(n:number)=>({principal_id:'owner',device_id:'glasses',processed_event_id:`late-tap-${n}`}) as ProcessedEvent;
   const old=await confirmations.open(d(1),'conversation');let lateTap:Promise<boolean>|undefined;
-  t.after(confirmations.watch('owner',()=>{
+  cleanupScope(t).defer(confirmations.watch('owner',()=>{
     if(!lateTap&&!confirmations.list('owner').some(row=>row.confirmation_id===old.confirmation_id))
       lateTap=confirmations.decide(old.confirmation_id,{principal_id:'owner',device_id:'phone'}).then(()=>true,()=>false);
   }));
@@ -802,9 +803,9 @@ test('a tap arriving after the withdrawal snapshot cannot approve the old identi
 test('decide on an expired card removes it from pending and announces the change before throwing 410',async t=>{
   let now=1000;
   const directory=await mkdtemp(join(tmpdir(),'paios-voice-expired-decide-'));
-  t.after(()=>rm(directory,{recursive:true,force:true}));
+  cleanupScope(t).defer(()=>rm(directory,{recursive:true,force:true}));
   const confirmations=new VoiceConfirmations(new PosixStorage(directory),{ttl_ms:500,now:()=>now});
-  t.after(()=>confirmations.close());
+  cleanupScope(t).defer(()=>confirmations.close());
   const d={principal_id:'owner',processed_event_id:'d:expired-card',device_id:'phone',device_type:'phone'} as ProcessedEvent;
   const frozen={tool_name:'send_message',task_id:'t1',args:{target:'email:a@example.com'},idempotency_key:'k1',check_with:'status',
     admission:{d,skill:'fixture',bytes:0,record:{principal_id:'owner',session_id:'s1',run_id:'r1',processed_event_id:d.processed_event_id,
@@ -817,7 +818,7 @@ test('decide on an expired card removes it from pending and announces the change
   const unwatch=confirmations.watch('owner',()=>{
     events.push(`changed:${confirmations.list('owner').length}`);
   });
-  t.after(unwatch);
+  cleanupScope(t).defer(unwatch);
   assert.equal(confirmations.list('owner').length,1);
   // Advance past expiry without letting the timer fire, then tap decide.
   now=1500;

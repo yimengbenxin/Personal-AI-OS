@@ -4,7 +4,11 @@ import {mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {inspect} from 'node:util';
+import {Ajv} from 'ajv';
+import addFormats from 'ajv-formats';
+import {utc} from '../../../services/personal-aios-integration/src/contracts.ts';
 import {createAmapNavigation} from '../src/amap-navigation.ts';
+import wire from '../../../../../integrations/contracts/formal-message.v1.json' with {type: 'json'};
 import recorded from './fixtures/amap-recorded.json' with {type: 'json'};
 
 const KEY = 'synthetic-amap-secret-never-a-real-key';
@@ -216,4 +220,62 @@ test('both route choices fit the formal envelope including overview geometry whe
         polyline: other.steps.flatMap(step => step.polyline)}]}};
     assert.ok(Buffer.byteLength(JSON.stringify(packet)) <= 12288);
   }
+});
+
+test('two routes above 12288 B fall back to the primary route alone, empty instructions fail, and >1000-char fields clamp to contract', async t => {
+  t.mock.method(console, 'error', () => {});
+  const file = await keyFile(t);
+
+  // Dual routes exceed 12,288 B together, but primary route fits alone.
+  const dual = structuredClone(recorded.walking);
+  const bigStep = (label: string) => ({...dual.route.paths[0]!.steps[0]!, instruction: label.repeat(120), polyline: '-122.4,37.77;-122.3,37.77'});
+  dual.route.paths[0]!.steps = Array.from({length: 6}, () => bigStep('主路'));
+  const alt = structuredClone(dual.route.paths[0]!);
+  alt.steps = Array.from({length: 25}, () => bigStep('备选'));
+  dual.route.paths.push(alt);
+  const singlePlan = await createAmapNavigation({keyFile: file, fetch: (async () => response(dual)) as typeof fetch})
+    .plan(origin, destination, 'walking');
+  assert.equal(singlePlan.alternative, undefined);
+  assert.equal(singlePlan.steps.length, 7);
+
+  // Empty or whitespace-only step.instruction is rejected as INVALID_RESPONSE.
+  const blank = structuredClone(recorded.walking);
+  blank.route.paths[0]!.steps[0]!.instruction = '   ';
+  await assert.rejects(
+    createAmapNavigation({keyFile: file, fetch: (async () => response(blank)) as typeof fetch}).plan(origin, destination, 'walking'),
+    (e: any) => e.code === 'NAVIGATION_PROVIDER_FAILED' && e.provider_code === 'INVALID_RESPONSE',
+  );
+
+  // Over-1000-char instruction, road, and synthetic arrival step clamp surrogate-safely and pass formal-message.v1.json.
+  const ajv = new Ajv({strict: true, allErrors: true});
+  addFormats.default(ajv, ['date-time', 'uuid', 'uri']);
+  ajv.addFormat('paios-utc', {type: 'string', validate: value => {try {utc(value); return true;} catch {return false;}}});
+  const validateNavRoute = ajv.compile({$defs: wire.$defs, ...(wire.outputs.nav_route as object)});
+  const assertContract = (plan: Awaited<ReturnType<ReturnType<typeof createAmapNavigation>['plan']>>) => {
+    const wirePacket = {schema_version: wire.schema, operation: 'nav_route', session_id: 'session-1', coordinate_system: 'wgs84',
+      nav_id: '00000000-0000-4000-8000-000000000000', revision: 1, mode: plan.mode, destination: plan.destination,
+      total_m: plan.total_m, total_s: plan.total_s, steps: plan.steps};
+    assert.equal(validateNavRoute(wirePacket), true, JSON.stringify(validateNavRoute.errors));
+  };
+
+  const overlong = structuredClone(recorded.walking);
+  overlong.route.paths[0]!.steps = [
+    {...overlong.route.paths[0]!.steps[0]!, instruction: '🚶'.repeat(1005), road_name: '甲', polyline: '-122.4,37.77;-122.3,37.77'},
+    {...overlong.route.paths[0]!.steps[0]!, instruction: '继续直行', road_name: '路'.repeat(1010), polyline: '-122.3,37.77;-122.2,37.77'},
+  ];
+  const clampedStep = await createAmapNavigation({keyFile: file, fetch: (async () => response(overlong)) as typeof fetch})
+    .plan(origin, destination, 'walking');
+  assert.equal(Array.from(clampedStep.steps[0]!.instruction).length, 1000);
+  assert.equal(Array.from(clampedStep.steps[0]!.road!).length, 1000);
+  assertContract(clampedStep);
+
+  const shortSteps = structuredClone(recorded.walking);
+  shortSteps.route.paths[0]!.steps = [
+    {...shortSteps.route.paths[0]!.steps[0]!, instruction: '向前步行', road_name: '', polyline: '-122.4,37.77;-122.3,37.77'},
+  ];
+  const longDest = {name: '广场'.repeat(500), lat: destination.lat, lng: destination.lng};
+  const clampedArrive = await createAmapNavigation({keyFile: file, fetch: (async () => response(shortSteps)) as typeof fetch})
+    .plan(origin, longDest, 'walking');
+  assert.equal(Array.from(clampedArrive.steps.at(-1)!.instruction).length, 1000);
+  assertContract(clampedArrive);
 });

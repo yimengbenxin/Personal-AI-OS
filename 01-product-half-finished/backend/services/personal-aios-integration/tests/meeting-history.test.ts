@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {meetingFixture} from './meeting-fixture.ts';
@@ -49,7 +50,7 @@ for(const root of ['plan','unknown operation'] as const)test(`ended meeting recl
   await f.observations.end('owner',f.workspace.scope_session_id);
   await f.service.close();f.observations.close();
   const storage=new PosixStorage(f.storage.root),scopes=new ScopeGrants(storage,async()=> 'owner',f.now),observations=new MeetingObservations(storage,scopes,f.now);
-  const recovered=new MeetingSession(storage,scopes,observations,f.ports,f.now);t.after(()=>recovered.close());
+  const recovered=new MeetingSession(storage,scopes,observations,f.ports,f.now);scope(t).defer(()=>recovered.close());
   await recovered.tick();await recovered.tick();
   assert.deepEqual(await storage.list('meeting-snapshots'),snapshots);
   assert.deepEqual(await storage.list('meeting-pages'),pages);

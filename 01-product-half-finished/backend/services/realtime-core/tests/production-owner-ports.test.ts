@@ -177,19 +177,33 @@ test("concrete structural equality is clone-stable, order-aware, and fail-closed
 
 test("readiness fences every wrapped operation until all owner probes are ready", async () => {
   let ready = false;
-  const ports = createProductionOwnerPorts(input(() => ready));
+  let readOnlyCalls = 0;
+  const repoWithReadOnly: RealtimeAuthorityRepository = {
+    ...repository(),
+    async readCurrentBindingReadOnly() {
+      readOnlyCalls += 1;
+      return undefined;
+    },
+  };
+  const ports = createProductionOwnerPorts(input(() => ready, {
+    repository: registration(repoWithReadOnly, "T02", () => ready),
+  }));
   const snapshot = ports.readiness.current();
   assert.equal(snapshot.ready, false);
   assert.equal(snapshot.ports.find((status) => status.name === "identity")?.ready, false);
   assert.throws(() => ports.assertReady(), /REALTIME_PRODUCTION_PORTS_NOT_READY/);
   assert.throws(() => ports.clock.now(), /REALTIME_PRODUCTION_PORTS_NOT_READY/);
+  assert.throws(() => ports.repository.readCurrentBindingReadOnly!({ continuityId: "c-1" }), /REALTIME_PRODUCTION_PORTS_NOT_READY/);
 
   ready = true;
   assert.equal(ports.readiness.current().ready, true);
   assert.equal(ports.clock.now(), NOW);
+  assert.equal(await ports.repository.readCurrentBindingReadOnly!({ continuityId: "c-1" }), undefined);
+  assert.equal(readOnlyCalls, 1);
   await ports.close();
   await ports.close();
   assert.throws(() => ports.clock.now(), /REALTIME_PRODUCTION_PORTS_CLOSED/);
+  assert.throws(() => ports.repository.readCurrentBindingReadOnly!({ continuityId: "c-1" }), /REALTIME_PRODUCTION_PORTS_CLOSED/);
 });
 
 test("close hooks run once in owner-before-repository order and close is idempotent", async () => {

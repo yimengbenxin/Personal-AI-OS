@@ -22,7 +22,7 @@ test('paired Mac HTTP provisioning pins identity; owner tools, pause and revoke 
   const ownerMac=createOwnerMacSsh({pool:{query:(sql:string)=>{assert.equal(borrowed,false,'provisioning must not borrow a second pooled connection');return query(sql);},
     connect:async()=>{borrowed=true;return {query,release(){borrowed=false;}};}} as never,root,
     relay:{server_addr:'relay.example.test',server_port:443,token:'test-relay-token',admin_port:18665,admin_password:'test-admin',visitor_port_start:22000,visitor_port_end:22010},
-    paused:()=>paused,reload:async()=>{reloads++;if(reloadFails)throw new Error('reload failed');}});
+    paused:()=>paused,reload:async()=>{assert.equal(borrowed,false,'frp reload must not hold a PG pool connection');reloads++;if(reloadFails)throw new Error('reload failed');}});
   execFileSync('ssh-keygen',['-q','-t','ed25519','-N','','-f',join(root,'host')]);
   const host=readFileSync(join(root,'host.pub'),'utf8').split(/\s+/).slice(0,2).join(' ');
   const controller=new RealtimePublicControlController({enabled:true,controlHost:'example.test',ownerMac,
@@ -43,6 +43,8 @@ test('paired Mac HTTP provisioning pins identity; owner tools, pause and revoke 
   const first=await post('provision',input);assert.equal(first.status,200);assert.equal(first.body.paused,false);
   assert.match(String(first.body.authorized_key),/^ssh-ed25519 /);
   assert.equal(statSync(join(root,device,'client_key')).mode&0o777,0o600);
+  const derivedPub=execFileSync('ssh-keygen',['-y','-f',join(root,device,'client_key')],{encoding:'utf8'}).trim();
+  assert.equal(String(first.body.authorized_key),`${derivedPub.split(/\s+/).slice(0,2).join(' ')} owner-mac-${device}`,'in-memory Ed25519 private key must parse in OpenSSH and match client_key.pub');
   assert.equal(readFileSync(join(root,device,'known_hosts'),'utf8'),`owner-mac-${device} ${host}\n`);
   const reloaded=reloads;assert.deepEqual(await post('provision',input),first,'renewal never rotates a paired client key');
   assert.equal(reloads,reloaded,'an unchanged renewal does not reload frp');
@@ -82,4 +84,25 @@ test('paired Mac HTTP provisioning pins identity; owner tools, pause and revoke 
   assert.equal(active,false,'relay failure cannot prevent the authoritative pairing revocation');
   assert.ok(!existsSync(join(root,device)));reloadFails=false;
   await ownerMac.revoked(device);assert.ok(!existsSync(join(root,device)));assert.ok(reloads>=7);
+});
+
+test('owner-mac-ssh destroys the PG client when pg_advisory_unlock fails',async t=>{
+  const root=mkdtempSync(join(tmpdir(),'owner-mac-unlock-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  mkdirSync(join(root,'visitors'));
+  const released:(boolean|undefined)[]=[];
+  const ownerMac=createOwnerMacSsh({
+    pool:{
+      connect:async()=>({
+        query:async(sql:string)=>{if(sql.includes('pg_advisory_unlock'))throw new Error('unlock failed');return {rows:[]};},
+        release:(destroy?:boolean)=>{released.push(destroy);},
+      }),
+    } as never,
+    root,
+    relay:{server_addr:'relay.example.test',server_port:443,token:'test-relay-token',admin_port:18665,admin_password:'test-admin',visitor_port_start:22000,visitor_port_end:22010},
+    paused:()=>false,
+    reload:async()=>{},
+  });
+  await ownerMac.revoked('a9f5b6f2-85ee-4bd0-ad38-2a7b843e0d91');
+  assert.deepEqual(released,[true]);
 });

@@ -1,3 +1,9 @@
+# AI_NATIVE_SPEC
+# role: infra
+# responsibility: Load deploy/cloud/test-suites.json and resolve repository test files and unlisted test coverage for CI, PC1, and release builds.
+# invariants: Uses deterministic glob matching over sorted repo trees while skipping .git, .scratch, node_modules, and __pycache__.
+# forbidden: Do not silently ignore unlisted product test files or mutate test-suites.json from this reader module.
+# entry_usage: Imported by release_build.py, CI runners, and completeness tests to enumerate suite files.
 """Reader of test-suites.json, the one list of product test suites.
 
 Public CI, the PC1 runner and the release build each read it and keep only their own environment (image, interpreter,

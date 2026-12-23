@@ -170,7 +170,7 @@ export class AppleWatchCredentialError extends Error {
 }
 export interface AppleCompanionBindingPostgresPort extends ApplePhysicalCanaryBindingPostgresPort {
   credential(input: AppleWatchCredentialInput, authenticatedBearer: unknown): Promise<Record<string, unknown>>;
-  withWatchAdmission<T>(userId: string, parentDeviceId: string, watchDeviceId: string, consume: (binding: AppleFormalWatchBindingReceipt) => Promise<T>): Promise<T>;
+  withWatchAdmission<T>(userId: string, parentDeviceId: string, watchDeviceId: string, consume: (binding: AppleFormalWatchBindingReceipt, client: PoolClient) => Promise<T>): Promise<T>;
   readWatchInAdmission(client: PoolClient, userId: string, parentDeviceId: string, watchDeviceId: string): Promise<AppleFormalWatchBindingReceipt>;
   resolveCredential(token: string, client?: PoolClient): Promise<AppleWatchCredentialResolution>;
   withCredentialAdmission<T>(token: string, consume: (resolved: AppleWatchCredentialResolution, client: PoolClient) => Promise<T>): Promise<T>;
@@ -1347,8 +1347,8 @@ export function createApplePhysicalCanaryBindingPostgres(
       credentialParent(row!, binding);
       return binding;
     },
-    withWatchAdmission<T>(userId: string, parentDeviceId: string, watchDeviceId: string, consume: (binding: AppleFormalWatchBindingReceipt) => Promise<T>) {
-      return withTransaction(pool, async client => consume(await this.readWatchInAdmission(client, userId, parentDeviceId, watchDeviceId)));
+    withWatchAdmission<T>(userId: string, parentDeviceId: string, watchDeviceId: string, consume: (binding: AppleFormalWatchBindingReceipt, client: PoolClient) => Promise<T>) {
+      return withTransaction(pool, async client => consume(await this.readWatchInAdmission(client, userId, parentDeviceId, watchDeviceId), client));
     },
     resolveCredential: (token: string, client?: PoolClient) => client ? resolveCredential(token, client) : withTransaction(pool, c => resolveCredential(token, c)),
     withCredentialAdmission: <T>(token: string, consume: (resolved: AppleWatchCredentialResolution, client: PoolClient) => Promise<T>) =>

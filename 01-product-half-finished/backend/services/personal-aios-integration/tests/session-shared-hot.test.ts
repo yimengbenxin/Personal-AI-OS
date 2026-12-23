@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {promises as fs} from 'node:fs';
@@ -17,9 +18,9 @@ const raw=(value:number,event_id:string):RawEvent=>({schema_version:EVENT_SCHEMA
   source:{channel:'livekit'},media_type:'audio',mime:'audio/pcm',representation:'received_decoded_sample',payload:Buffer.alloc(3200,value)});
 const chunk=(seq:number):TrackChunk=>({track_id:'mic',stream_epoch:'epoch',seq,modality:'audio',format:'pcm_s16le:16000:1',
   source_range:{kind:'interval',timebase_id:'samples',stream_epoch:'epoch',start_ms:seq*100,end_ms:(seq+1)*100}});
-async function fixture(t:test.TestContext,streamBudget=budget){const root=await fs.mkdtemp(join(tmpdir(),'session-shared-hot-')),remote=await webdav(t,root);
+async function fixture(t:test.TestContext,streamBudget=budget){const root=await fs.mkdtemp(join(tmpdir(),'session-shared-hot-'));scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));const remote=await webdav(t,root);
   const storage=new PosixStorage(join(root,'hot'),{cold:remote.config}),archive=new RawArchive(storage,100000,()=>at,streamBudget);
-  t.after(async()=>{await archive.close();await storage.close();await fs.rm(root,{recursive:true,force:true});});return {root,remote,storage,archive};}
+  scope(t).defer(async()=>{await archive.close();await storage.close();});return {root,remote,storage,archive};}
 async function closed(f:Awaited<ReturnType<typeof fixture>>){
   const saved=[];for(let seq=0;seq<3;seq++)saved.push(await f.archive.streams.append(raw(seq+1,'closed'),trusted,at,chunk(seq)));return saved;
 }
@@ -43,7 +44,7 @@ test('final cleanup preserves hot hashes owned by a live stream or pending raw i
   await assert.rejects(f.storage.readHot('objects',final.object_hash),{code:'ENOENT'});
   f.remote.state.unavailable=true;
   assert.deepEqual(Buffer.from((await f.archive.readExactChunk(live.event,chunk(0),3200)).bytes),Buffer.from(raw(1,'live').payload));
-  await f.archive.close();await f.storage.close();const reopened=new PosixStorage(join(f.root,'hot'),{cold:f.remote.config});t.after(()=>reopened.close());
+  await f.archive.close();await f.storage.close();const reopened=new PosixStorage(join(f.root,'hot'),{cold:f.remote.config});scope(t).defer(()=>reopened.close());
   assert.equal(await reopened.hasLiveSessionOwner({namespace:'objects',key:live.chunk.object_hash}),true);
   assert.deepEqual(Buffer.from(await reopened.readHot('objects',live.chunk.object_hash)),Buffer.from(raw(1,'live').payload));
   assert.deepEqual(Buffer.from(await reopened.readHot('objects',input.object_hash)),Buffer.from(payload));

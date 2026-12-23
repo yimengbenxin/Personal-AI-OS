@@ -16,12 +16,19 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import kotlin.coroutines.resume
-import kotlin.coroutines.suspendCoroutine
+
+internal suspend fun destroyAvatarEngine(timeoutMs: Long = 3000L, destroy: (() -> Unit) -> Unit): Boolean =
+    withTimeoutOrNull(timeoutMs) {
+        suspendCancellableCoroutine<Unit> { continuation ->
+            destroy { if (continuation.isActive) continuation.resume(Unit) }
+        }
+        true
+    } == true
 
 /** ARTC single-token adapter. LiveKit retains capture; one decoder feeds both optical previews. */
 internal class GlassesAvatar(private val context: Context, private val scope: CoroutineScope,
     private val stream: AvatarStream, private val hosts: StateFlow<List<FrameLayout>?>,
-    private val send: (JSONObject) -> Unit) {
+    private val send: (JSONObject) -> Unit, private val onPlayback: (Boolean) -> Unit = {}) {
     private var audio: AvatarAudio? = null
     fun flushPlayback() { audio?.flush() }
     fun start() {
@@ -84,7 +91,7 @@ internal class GlassesAvatar(private val context: Context, private val scope: Co
                         })
                         checked(engine.enableLocalVideo(false)); checked(engine.publishLocalVideoStream(false))
                         checked(engine.publishLocalAudioStream(false))
-                        audio = AvatarAudio(::fail).also { engine.registerAudioFrameObserver(it) }
+                        audio = AvatarAudio(::fail, onPlayback).also { engine.registerAudioFrameObserver(it) }
                         checked(engine.enableAudioFrameObserver(true, AliRtcAudioSource.AliRtcAudioSourcePlayback, AliRtcAudioFrameObserverConfig()))
                         engine.setVideoDecoderConfiguration(AliRtcVideoDecoderConfiguration().apply {
                             codecType = AliRtcVideoCodecType.AliRtcVideoCodecTypeHardware
@@ -113,7 +120,7 @@ internal class GlassesAvatar(private val context: Context, private val scope: Co
                                 engine.registerAudioFrameObserver(null)
                                 engine.setRtcEngineEventListener(null); engine.setRtcEngineNotify(null)
                                 engine.leaveChannel()
-                                suspendCoroutine<Unit> { continuation -> engine.destroy { continuation.resume(Unit) } }
+                                if (!destroyAvatarEngine { engine.destroy(it) }) Log.w("YimiAvatar", "destroy_timed_out")
                             }
                         }
                     }

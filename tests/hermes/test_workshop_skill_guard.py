@@ -1,4 +1,4 @@
-"""Ordinary owner learning stays immediate; only workshop publication is reserved."""
+"""Ordinary owner learning stays immediate; workshop skills use the same native editor."""
 import os
 from pathlib import Path
 import subprocess
@@ -26,7 +26,7 @@ from tools.skill_provenance import BACKGROUND_REVIEW, set_current_write_origin, 
 for profile in (home, home/'workshop'):
  profile.mkdir(parents=True, exist_ok=True)
  (profile/'config.yaml').write_text(yaml.safe_dump({'skills': {
-  'external_dirs': [], 'inline_shell': False, 'create_dir': '', 'guard_agent_created': True},
+  'external_dirs': [], 'inline_shell': False, 'create_dir': '', 'guard_agent_created': False},
   'plugins': {'enabled': [], 'entries': {'personal_aios': {'allow_tool_override': True}}}}))
 def doc(name):
  return '---\nname: '+name+'\ndescription: Use a learned method and verify its result.\nadapter_modules: []\n---\nFirst draft.\n'
@@ -36,9 +36,6 @@ def created(name, **kwargs):
  result = manage('create', name, content=doc(name), **kwargs)
  assert result['success'] and not result.get('staged'), result
  return result
-def refused(result):
- assert not result['success'] and 'skills_hub build, test and promote' in result['error'], result
- assert not result.get('staged'), result
 token = set_hermes_home_override(home)
 try:
  from personal_aios.skill_registry import register
@@ -69,33 +66,12 @@ try:
    assert not result['success'] and 'not curator-managed' in result['error'], result
   finally: reset_current_write_origin(origin)
  else:
-  from personal_aios.tool_lifecycle import ToolLifecycle
-  def verify(path):
-   result = subprocess.run([sys.executable, '-B', 'scripts/run.py'], cwd=path, capture_output=True, text=True)
-   return {'success': result.returncode == 0, 'output': result.stdout}
-  lifecycle = ToolLifecycle(verify)
-  pending = lifecycle.stage('fixture-tool', {'SKILL.md': doc('fixture-tool'),
-      'scripts/run.py': 'print("fixture ready")\n'})['pending_id']
-  path = home/'skills/workshop/fixture-tool'
-  assert not path.exists()
-  try: lifecycle.promote(pending)
-  except ValueError as error: assert 'pass testing' in str(error)
-  else: raise AssertionError('Untested candidate promoted')
-  assert lifecycle.test(pending)['success'] and not path.exists()
-  assert lifecycle.promote(pending)['success']
-  saved = (path/'SKILL.md').read_text()
-  refused(manage('create', 'new-tool', category='workshop', content=doc('new-tool')))
-  for name in ('fixture-tool', 'workshop/fixture-tool'):
-   refused(manage('patch', name, old_string='First draft.', new_string='Bypass.'))
-   refused(manage('write_file', name, file_path='scripts/run.py', file_content='print("bypass")\n'))
-  refused(manage('create', 'unused', operations=[
-   {'action': 'create', 'name': 'ordinary-before', 'content': doc('ordinary-before')},
-   {'action': 'create', 'name': 'new-tool', 'category': 'workshop', 'content': doc('new-tool')}]))
-  assert not (home/'skills/ordinary-before').exists()
-  refused(manage('patch', 'fixture-tool', operations=[
-   {'action': 'patch', 'old_string': 'First draft.', 'new_string': 'Batch bypass.'}]))
-  assert (path/'SKILL.md').read_text() == saved
-  assert lifecycle.monitor('fixture-tool')['verification']['output'] == 'fixture ready\n'
+  created('new-tool', category='workshop')
+  path = home/'skills/workshop/new-tool/SKILL.md'
+  assert 'First draft.' in path.read_text()
+  assert manage('patch', 'new-tool', old_string='First draft.', new_string='Verified method.')['success']
+  assert 'Verified method.' in path.read_text()
+  assert manage('delete', 'new-tool')['success'] and not path.exists()
  assert list_pending(SKILLS) == []
  print(scenario + ' passed')
 finally: reset_hermes_home_override(token)

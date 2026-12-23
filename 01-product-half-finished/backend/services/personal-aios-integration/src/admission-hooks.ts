@@ -3,16 +3,32 @@ import {readFileSync} from 'node:fs';
 import {canonical, check, digest, sha256} from './contracts.ts';
 import type {StoragePort} from './memory/storage-entry.ts';
 import type {NativeProfile} from './owner-authority.ts';
+import {runWorkId,workerWorkId,type WorkRecord,type WorkRecords} from './work-record.ts';
 
 const schema=JSON.parse(readFileSync(new URL('../../../../../capability/contracts/hermes-hook-input.v1.schema.json',import.meta.url),'utf8'));
 const valid=new AjvModule.default({strict:false}).compile(schema);
 const namespace='admission-hooks';
+const TERMINAL_SPAWN_FAILURE_STATUSES=new Set(['blocked','error','failed','timeout','timed_out','cancelled','rejected']);
+const ROOT_FOLDED_KINDS=new Set(['root','root_run','root_terminal']);
+const CHILD_FOLDED_KINDS=new Set(['child','child_archive','stop_intent','stop','completion','native_completion','completion_end','interrupt_end']);
+const FOLDED_KINDS=new Set([...ROOT_FOLDED_KINDS,...CHILD_FOLDED_KINDS]);
 type Fields=Record<string,any>;
 interface Row {started_at?:string;ended_at?:string;kind:string;profile:string;owner?:string;owners?:string[];session?:string;task?:string;turn?:string;child?:string;parent?:string;parent_known?:true;input?:string;tools?:Record<string,any>[];call?:string;request?:string|null;tool?:string;action?:string;args?:string;status?:string;count?:number;units?:string[];amendments?:string[];members?:Record<string,string[]>;monitored?:true;root?:ChildRoot;archive?:ChildArchiveOutcome}
 export interface WorkerEvidence {child_id:string;child_session_id:string;parent_child_id?:string;started_at?:string;state:'live'|'unknown'|'terminal';stop_requested_ref?:string;end_ref?:string;ended_at?:string}
 export interface ChildRoot {principal_id:string;root_raw_ref:string;root_session_id:string;root_native_session_id:string;processed_event_id:string;native_profile:NativeProfile}
 export type ChildArchiveOutcome={status:'archived';raw_ref:string;archive_revision:string;payload_sha256:string}|
   {status:'too_large'|'source_missing'|'attachment_unavailable'};
+export type HookChildFact={kind:'stop_intent'}|{kind:'stop'}|{kind:'completion';session:string;status:string}|
+  {kind:'native_completion';status:string;ended_at?:string}|{kind:'completion_end';request:string}|{kind:'interrupt_end';turn:string;task:string};
+function toHookFact(row:Row):HookChildFact {
+  if(row.kind==='stop_intent')return {kind:'stop_intent'};
+  if(row.kind==='stop')return {kind:'stop'};
+  if(row.kind==='completion')return {kind:'completion',session:row.session!,status:row.status!};
+  if(row.kind==='native_completion')return {kind:'native_completion',status:row.status!,...(row.ended_at!==undefined?{ended_at:row.ended_at}:{})};
+  if(row.kind==='completion_end')return {kind:'completion_end',request:row.request as string};
+  return {kind:'interrupt_end',turn:row.turn!,task:row.task!};
+}
+const fromHookFact=(profile:string,owner:string,child:string,fact:HookChildFact):Row=>({...fact,profile,owner,child});
 const archiveEnded=(outcome?:ChildArchiveOutcome):boolean=>outcome!==undefined&&
   ['archived','too_large','source_missing','attachment_unavailable'].includes(outcome.status);
 export interface ChildRelation extends ChildRoot {owner:string;root_run_id?:string;root_terminal:boolean;parent_terminal:boolean;child_id:string;parent_id:string|null;
@@ -27,23 +43,68 @@ export class AdmissionHooks {
   private refs=new Map<string,{owner:string;child?:string}[]>();
   private pending=new Set<string>();
   private evidence=new Map<string,Map<string,Row>>();
+  private mirrored=new Set<string>();
   private ready:Promise<void>|undefined;
   private mutation:Promise<unknown>=Promise.resolve();
   private readonly storage:StoragePort;
   private readonly profile:string;
-  constructor(storage:StoragePort,profile:string) {this.storage=storage;this.profile=profile;}
+  private readonly work:(()=>Promise<WorkRecords|undefined>)|undefined;
+  constructor(storage:StoragePort,profile:string,work?:()=>Promise<WorkRecords|undefined>) {this.storage=storage;this.profile=profile;this.work=work;}
+  private resolveWork():Promise<WorkRecords|undefined> {return this.work?this.work():Promise.resolve(undefined);}
   private own<T>(work:()=>Promise<T>):Promise<T>{
     const result=this.mutation.then(async()=>{await this.load();return work();});
     this.mutation=result.catch(()=>undefined);return result;
   }
-  private load(){return this.ready??= (async()=>{
+  private hydrateWorkRecord(record:WorkRecord){
+    if(record.kind==='run'&&record.job_id.startsWith('run:')){
+      const owner=record.job_id.slice(4);
+      if(record.child_root){
+        const key=digest([this.profile,'root',owner]);
+        this.rows.set(key,{kind:'root',profile:this.profile,owner,root:record.child_root});this.mirrored.add(key);
+      }
+      if(record.hook_root_run_id!==undefined){
+        const key=digest([this.profile,'root_run',owner]);
+        this.rows.set(key,{kind:'root_run',profile:this.profile,owner,request:record.hook_root_run_id});this.mirrored.add(key);
+      }
+      if(record.hook_root_terminal!==undefined){
+        const key=digest([this.profile,'root_terminal',owner]);
+        this.rows.set(key,{kind:'root_terminal',profile:this.profile,owner,status:record.hook_root_terminal});this.mirrored.add(key);
+      }
+    }else if(record.kind==='worker'&&record.doer?.kind==='native_child'&&record.hook_owner&&record.child_session_id){
+      const owner=record.hook_owner,child=record.doer.id,childKey=digest([this.profile,'child',child]);
+      this.rows.set(childKey,{kind:'child',profile:this.profile,owner,session:record.child_session_id,child,
+        ...(record.parent_child_id?{parent:record.parent_child_id}:{}),
+        ...(record.started_at?{started_at:record.started_at}:{}),
+        ...(record.parent_known?{parent_known:true as const}:{})});
+      this.mirrored.add(childKey);
+      if(record.child_archive){
+        const archiveKey=digest([this.profile,'child_archive',child]);
+        this.rows.set(archiveKey,{kind:'child_archive',profile:this.profile,owner,child,archive:record.child_archive});
+        this.mirrored.add(archiveKey);
+      }
+      for(const [factKey,fact] of Object.entries(record.hook_facts??{})){
+        this.rows.set(factKey,fromHookFact(this.profile,owner,child,fact));this.mirrored.add(factKey);
+      }
+    }
+  }
+  private load(){return this.ready??=(async()=>{
+    this.rows.clear();this.roots.clear();this.children.clear();this.refs.clear();
+    this.pending.clear();this.evidence.clear();this.mirrored.clear();
+    const work=await this.resolveWork();
+    if(work)for(const record of work.listByHookProfile(this.profile))this.hydrateWorkRecord(record);
+    const toBackfill:Row[]=[];
     for(const key of await this.storage.list(namespace)){
       const row=JSON.parse(new TextDecoder().decode(await this.storage.read(namespace,key))) as Row;
-      if(row.profile===this.profile)this.rows.set(key,row);
+      if(row.profile!==this.profile)continue;
+      if(FOLDED_KINDS.has(row.kind)){
+        if(this.rows.has(key))continue;
+        this.rows.set(key,row);toBackfill.push(row);
+      }else this.rows.set(key,row);
     }
     for(const [key,row] of this.rows)this.index(row,key);
     for(const row of this.all('child_archive'))if(archiveEnded(row.archive))this.pending.delete(row.child!);
-  })();}
+    if(work&&!work.readOnly&&toBackfill.length)this.backfill(work,toBackfill);
+  })().catch(error=>{this.ready=undefined;throw error;});}
   private refKey(principal:string,ref:string){return JSON.stringify([principal,ref]);}
   private childRefs(root:ChildRoot,child:string){
     const event_id=`agent-run:${digest([root.root_raw_ref,child])}`;
@@ -71,11 +132,118 @@ export class AdmissionHooks {
     }
   }
   private facts(owner:string,child:string){return [...this.evidence.get(JSON.stringify([owner,child]))?.values()??[]];}
+  private ownerContext(work:WorkRecords,owner:string):{principal_id:string;origin_processed_event_id:string;session_id:string}|undefined {
+    const root=this.roots.get(owner)?.root;
+    if(root)return {principal_id:root.principal_id,origin_processed_event_id:root.processed_event_id,session_id:root.root_session_id};
+    const run=work.getByWorkId(runWorkId(owner));
+    if(run?.kind==='run'&&run.origin_processed_event_id&&run.session_id)
+      return {principal_id:run.principal_id,origin_processed_event_id:run.origin_processed_event_id,session_id:run.session_id};
+    return undefined;
+  }
+  private assertProfileAllowed(work:WorkRecords,row:Row){
+    if(ROOT_FOLDED_KINDS.has(row.kind)){
+      const prior=work.getByWorkId(runWorkId(row.owner!));
+      check(prior?.hook_profile===undefined||prior.hook_profile===this.profile,'CAPABILITY_HOOK_BINDING_CONFLICT',409);
+    }else if(CHILD_FOLDED_KINDS.has(row.kind)){
+      const ctx=this.ownerContext(work,row.owner!);if(!ctx)return;
+      const prior=work.get(ctx.principal_id,workerWorkId(ctx.principal_id,ctx.origin_processed_event_id,row.child!));
+      check(prior?.hook_profile===undefined||prior.hook_profile===this.profile,'CAPABILITY_HOOK_BINDING_CONFLICT',409);
+    }
+  }
+  private mirrorRoot(work:WorkRecords,owner:string){
+    const ctx=this.ownerContext(work,owner);if(!ctx)return;
+    const rootKey=digest([this.profile,'root',owner]),runKey=digest([this.profile,'root_run',owner]),termKey=digest([this.profile,'root_terminal',owner]);
+    const rootRow=this.rows.get(rootKey),runRow=this.rows.get(runKey),termRow=this.rows.get(termKey);
+    if(!rootRow&&!runRow&&!termRow)return;
+    const prior=work.getByWorkId(runWorkId(owner));
+    check(prior?.hook_profile===undefined||prior.hook_profile===this.profile,'CAPABILITY_HOOK_BINDING_CONFLICT',409);
+    check(!prior||prior.principal_id===ctx.principal_id,'WORK_RECORD_IDENTITY_CONFLICT',409);
+    work.put({
+      principal_id:ctx.principal_id,job_id:runWorkId(owner),kind:'run',
+      origin_processed_event_id:ctx.origin_processed_event_id,session_id:ctx.session_id,hook_profile:this.profile,
+      ...(rootRow?.root?{child_root:rootRow.root}:{}),
+      ...(typeof runRow?.request==='string'?{hook_root_run_id:runRow.request}:{}),
+      ...(termRow?.status!==undefined?{hook_root_terminal:termRow.status}:{}),
+    });
+    if(rootRow)this.mirrored.add(rootKey);
+    if(runRow)this.mirrored.add(runKey);
+    if(termRow)this.mirrored.add(termKey);
+  }
+  private mirrorWorker(work:WorkRecords,owner:string,childId:string){
+    const ctx=this.ownerContext(work,owner),childRow=this.children.get(owner)?.get(childId);
+    if(!ctx||!childRow)return;
+    const wid=workerWorkId(ctx.principal_id,ctx.origin_processed_event_id,childId);
+    const prior=work.get(ctx.principal_id,wid);
+    check(prior?.hook_profile===undefined||prior.hook_profile===this.profile,'CAPABILITY_HOOK_BINDING_CONFLICT',409);
+    const facts:Record<string,HookChildFact>={...prior?.hook_facts};
+    const mirroredKeys=[digest([this.profile,'child',childId])];
+    for(const [key,row] of this.evidence.get(JSON.stringify([owner,childId]))??[]){facts[key]=toHookFact(row);mirroredKeys.push(key);}
+    const stopIntentKey=digest([this.profile,'stop_intent',childId]),stopIntent=this.rows.get(stopIntentKey);
+    if(stopIntent?.kind==='stop_intent'&&stopIntent.owner===owner&&stopIntent.child===childId){facts[stopIntentKey]=toHookFact(stopIntent);mirroredKeys.push(stopIntentKey);}
+    const archiveKey=digest([this.profile,'child_archive',childId]),archiveRow=this.rows.get(archiveKey);
+    const archive=archiveRow?.kind==='child_archive'&&archiveRow.owner===owner?archiveRow.archive:undefined;
+    if(archive)mirroredKeys.push(archiveKey);
+    const evidence=this.workerEvidence(owner,childRow);
+    work.put({
+      principal_id:ctx.principal_id,job_id:wid,kind:'worker',
+      origin_processed_event_id:ctx.origin_processed_event_id,session_id:ctx.session_id,
+      parent_work_id:runWorkId(owner),doer:{kind:'native_child',id:childId},
+      hook_profile:this.profile,hook_owner:owner,child_session_id:childRow.session!,
+      ...(childRow.parent?{parent_child_id:childRow.parent}:{}),
+      ...(childRow.started_at?{started_at:childRow.started_at}:{}),
+      ...(childRow.parent_known?{parent_known:true as const}:{}),
+      ...(archive?{child_archive:archive}:{}),
+      ...(Object.keys(facts).length?{hook_facts:facts}:{}),
+      worker_state:prior?.end_ref||prior?.end_refs?.length?'terminal':evidence.state,
+      ...(evidence.stop_requested_ref?{stop_requested_ref:evidence.stop_requested_ref}:{}),
+      ...(evidence.end_ref?{end_ref:evidence.end_ref}:{}),
+      ...(evidence.ended_at?{ended_at:evidence.ended_at}:{}),
+    });
+    for(const key of mirroredKeys)this.mirrored.add(key);
+  }
+  private mirrorFolded(work:WorkRecords,row:Row){
+    if(ROOT_FOLDED_KINDS.has(row.kind)){
+      this.mirrorRoot(work,row.owner!);
+      if(row.kind==='root')for(const child of this.children.get(row.owner!)?.values()??[])this.mirrorWorker(work,row.owner!,child.child!);
+    }else if(CHILD_FOLDED_KINDS.has(row.kind)){
+      this.mirrorWorker(work,row.owner!,row.child!);
+      if(row.kind==='stop_intent'){
+        const seen=new Set([row.child!]),queue=[row.child!];
+        while(queue.length){
+          const parent=queue.shift()!;
+          for(const descendant of this.children.get(row.owner!)?.values()??[])
+            if(descendant.parent===parent&&!seen.has(descendant.child!)){
+              seen.add(descendant.child!);this.mirrorWorker(work,row.owner!,descendant.child!);queue.push(descendant.child!);
+            }
+        }
+      }
+    }
+  }
+  private backfill(work:WorkRecords,rows:Row[]){
+    const rootOwners=new Set<string>(),workers=new Map<string,[string,string]>();
+    for(const row of rows){
+      if(ROOT_FOLDED_KINDS.has(row.kind))rootOwners.add(row.owner!);
+      else if(CHILD_FOLDED_KINDS.has(row.kind))workers.set(JSON.stringify([row.owner!,row.child!]),[row.owner!,row.child!]);
+    }
+    for(const owner of rootOwners)this.mirrorRoot(work,owner);
+    for(const [owner,childId] of workers.values())this.mirrorWorker(work,owner,childId);
+  }
+  private canFoldWithoutPosix(work:WorkRecords|undefined,row:Row):boolean{
+    if(!work||work.readOnly||!FOLDED_KINDS.has(row.kind)||!row.owner)return false;
+    if(row.kind==='root')return row.root!==undefined;
+    if(!this.ownerContext(work,row.owner))return false;
+    return row.kind==='child'||!CHILD_FOLDED_KINDS.has(row.kind)||Boolean(this.children.get(row.owner)?.has(row.child!));
+  }
   private async put(kind:string,id:unknown,fields:Omit<Row,'kind'|'profile'>){
     const key=digest([this.profile,kind,id]),row={kind,profile:this.profile,...fields};
-    const held=this.rows.get(key)??JSON.parse(new TextDecoder().decode(await this.storage.publish(namespace,key,Buffer.from(canonical(row))))) as Row;
+    const work=FOLDED_KINDS.has(kind)?await this.resolveWork():undefined;
+    if(work&&!work.readOnly&&!this.mirrored.has(key))this.assertProfileAllowed(work,row);
+    const held=this.rows.get(key)??(this.canFoldWithoutPosix(work,row)?JSON.parse(canonical(row)) as Row:
+      JSON.parse(new TextDecoder().decode(await this.storage.publish(namespace,key,Buffer.from(canonical(row))))) as Row);
     check(canonical(held)===canonical(row),'CAPABILITY_HOOK_BINDING_CONFLICT',409);
-    this.rows.set(key,held);this.index(held,key);return held;
+    this.rows.set(key,held);this.index(held,key);
+    if(work&&!work.readOnly&&!this.mirrored.has(key))this.mirrorFolded(work,held);
+    return held;
   }
   private all(kind:string){return [...this.rows.values()].filter(row=>row.kind===kind);}
   private async child(owner:string,session:string,child:string,parent?:string,started_at?:string,parentKnown=false){
@@ -87,7 +255,16 @@ export class AdmissionHooks {
     check(held.owner===owner&&held.session===session&&(!held.parent_known||!parentKnown||held.parent===parent)&&
       (!held.parent||!parent||held.parent===parent),'CAPABILITY_HOOK_BINDING_CONFLICT',409);
     const enriched={...held,...(!held.parent&&parent?{parent}:{}),...(!held.started_at&&started_at?{started_at}:{}),...(parentKnown?{parent_known:true as const}:{})};
-    if(canonical(held)!==canonical(enriched)){await this.storage.replace!(namespace,key,Buffer.from(canonical(enriched)));this.rows.set(key,enriched);this.index(enriched);}
+    const changed=canonical(held)!==canonical(enriched);
+    if(changed||!this.mirrored.has(key)){
+      const work=await this.resolveWork();
+      if(work&&!work.readOnly)this.assertProfileAllowed(work,enriched);
+      if(changed){
+        if(!this.canFoldWithoutPosix(work,enriched))await this.storage.replace!(namespace,key,Buffer.from(canonical(enriched)));
+        this.rows.set(key,enriched);this.index(enriched);
+      }
+      if(work&&!work.readOnly)this.mirrorWorker(work,owner,child);
+    }
     return enriched;
   }
   bindChildRoot(owner:string,root:ChildRoot){return this.own(async()=>{await this.put('root',owner,{owner,root});});}
@@ -178,9 +355,14 @@ export class AdmissionHooks {
     await this.put('stop_intent',childId,{owner:target.owner!,child:childId});
   });}
   recordSpawn(call:PublicCall&{tool_call_id:string},count:number,execution=true){return this.own(async()=>{
-    const row=this.bound(call,execution);
+    const row=this.bound(call,execution),key=digest([this.profile,'spawn',[call.turn_id,call.task_id,call.tool_call_id]]);
+    const existing=this.rows.get(key);
+    if(existing){
+      check(existing.owner===row.owner&&existing.count===count&&existing.parent===row.child,'CAPABILITY_HOOK_BINDING_CONFLICT',409);
+      return;
+    }
     await this.put('spawn',[call.turn_id,call.task_id,call.tool_call_id],
-      {owner:row.owner!,count,...(row.child?{parent:row.child}:{})});
+      {owner:row.owner!,count,session:call.session_id,turn:call.turn_id,task:call.task_id,call:call.tool_call_id,...(row.child?{parent:row.child}:{})});
   });}
   observeSpawn(call:PublicCall&{tool_call_id:string;status?:string;result?:unknown}){return this.own(async()=>{
     const row=this.bound(call),key=digest([this.profile,'spawn',[call.turn_id,call.task_id,call.tool_call_id]]),spawn=this.rows.get(key);
@@ -192,12 +374,12 @@ export class AdmissionHooks {
     const entries=Array.isArray(result?.results)?result.results:[],taskIndexes=entries.map(entry=>entry?.task_index);
     const synchronous=entries.length===spawn.count&&taskIndexes.every(index=>Number.isInteger(index)&&index>=0&&index<spawn.count!)&&
       new Set(taskIndexes).size===entries.length?entries.filter(entry=>entry.route?.refused!==true).length:undefined;
-    const count=call.status==='blocked'||call.status==='error'&&Boolean(result?.error)||call.status==='ok'&&result?.allowed===false?0:
+    const count=TERMINAL_SPAWN_FAILURE_STATUSES.has(call.status??'')||call.status==='ok'&&(result?.allowed===false||Boolean(result?.error))?0:
       call.status==='ok'&&result?.status==='dispatched'&&Number.isInteger(result.count)&&
       (result.count as number)>=0&&(result.count as number)<=spawn.count! ? result.count as number:
       call.status==='ok'?synchronous:undefined;
     const groups=Array.isArray(result?.units)?result.units:[];
-    const units=call.status==='ok'&&result?.status==='dispatched'?
+    const units=call.status==='ok'&&result?.status==='dispatched'&&!result?.error?
       (groups.length?groups.map(group=>group.delegation_id):[result.delegation_id]):[];
     check(units.every(unit=>typeof unit==='string'&&/^deleg_[a-f0-9]{8}(-[0-9]+)?$/u.test(unit)),
       'CAPABILITY_DELEGATION_ID_INVALID');
@@ -220,7 +402,8 @@ export class AdmissionHooks {
     missing:[...this.rows].flatMap(([key,row])=>{
       if(row.kind!=='spawn')return [];
       const outcome=this.rows.get(digest([this.profile,'spawn_outcome',key]));
-      return !outcome||outcome.count===undefined?[{owner:row.owner!,call:key}]:[];
+      return !outcome||outcome.count===undefined?[{owner:row.owner!,call:key,
+        ...(!outcome&&row.session&&row.turn&&row.task&&row.call?{native_call:{session_id:row.session,turn_id:row.turn,task_id:row.task,tool_call_id:row.call}}:{})}]:[];
     })
   }));}
   completionRequest(call:PublicCall&{api_request_id:string;completion_ids:string[]},session:string){return this.own(async()=>{
@@ -264,15 +447,16 @@ export class AdmissionHooks {
       current=this.all('child').find(row=>row.owner===owner&&row.child===current?.parent);
     }
   }
-  workers(owner:string){return this.own(async()=>this.all('child').filter(row=>row.owner===owner).map(child=>{
+  private workerEvidence(owner:string,child:Row):WorkerEvidence {
     const status=this.childStatus(owner,child.child!),stop=this.stopIntent(owner,child);
     const end=status?(status==='interrupted'?this.all('interrupt_end').find(row=>row.owner===owner&&row.child===child.child):this.childCompletion(owner,child.child!)):
       this.all('completion_end').find(row=>row.owner===owner&&row.child===child.child);
     const ended_at=this.all('native_completion').find(row=>row.owner===owner&&row.child===child.child&&row.ended_at)?.ended_at;
     const ref=(row:Row)=>row.kind==='completion_end'?`native-completion-events:${row.request}`:`${namespace}:${[...this.rows].find(([,held])=>held===row)![0]}`;
     return {child_id:child.child!,child_session_id:child.session!,...(child.parent?{parent_child_id:child.parent}:{}),...(child.started_at?{started_at:child.started_at}:{}),
-      state:this.childState(owner,child.child!),...(stop?{stop_requested_ref:ref(stop)}:{}),...(end?{end_ref:ref(end)}:{}),...(ended_at?{ended_at}:{})} satisfies WorkerEvidence;
-  }));}
+      state:this.childState(owner,child.child!),...(stop?{stop_requested_ref:ref(stop)}:{}),...(end?{end_ref:ref(end)}:{}),...(ended_at?{ended_at}:{})};
+  }
+  workers(owner:string){return this.own(async()=>this.all('child').filter(row=>row.owner===owner).map(child=>this.workerEvidence(owner,child)));}
   private relation(child:Row):ChildRelation|undefined {
     const owner=child.owner!,root=this.roots.get(owner)?.root;if(!root)return undefined;
     const ancestors:string[]=[],seen=new Set<string>();let current:Row|undefined=child,complete=true;
@@ -341,6 +525,8 @@ export class AdmissionHooks {
   });}
   liveChildren(owner:string){return this.own(async()=>this.all('child').some(child=>child.owner===owner&&
     !this.endedChild(owner,child.child!)));}
+  liveChildOwners(){return this.own(async()=>[...new Set(this.all('child').filter(child=>
+    child.owner&&!this.endedChild(child.owner,child.child!)).map(child=>child.owner!))]);}
   tree(owner:string){return this.own(async()=>{
     const children=this.all('child').filter(row=>row.owner===owner).map(child=>({
       child_id:child.child!,parent_id:child.parent??null,session_id:child.session!,

@@ -4,6 +4,13 @@ import MCP
 
 extension Desktop {
     func perform(id: Value, name: String, arguments args: [String: Value], record: inout AuditRecord) async throws -> Value {
+        if name.hasPrefix("sky_harness_") {
+            guard let skyHarness else { throw ToolFailure("SKY_HARNESS_UNSUPPORTED_CLIENT", "电脑未启用连续操作") }
+            if name == "sky_harness_start", let device = transport?.auditDeviceID, args["device_id"] != .string(device) {
+                throw ToolFailure("SKY_HARNESS_DEVICE_MISMATCH", "设备身份不一致")
+            }
+            return try await skyHarness.call(name, args)
+        }
         if name.hasPrefix("presentation_") {
             try policy.charge(kind: record.toolClass, count: 1, upload: 0)
             return try await presentation(id: id, name: name, args: args)

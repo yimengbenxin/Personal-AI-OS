@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import {waitForCondition} from './native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -17,7 +18,7 @@ import {sherpaAudioCapability} from '../src/media/sherpa-audio-worker.ts';
 import {controlledEngine,transcriptionResult} from './speech-fixture.ts';
 import {PaymentAuthority} from '../src/payment/authority.ts';
 import type {Initiating,PaymentPorts} from '../src/payment/contracts.ts';
-import {StaticFixtureDeviceAuthority} from '../src/source-authority.ts';
+import {DeviceHandleDirectory,MAC_CAPABILITIES,PHONE_CAPABILITIES,StaticFixtureDeviceAuthority,sourceSnapshot,type RegisteredDevice} from '../src/source-authority.ts';
 import {paymentFixture,keyPair,signed} from './payment-fixture.ts';
 import {enabledToolSchemas} from '../src/tool-contracts.ts';
 import {VoiceprintRegistry} from '../src/voiceprint/registry.ts';
@@ -25,6 +26,8 @@ import {isSealedRegistry} from '../src/voiceprint/cipher.ts';
 import {parseErrandResult,errandNotice} from '../../../phase0/gateway/src/errand-spool.ts';
 import type {ErrandResult} from '../src/runtime.ts';
 import {provisionCentralResources,type CentralProvisionConfiguration} from '../src/main.ts';
+import {decideSend} from '../src/capability/send-consent.ts';
+import {handoffWorkId} from '../src/work-record.ts';
 
 async function fixture(t:test.TestContext,realPayment=false,enabled=true,pollInterval=realPayment?5:10000,withEnrollment=false,voiceModelCurrent?:()=>boolean){
   const directory=await mkdtemp(join(tmpdir(),'payment-runtime-')),storage=new PosixStorage(directory);
@@ -56,7 +59,7 @@ async function fixture(t:test.TestContext,realPayment=false,enabled=true,pollInt
     payment_devices:async principal=>paired.filter(d=>d.principal_id===principal),
     sourceAuthority:{authenticate:c=>registry.authenticate(c),revalidate:async s=>{if(rejectedSources.has(s))throw new ContractError('SOURCE_BINDING_INACTIVE',403);return registry.revalidate(s);}},skill:'test',max_read_bytes:10000,payment});
   const source=await runtime.authenticate('phone-token');
-  t.after(async()=>{await runtime.close();await voiceprint?.close();await rm(directory,{recursive:true,force:true});});
+  scope(t).defer(()=>rm(directory,{recursive:true,force:true}));scope(t).defer(async()=>{await runtime.close();await voiceprint?.close();});
   async function submit(event_id:string,prompt:boolean,app?:object,call=false){
     const raw:RawEvent={schema_version:'paios.event.v1',event_id,device_id:source.device_id,device_type:'phone',captured_at:new Date().toISOString(),
       source:{channel:'fixture'},media_type:prompt?'text':'app_event',mime:prompt?'text/plain;charset=utf-8':'application/json',representation:'uploaded_original',
@@ -102,7 +105,7 @@ test('detached task payment checkpoint pushes an owner confirmation card during 
   const f=await fixture(t,true),frames:Record<string,unknown>[]=[],run=await f.submit('detached-payment',true);
   f.detach(run);await f.settle(run);
   const newer=await f.submit('newer-owner-turn',true);
-  t.after(await f.runtime.watchPayments(f.source,async frame=>{frames.push(frame);},'session'));
+  scope(t).defer(await f.runtime.watchPayments(f.source,async frame=>{frames.push(frame);},'session'));
   const request=await f.runtime.tool('paios_payment',{context:{run_id:run,session_id:'session',tool_call_id:'purchase'},args}) as {status:string;intent_id:string};
   assert.equal(request.status,'accepted');
   const card=await f.payment.checkpoint({intent_id:request.intent_id,job_id:'isolated-payment',seq:1,app:'千问',checkout:'cashier',
@@ -164,7 +167,7 @@ test('glasses ordinary voice supplement passes the device gate only with its own
 
 test('leaving ordinary glasses enrollment cancels the phone card before Face ID and returning requires a fresh approval',async t=>{
   const f=await fixture(t,true,true,10000,true),glasses=await f.runtime.authenticate('glasses-token');
-  t.after(await f.runtime.watchCare(glasses,async()=>false,undefined,undefined,undefined,undefined,undefined,{session:'session',deliver:async()=>{}}));
+  scope(t).defer(await f.runtime.watchCare(glasses,async()=>false,undefined,undefined,undefined,undefined,undefined,{session:'session',deliver:async()=>{}}));
   await f.runtime.wearState(glasses,true,0);
   const dev=keyPair(),user=keyPair();
   for(const [key,role] of [[dev,'device'],[user,'user']] as const){
@@ -174,7 +177,7 @@ test('leaving ordinary glasses enrollment cancels the phone card before Face ID 
       ...(role==='user'?{device_signature_b64:signed(dev,statement).signature_b64}:{})});
   }
   const frames:Record<string,unknown>[]=[],shown=Promise.withResolvers<void>(),removed=Promise.withResolvers<void>();let oldId:string|undefined;
-  t.after(await f.runtime.watchPayments(f.source,async frame=>{
+  scope(t).defer(await f.runtime.watchPayments(f.source,async frame=>{
     frames.push(frame);
     if(frame.operation==='payment_approvals'&&(frame.approvals as unknown[]).length)shown.resolve();
     if(oldId&&frame.operation==='payment_approvals'&&!(frame.approvals as {approval_id:string}[]).some(a=>a.approval_id===oldId))removed.resolve();
@@ -202,7 +205,7 @@ test('leaving ordinary glasses enrollment cancels the phone card before Face ID 
 
 test('I11 shipped production payment/voiceprint configuration (payments on) provisions real sealed registry with payments disabled and enabled',async t=>{
   const directory=await mkdtemp(join(tmpdir(),'payment-provision-'));
-  t.after(()=>rm(directory,{recursive:true,force:true}));
+  scope(t).defer(()=>rm(directory,{recursive:true,force:true}));
   const shipped=JSON.parse(await readFile(new URL('../../../../../deploy/cloud/cloud.json',import.meta.url),'utf8')) as CentralProvisionConfiguration;
   const hermesKey=join(directory,'hermes.key'),internalKey=join(directory,'internal.key'),executorKey=join(directory,'payment-executor.key'),cipherKey=join(directory,'voiceprint.key'),model=join(directory,'speaker-fixture.onnx'),skill=join(directory,'skill');
   await Promise.all([hermesKey,internalKey,executorKey].map(path=>writeFile(path,'fixture-key-material-32-characters-minimum',{mode:0o600})));
@@ -247,6 +250,41 @@ test('payment identity failures reach the payment owner; other held-source failu
   assert.equal(f.rejections.length,1);assert.equal((f.rejections[0]!.error as {code:string}).code,'DEVICE_REGISTRY_BINDING_REQUIRED');
   const revoked={code:'PAIRED_DEVICE_REVOKED'};f.runtime.paymentSourceRejected(f.source,revoked);
   assert.equal(f.rejections[1]!.source,f.source);assert.equal(f.rejections[1]!.error,revoked);
+});
+
+test('DeviceHandleDirectory resolves cached -> connected -> scheduled/inventory -> chat_ui fallback with domain-agnostic defaults',async()=>{
+  const phoneDev=sourceSnapshot({principal_id:'owner',device_id:'phone-1',device_type:'phone',capabilities:PHONE_CAPABILITIES,channel:'formal',consent_ref:'c',route_version:'r1',output_modes:['text']});
+  const macDev=sourceSnapshot({principal_id:'owner',device_id:'mac-1',device_type:'mac',capabilities:MAC_CAPABILITIES,channel:'formal',consent_ref:'c',route_version:'r1',output_modes:['text']});
+  let inventory:RegisteredDevice[]=[phoneDev,macDev],connected:RegisteredDevice[]=[],schedulable:RegisteredDevice|undefined=phoneDev;
+  const revokedSet=new Set<string>();
+  const dir=new DeviceHandleDirectory({
+    authority:{authenticate:async()=>{throw Error('unused');},revalidate:async s=>s,
+      scheduled:async(_p,id)=>{if(schedulable?.device_id===id)return schedulable;throw new ContractError('SCHEDULE_OWNER_REQUIRED',403);}},
+    revalidate:async s=>{if(revokedSet.has(s.device_id))throw new ContractError('PAIRED_DEVICE_REVOKED',403);return s;},
+    inventory:async p=>inventory.filter(d=>d.principal_id===p),
+    connected:async p=>connected.filter(d=>d.principal_id===p),
+  });
+  // Cold start resolves via authority.scheduled when in inventory.
+  assert.equal((await dir.resolve('owner','phone-1')).device_id,'phone-1');
+  // Revoked cached handle throws PAIRED_DEVICE_REVOKED without fallback, or falls back to chat_ui device when fallback=true.
+  revokedSet.add('phone-1');connected=[macDev];
+  await assert.rejects(dir.resolve('owner','phone-1'),{code:'PAIRED_DEVICE_REVOKED',status:403});
+  assert.equal((await dir.resolve('owner','phone-1',{fallback:true})).device_id,'mac-1');
+  // Absent from inventory without fallback or any chat_ui device throws PAIRED_DEVICE_REVOKED.
+  inventory=[];connected=[];schedulable=undefined;
+  await assert.rejects(dir.resolve('owner','phone-1',{fallback:true}),{code:'PAIRED_DEVICE_REVOKED',status:403});
+  // Present in inventory but disconnected & unschedulable throws default DEVICE_SOURCE_NOT_CONNECTED or caller-supplied errorCode.
+  inventory=[macDev];dir.forget(macDev);
+  await assert.rejects(dir.resolve('owner','mac-1'),{code:'DEVICE_SOURCE_NOT_CONNECTED',status:409});
+  await assert.rejects(dir.resolve('owner','mac-1',{errorCode:'PAYMENT_SOURCE_NOT_CONNECTED'}),{code:'PAYMENT_SOURCE_NOT_CONNECTED',status:409});
+  // P1-3: SCHEDULE_DEVICE_REQUIRED from FormalTerminalSources is classified as scheduling-unavailable, enabling fallback or caller errorCode.
+  const noSchedDir=new DeviceHandleDirectory({
+    authority:{authenticate:async()=>{throw Error('unused');},revalidate:async s=>s,
+      scheduled:async()=>{throw new ContractError('SCHEDULE_DEVICE_REQUIRED',403);}},
+    revalidate:async s=>s,inventory:async()=>[phoneDev,macDev],connected:async()=>[macDev],
+  });
+  assert.equal((await noSchedDir.resolve('owner','phone-1',{fallback:true})).device_id,'mac-1');
+  await assert.rejects(noSchedDir.resolve('owner','phone-1',{errorCode:'PAYMENT_SOURCE_NOT_CONNECTED'}),{code:'PAYMENT_SOURCE_NOT_CONNECTED',status:409});
 });
 
 test('I5 I15: authoritative paired inventory is principal scoped and includes offline/new devices until pairing revokes them',async t=>{
@@ -439,7 +477,7 @@ test('uncertain directed phone PTT cannot request a payment intent before Face I
  const segment:MediaSegment={...archived,segment_id:'payment-ptt-segment',segment_basis:'speech_candidate',audio_ref:null,visual_refs:[],continuation_hint:'open',
   continuation:{previous_processed_event_ids:[],relation:'new',semantic_status:'open',basis_refs:[],policy_version:'fixture'},coverage:{status:'complete',missing_ranges:[]}};
  const processor=new MediaProcessor(f.storage,new Map(),{policy_version:'fixture',max_inflight:1,max_input_bytes:10000,timeout_ms:1000,allow_external:false,allow_replay:false,allow_partial:true});
- t.after(()=>processor.close());
+ scope(t).defer(()=>processor.close());
  const pcm=Buffer.alloc(3200),view=selectPcmView({ref:'pcm:fixture',mapped_range:segment.time_range,chunk:{track_id:'mic',stream_epoch:'fixture',seq:0,modality:'audio',
   format:'pcm_s16le:16000:1',source_range:{...segment.time_range,stream_epoch:'fixture'},object_hash:sha256(pcm),bytes:pcm.length,
   received_at:archived.received_at,mime:'audio/pcm',representation:'received_decoded_sample',fingerprint:'fixture'}},pcm,segment.time_range,`l5-view:${'a'.repeat(64)}`);
@@ -489,7 +527,7 @@ test('owner errand lineage permits work but cannot request or inherit a payment'
   await waitForCondition(async()=>{if(!record.run_id)record=(await f.runtime.event(f.source,'session',accepted.processed_event.processed_event_id)).admission;return !!record.run_id;});
   assert.ok(record.run_id);
   const context={run_id:record.run_id!,session_id:'session',tool_call_id:'payment-retry'};
-  assert.deepEqual(await f.runtime.effectConsent(context,{kind:'read',task_type:'reconcile_order',requested:true}),{status:'allowed'});
+  assert.equal((await decideSend({admission:f.admission,storage:f.storage,ownerOrigin:d=>(f.runtime as any).ownerOrigin(d)},undefined,context,{recipient:'contact:li',task_type:'message.text'})).status,'confirmation_required');
   assert.deepEqual(await f.runtime.tool('paios_payment',{context,args}),{status:'rejected',error_code:'PAYMENT_SOURCE_NOT_OWNER'});
   assert.deepEqual(f.runtime.paymentSource(record.run_id!,requested.intent_id,null,'owner'),{allowed:false,ride_allowed:false});
 });
@@ -514,10 +552,10 @@ for(const scenario of ['matched','missing','changed'] as const)test(`early call 
   let final:Awaited<ReturnType<typeof f.runtime.submitCallTurn>>;
   if(missing){
     const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>(),publish=f.storage.publish.bind(f.storage);
-    t.after(()=>release.resolve());
+    scope(t).defer(()=>release.resolve());
     f.storage.publish=async(namespace,key,bytes)=>{
       const saved=await publish(namespace,key,bytes);
-      if(namespace==='call-handoff-completions'){entered.resolve();await release.promise;}
+      if(namespace==='processed-events'){entered.resolve();await release.promise;}
       return saved;
     };
     const pending=f.runtime.submitCallTurn(finalRaw,f.source,'session');
@@ -546,9 +584,55 @@ for(const scenario of ['matched','missing','changed'] as const)test(`early call 
   assert.equal(late.initiating.kind,missing||changed?'other_voice':'voice');
   assert.equal(f.payment.store.principalPayments('owner').length,0);
   assert.equal(f.payment.store.events().filter(event=>event.kind==='grant_issued').length,0);
-  assert.equal(f.nativeInputs.length,1);assert.equal((await f.storage.list('call-handoff-completions')).length,1);
+  assert.equal(f.nativeInputs.length,1);assert.deepEqual(await f.storage.list('call-handoff-completions'),[]);
+  assert.equal((await f.runtime.workRecords()).get('owner',handoffWorkId('owner','payment-call:handoff'))?.handoff?.final_processed_event_id,final.processed_event.processed_event_id);
   await assert.rejects(f.runtime.submitCallTurn({...finalRaw,event_id:'conflicting-final',payload:Buffer.from(JSON.stringify({...call,speaker:'unknown',
     phase:'complete',handoff_event_id:'payment-call:handoff'}))},f.source,'session'),/CALL_HANDOFF_CONFLICT/);
   if(!missing&&!changed)await assert.rejects(f.payment.refreshCallInitiating('owner',early.processed_event_id,{...upgraded.initiating,device_id:'foreign'}),/PAYMENT_SOURCE_CONFLICT/);
-  assert.equal((await f.storage.list('call-handoff-completions')).length,1);
+  assert.deepEqual(await f.storage.list('call-handoff-completions'),[]);
+  assert.equal((await f.runtime.workRecords()).get('owner',handoffWorkId('owner','payment-call:handoff'))?.handoff?.final_processed_event_id,final.processed_event.processed_event_id);
+});
+
+test('audit P1-1 & P1-6: archived payment_update replays via fallback recipient without source denial and propagates payment_status',async t=>{
+  const directory=await mkdtemp(join(tmpdir(),'payment-fallback-replay-')),storage=new PosixStorage(directory);
+  const nativeInputs:Parameters<NativeClient['create']>[0][]=[];
+  let count=0;
+  const native:NativeClient={create:async body=>{nativeInputs.push(body);return {run_id:`run-${++count}`,session_id:`native-${count}`,conversation_session_id:body.session_id,status:'running'};},
+    status:async run_id=>({run_id,session_id:`native-${run_id.slice(4)}`,conversation_session_id:'session',status:'running'}),cancel:async()=>{throw Error('unused');}};
+  const admission=new RunAdmission(storage,native,{max_pending_events:10,max_pending_bytes:100000,max_event_age_ms:10000,
+    poll_interval_ms:5,native_idempotency_retention_ms:10000,policy_version:'payment-fallback'});
+  const phoneDev={principal_id:'owner',device_id:'phone',device_type:'phone' as const,capabilities:PHONE_CAPABILITIES,channel:'formal',consent_ref:'c',route_version:'r-phone',output_modes:['text'],token_sha256:sha256('phone-tok')};
+  const macDev={principal_id:'owner',device_id:'mac',device_type:'mac' as const,capabilities:MAC_CAPABILITIES,channel:'formal',consent_ref:'c',route_version:'r-mac',output_modes:['text'],token_sha256:sha256('mac-tok')};
+  const registry=new StaticFixtureDeviceAuthority([phoneDev,macDev]);
+  let phoneRevoked=false;
+  const payment=PaymentAuthority.open(join(directory,'payments'),{config:{...DEFAULT_PAYMENT_CONFIG,enabled:true,executor_key_file:'/fixture/executor.key'}});
+  const runtime=new PersonalAIOSRuntime({storage,archive:new RawArchive(storage,10000),admission,native,output:new OutputAuthority(storage),payment,
+    payment_devices:async()=>phoneRevoked?[sourceSnapshot(macDev)]:[sourceSnapshot(phoneDev),sourceSnapshot(macDev)],
+    sourceAuthority:{authenticate:c=>registry.authenticate(c),revalidate:async s=>{if(phoneRevoked&&s.device_id==='phone')throw new ContractError('PAIRED_DEVICE_REVOKED',403);return registry.revalidate(s);}},
+    skill:'test',max_read_bytes:10000});
+  scope(t).defer(()=>rm(directory,{recursive:true,force:true}));scope(t).defer(()=>runtime.close());
+  const phone=await runtime.authenticate('phone-tok'),mac=await runtime.authenticate('mac-tok');
+  scope(t).defer(await runtime.watchCare(mac,async()=>true));
+  const intent={intent_id:'pi-replay',principal_id:'owner',run_id:'r0',tool_call_id:'tc0',child_id:'',session_id:'session',processed_event_id:'d0',
+    initiating:{kind:'text' as const,device_id:'phone',device_type:'phone' as const,captured_at_ms:Date.now(),lease_at_capture:true},
+    initiating_text:'午饭',purpose:'午饭',app:'麦当劳',budget_fen:3000,state:'closed' as const,closed_reason:'paid',created_at_ms:Date.now(),expires_at_ms:Date.now()+60000};
+  const pay={payment_id:'pay-replay',intent_id:'pi-replay',principal_id:'owner',job_id:'j0',seq:1,supersedes:null,app:'麦当劳',checkout:'external' as const,
+    amount_fen:1500,payee:'麦当劳',payee_key:null,items:[],delivery:null,screen_sha256:null,state:'paid' as const,version:3,decision_nonce:'n',
+    created_at_ms:Date.now(),expires_at_ms:Date.now()+60000,auto_at_ms:null,voice_attempts:0,method:null,decided_by_device:null,decision:null,
+    reason:null,notice:null,next_payment_id:null,order_cancel:'not_attempted' as const,finished_at_ms:Date.now()};
+  const submitUpdate=(runtime as unknown as {submitPaymentUpdate:(i:typeof intent,p:typeof pay,e:string,x:Record<string,unknown>)=>Promise<void>}).submitPaymentUpdate.bind(runtime);
+  // Interrupt first attempt right after archiving in L5, before route capture.
+  const routes=(runtime as unknown as {routes:{capture:(...args:unknown[])=>Promise<unknown>}}).routes;
+  const origCapture=routes.capture.bind(routes);let failOnce=true;
+  routes.capture=async(...args:unknown[])=>{if(failOnce){failOnce=false;throw new Error('CRASH_BEFORE_ROUTE_CAPTURE');}return origCapture(...args);};
+  await assert.rejects(submitUpdate(intent,pay,'external_status',{payment_status:'paid'}),/CRASH_BEFORE_ROUTE_CAPTURE/);
+  // Revoke original phone; replay falls back to mac and succeeds while preserving archived producer route & payment_status.
+  phoneRevoked=true;
+  await submitUpdate(intent,pay,'external_status',{payment_status:'paid'});
+  await waitForCondition(()=>nativeInputs.length===1);
+  const inputEvent=JSON.parse(nativeInputs[0]!.input);
+  assert.equal(inputEvent.device_id,'phone');
+  assert.equal(inputEvent.content.app_event.payment_status,'paid');
+  assert.equal('reason' in inputEvent.content.app_event,false);
+  assert.equal(phone.device_id,'phone');assert.equal(mac.device_id,'mac');
 });

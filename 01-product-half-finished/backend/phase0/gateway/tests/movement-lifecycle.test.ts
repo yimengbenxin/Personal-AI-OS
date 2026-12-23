@@ -99,3 +99,16 @@ test('opening 依米 on a phone that stayed connected resumes the unconfirmed ri
   m.phone.send({operation:'phone_presence',state:'foreground'});
   await resumed.promise;
 });
+
+test('nav_state started with revision is schema-accepted, returns move_ack, and writes no timeline event',{timeout:60000},async t=>{
+  const delivered=deferred<any>();
+  const m=await movementFixture(t,undefined,{}, {publish:async packet=>{
+    if(packet.operation==='move_ack'||packet.operation==='rejected')delivered.resolve(packet);
+  }});
+  const lifecycle_id='00000000-0000-4000-8000-000000000006';
+  m.phone.send({operation:'nav_state',lifecycle_id,nav_id:rideId,state:'started',revision:1,at:m.at()});
+  const ack=await delivered.promise;
+  assert.equal(ack.operation,'move_ack');
+  assert.equal(ack.lifecycle_id,lifecycle_id);
+  assert.equal(m.events.length,0);
+});

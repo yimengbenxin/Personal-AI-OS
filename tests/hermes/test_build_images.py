@@ -44,7 +44,8 @@ class ImageBuildTests(unittest.TestCase):
         original_source = '2' * 40
         hermes_source = '1' * 40
         contract['source_commit'] = {role: hermes_source if role == 'hermes' else original_source for role in images.ROLES}
-        actual_blobs = {name: images.blob(name) for name in [*contract['inputs'], images.INTEGRATION + '/package-lock.json']}
+        actual_blobs = {name: images.blob(name) for name in [*contract['inputs'],
+                        images.INTEGRATION + '/package-lock.json', images.INTEGRATION + '/package.json']}
         contract['inputs'] = {name: actual_blobs[name] for name in contract['inputs']}
         calls = []
         environment = {f'PAIOS_{role.upper()}_IMAGE': 'paios-' + role + ':fixture' for role in images.ROLES}
@@ -132,6 +133,9 @@ class ImageBuildTests(unittest.TestCase):
         workshop, contexts, _ = by_role['workshop']
         self.assertIn('gateway_runtime', contexts)
         self.assertIn('/personal-aios-integration/node_modules', workshop)
+        ws_commands = shlex.split(next(line for line in workshop.splitlines() if line.startswith('RUN --mount=')))[-1]
+        self.assertIn('rm -rf -- /opt/paios-test-deps/phase0/gateway/node_modules', ws_commands)
+        self.assertLess(ws_commands.index('rm -rf -- '), ws_commands.index('tar -C '))
         self.assertNotIn('apt-get', '\n'.join(text for _, text, _, _ in calls))
 
     def test_full_build_passes_proxy_args_and_pinned_local_context_to_buildx(self):
@@ -150,6 +154,56 @@ class ImageBuildTests(unittest.TestCase):
             self.assertIn(key, command)
         self.assertIn('paios-hermes-base:locked=oci-layout:///base@sha256:' + 'c' * 64, command)
         self.assertEqual(result['id'], image['Id'])
+
+    def test_materialized_release_resolves_commit_from_source_receipt_and_repo_from_release_root(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            release_dir = root / 'releases/abcd1234'
+            cloud = release_dir / 'deploy/cloud'
+            (cloud / '.build/hermes').mkdir(parents=True)
+            (release_dir / '.release').mkdir(parents=True)
+            (release_dir / '.release/source.json').write_text(json.dumps({'commit': 'f' * 40}))
+            (root / 'repo').mkdir()
+            contract = json.loads((ROOT / 'deploy/cloud/build-parents.n15.json').read_text())
+            contract['source_commit'] = '1' * 40
+            contract_path = root / 'parents.json'
+            contract_path.write_text(json.dumps(contract))
+            for role in images.ROLES:
+                (cloud / ('Dockerfile.' + role)).write_text((images.CLOUD / ('Dockerfile.' + role)).read_text())
+            git_repos = []
+            def fake_output(command):
+                if command[0] == 'git' and '-C' in command:
+                    git_repos.append(command[command.index('-C') + 1])
+                if command[0] == 'git' and 'diff' in command:
+                    return ''
+                if command[0] == 'git' and 'show' in command:
+                    return (ROOT / command[-1].split(':', 1)[1]).read_text()
+                return ''
+            env = {'PAIOS_WATCHDOG_IMAGE': 'paios-watchdog:fixture', 'PAIOS_RELEASE_ROOT': str(root)}
+            with patch.dict(os.environ, env, clear=True), patch.object(images, 'ROOT', release_dir), \
+                    patch.object(images, 'CLOUD', cloud), patch.object(images, 'parent_contract', return_value=contract), \
+                    patch.object(images, 'ensure_builder'), \
+                    patch.object(images, 'blob', side_effect=lambda n: contract['integration_package'] if n.endswith('/package.json') else contract['integration_lock']), \
+                    patch.object(images, 'output', side_effect=fake_output), \
+                    patch.object(images, 'layout', return_value='oci-layout:///x@sha256:' + 'a' * 64), \
+                    patch.object(images, 'build', return_value={'tag': 'paios-watchdog:fixture', 'id': 'sha256:' + 'a' * 64, 'size_bytes': 1, 'seconds': 0}), \
+                    patch('sys.argv', ['build_images.py', '--parents', str(contract_path)]):
+                result = images.main()
+            self.assertEqual(result['commit'], 'f' * 40)
+            self.assertTrue(git_repos and all(r == str(root / 'repo') for r in git_repos), git_repos)
+
+            # Changing integration package.json triggers refresh even when package-lock.json matches.
+            built_gateway = []
+            with patch.dict(os.environ, {'PAIOS_GATEWAY_IMAGE': 'paios-gateway:fixture', 'PAIOS_RELEASE_ROOT': str(root)}, clear=True), \
+                    patch.object(images, 'ROOT', release_dir), patch.object(images, 'CLOUD', cloud), \
+                    patch.object(images, 'parent_contract', return_value=contract), patch.object(images, 'ensure_builder'), \
+                    patch.object(images, 'blob', side_effect=lambda n: 'changed' if n.endswith('/package.json') else contract['integration_lock']), \
+                    patch.object(images, 'output', side_effect=fake_output), \
+                    patch.object(images, 'layout', return_value='oci-layout:///x@sha256:' + 'a' * 64), \
+                    patch.object(images, 'build', side_effect=lambda b, df, tag, *a, **k: (built_gateway.append(df.read_text()), {'tag': tag, 'id': 'sha256:' + 'a' * 64, 'size_bytes': 1, 'seconds': 0})[1]), \
+                    patch('sys.argv', ['build_images.py', '--parents', str(contract_path)]):
+                images.main()
+            self.assertIn('npm ci --omit=dev', built_gateway[0])
 
 
 if __name__ == '__main__':

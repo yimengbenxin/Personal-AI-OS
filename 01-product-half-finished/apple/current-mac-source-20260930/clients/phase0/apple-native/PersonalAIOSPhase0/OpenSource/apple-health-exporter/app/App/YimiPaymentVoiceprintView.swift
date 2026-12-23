@@ -134,7 +134,7 @@ struct YimiPaymentVoiceprintView: View {
 
 /// The enrollment itself: one sentence at a time, hold to read it, each measured on the Mac (too short or silent asks
 /// again); once at least five are good the set is committed, and any the registry finds unlike the rest are asked again.
-private struct YimiPaymentVoiceprintEnrollment: View {
+struct YimiPaymentVoiceprintEnrollment: View {
     @ObservedObject var vm: AssistantViewModel
     let done: (_ finished: Bool) -> Void
 
@@ -142,11 +142,20 @@ private struct YimiPaymentVoiceprintEnrollment: View {
     struct Take: Equatable { var sampleID: String?; var state: TakeState = .pending }
     enum Phase: Equatable { case ready, opening, recording, measuring, committing, enrolled }
 
+    static func phaseAfterInterrupt(_ phase: Phase) -> Phase {
+        [.opening, .recording, .measuring].contains(phase) ? .ready : phase
+    }
+
+    static func shouldCancelGestureReset(was: Bool, now: Bool, phase: Phase) -> Bool {
+        was && !now && (phase == .opening || phase == .recording)
+    }
+
+    @Environment(\.scenePhase) private var scenePhase
     @State private var takes = Array(repeating: Take(), count: YimiPaymentVoiceprintView.sentences.count)
     @State private var current = 0
     @State private var phase = Phase.ready
     @State private var press: UInt64?
-    @State private var pressing = false
+    @GestureState private var pressing = false
     @State private var note: String?
 
     private var good: [String] { takes.compactMap { $0.state == .good ? $0.sampleID : nil } }
@@ -170,9 +179,12 @@ private struct YimiPaymentVoiceprintEnrollment: View {
         .animation(Yimi.Motion.component, value: phase)
         .animation(Yimi.Motion.component, value: takes)
         .animation(Yimi.Motion.component, value: current)
-        .onDisappear { cancelRecording() }
+        .onDisappear { cancelActiveSample() }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase != .active { cancelActiveSample(message: "这句没录完，请重读一遍") }
+        }
         .onChange(of: vm.sessionState.isActive) { _, active in
-            if !active, [.opening, .recording, .measuring].contains(phase) { cancelRecording(); phase = .ready; note = "这句没录完，请重读一遍" }
+            if !active { cancelActiveSample(message: "这句没录完，请重读一遍") }
         }
     }
 
@@ -249,8 +261,14 @@ private struct YimiPaymentVoiceprintEnrollment: View {
             .frame(width: 120, height: 120)
             .contentShape(Circle())
             .gesture(DragGesture(minimumDistance: 0)
-                .onChanged { _ in if !pressing { pressing = true; begin() } }
-                .onEnded { _ in pressing = false; end() })
+                .updating($pressing) { _, state, _ in state = true }
+                .onEnded { _ in end() })
+            .onChange(of: pressing) { was, now in
+                if !was && now { begin() }
+                else if Self.shouldCancelGestureReset(was: was, now: now, phase: phase) {
+                    cancelActiveSample(message: "这句没录完，请重读一遍")
+                }
+            }
             .sensoryFeedback(.impact(weight: .medium), trigger: pressing)
             .accessibilityLabel("按住读这句").accessibilityAddTraits(.isButton)
             Text(phase == .recording ? "松开结束" : "按住读这句").font(.system(size: 13)).foregroundStyle(Yimi.ink2)
@@ -325,8 +343,16 @@ private struct YimiPaymentVoiceprintEnrollment: View {
         }
     }
 
+    private func cancelActiveSample(message: String? = nil) {
+        cancelRecording()
+        let next = Self.phaseAfterInterrupt(phase)
+        if next != phase {
+            phase = next
+            if let message { note = message }
+        }
+    }
+
     private func cancelRecording() {
-        pressing = false
         guard let id = press else { return }
         press = nil
         Task { _ = await vm.endVoiceprintSample(id, cancel: true) }

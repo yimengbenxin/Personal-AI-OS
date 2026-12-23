@@ -12,10 +12,9 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from staging_snapshot_stack import Stack
-from staging_snapshot_restore import preflight
+from staging_snapshot_restore import preflight, stage_units
 from staging_model_settings import receipt as projection_receipt
 
-CORE = ('front', 'gateway', 'hermes', 'postgres', 'livekit', 'workshop', 'workshop-link')
 BUSINESS = ('chat.accepted', 'chat.timeline', 'call.playback', 'call.closed', 'call.settlement',
             *('effects.' + kind for kind in ('payment', 'message', 'phone_task', 'ride', 'login', 'email')), 'watch')
 REHEARSAL_READS = """
@@ -56,7 +55,7 @@ def failure_reason(error):
 
 def plan():
     return {'stage': 'staging', 'checks': ['isolation', 'isolation.evidence', 'fixture.pair', 'containers', 'gateway.healthz',
-            'hermes.health', 'postgres.ready', 'workshop.ssh', 'front.nginx', *BUSINESS],
+            'gateway.health', 'hermes.health', 'postgres.ready', 'workshop.ssh', 'front.nginx', *BUSINESS],
             'clients': ['mac-product-provision.ts', 'mac-product-sim-client.ts', 'exam'],
             'receipt': '<PAIOS_SNAPSHOT_RECEIPT stem>.regression.json',
             'effects': ['payment', 'message', 'phone_task', 'ride', 'login', 'email'],
@@ -151,7 +150,7 @@ def isolation_evidence(stack, config, source):
 
 
 def containers(stack, config):
-    expected = {name + '-staging' for name in CORE}
+    expected = set(stage_units(stack)) | {'front-staging', 'postgres-staging', 'livekit-staging'}
     expected.update(config.get('additional_services', []))
     if any(not name.endswith('-staging') for name in expected):
         raise ValueError('Only staging services are allowed')
@@ -169,11 +168,15 @@ def probe(stack, service, command):
 
 def health(stack, config, record):
     record('containers', lambda: containers(stack, config))
-    for service, name, port, path in [('gateway', 'gateway.healthz', '8787', '/healthz'),
-                                    ('hermes', 'hermes.health', None, '/health')]:
+    gw_default = repr(os.environ.get('PAIOS_GATEWAY_PORT', '8787'))
+    int_default = repr(os.environ.get('PAIOS_INTEGRATION_PORT', '18661'))
+    for service, name, port_expr, path in [
+            ('gateway', 'gateway.healthz', f"os.environ.get('PAIOS_GATEWAY_PORT',{gw_default})", '/healthz'),
+            ('gateway', 'gateway.health', f"os.environ.get('PAIOS_INTEGRATION_PORT',{int_default})", '/health'),
+            ('hermes', 'hermes.health', "os.environ['PAIOS_HERMES_PORT']", '/health')]:
         python = 'python3' if service == 'gateway' else '/opt/hermes/.venv/bin/python'
         script = ("import os,urllib.request,urllib.error,time\n"
-                  "port=" + (repr(port) if port else "os.environ['PAIOS_HERMES_PORT']") + "\n"
+                  "port=" + port_expr + "\n"
                   "deadline=time.monotonic()+30\nwhile True:\n"
                   " try:\n  r=urllib.request.urlopen('http://127.0.0.1:'+port+" + repr(path) + ",timeout=5)\n"
                   "  assert r.status==200\n  break\n"

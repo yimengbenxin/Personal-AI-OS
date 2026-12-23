@@ -1,3 +1,4 @@
+import {scope, TEST_HANG_TIMEOUT_MS} from './support/harness.ts';
 import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -7,7 +8,9 @@ import { join } from 'node:path';
 import { RawArchive } from '../src/archive.ts';
 import { UnifiedIngress } from '../src/ingress.ts';
 import { PosixStorage } from '../src/storage.ts';
-import { EVENT_SCHEMA, digest, sha256, type ProcessedEvent } from '../src/contracts.ts';
+import { EVENT_SCHEMA, canonical, digest, sha256, type ProcessedEvent } from '../src/contracts.ts';
+import { ActivityJournal } from '../src/activity-journal.ts';
+import { runWorkId } from '../src/work-record.ts';
 import { RunAdmission, nativeSubmission, NativeNotAcceptedError, type AdmissionPolicy, type NativeClient, type NativeRun } from './native-source-fixture.ts';
 
 const policy: AdmissionPolicy = {max_pending_events: 4, max_pending_bytes: 100000, max_event_age_ms: 10000,
@@ -48,7 +51,7 @@ async function fixture(t: test.TestContext, override: Partial<AdmissionPolicy> =
   const admission = (n: NativeClient = native) => {
     const instance = new RunAdmission(storage, n, {...policy, ...override}); instances.push(instance); return instance;
   };
-  t.after(async () => {await Promise.all(instances.map(instance => instance.close())); await fs.rm(path, {recursive: true, force: true});});
+  scope(t).defer(()=>fs.rm(path, {recursive: true, force: true}));scope(t).defer(async()=>{await Promise.all(instances.map(instance => instance.close()));});
   const ingress = new UnifiedIngress(new RawArchive(storage, 10000, () => '2026-10-01T00:00:00.000Z'));
   const d = async (eventId: string, care = false): Promise<ProcessedEvent> => ingress.accept({schema_version: EVENT_SCHEMA,
     event_id: eventId, device_id: 'mac', device_type: 'mac', captured_at: '2026-10-01T00:00:00.000Z',
@@ -82,7 +85,7 @@ test(`frozen owner grant preparation observes ${boundary} before native create`,
     if (space === 'run-attempts' && ++preparations === (boundary === 'retention' ? 2 : 1)) await g.block();
     return saved;
   };
-  t.after(() => g.release());
+  scope(t).defer(() => g.release());
   if (boundary === 'retention') f.native.busy = 1;
   const admitted = await a.admit(d, 'session', 'skill');
   let retentionExpires = 0;
@@ -182,7 +185,7 @@ test(`cancel inside the start() to ${boundary} window settles cancelled without 
     if (boundary === 'attempt-publish' && space === 'run-attempts' && !held) {held = true; const saved = await publish(space, key, bytes); await g.block(); return saved;}
     return publish(space, key, bytes);
   };
-  t.after(() => g.release());
+  scope(t).defer(() => g.release());
   await a.admit(d, 'session', 'skill'); await g.entered;
   const cancelling = a.cancel('owner', 'session', d.processed_event_id);
   // The intent is applied once durable; only then may execute resume toward its send decision.
@@ -208,7 +211,7 @@ test(`cancel while create is in flight: ${outcome} create is ${outcome === 'acce
     if (first) {first = false; await g.block(); if (outcome === 'refused') {f.native.creates++; throw new NativeNotAcceptedError('gateway_draining');}}
     return create(body, key);
   };
-  t.after(() => g.release());
+  scope(t).defer(() => g.release());
   await a.admit(d, 'session', 'skill'); await a.admit(next, 'session', 'skill'); await g.entered;
   const receipt = await a.cancel('owner', 'session', d.processed_event_id);
   assert.deepEqual(receipt, {status: 'cancel_requested', run_id: null, state: 'submitting'});
@@ -329,7 +332,7 @@ test('intent write failure returns an error and leaves the queued D runnable', a
   assert.deepEqual(f.native.inputs, [first.processed_event_id, queued.processed_event_id]);
 });
 
-test('cancel of a retryable D sleeping in native Retry-After backoff wakes it and settles cancelled without another create', {timeout:60000},async t => {
+test('cancel of a retryable D sleeping in native Retry-After backoff wakes it and settles cancelled without another create', {timeout:2 * TEST_HANG_TIMEOUT_MS},async t => {
   t.mock.timers.enable({apis:['Date','setTimeout'],now:Date.now()});
   const f = await fixture(t, {native_retry: {max_attempts: 5, initial_backoff_ms: 2000, max_backoff_ms: 2000}});
   const a = f.admission(); const d = await f.d('backoff'); const next = await f.d('backoff-next'); f.native.busy = 100;
@@ -384,4 +387,40 @@ test('execution context rejects ended turns while receipt ownership and live chi
   const restarted=f.admission();
   await assert.rejects(restarted.hookContext(child,'default',true),{code:'CAPABILITY_HOOK_TURN_ENDED',status:409});
   assert.equal((await restarted.hookContext(child)).entry.record.run_id,run);
+});
+
+test('Step A cancel dual-writes canonical run:<key>, survives cleared legacy dirs, and backfills cold run-cancel-intents', async t => {
+  const f = await fixture(t);
+  const journal = new ActivityJournal({directory: join(f.path, 'activity-journal'), storage: f.storage});
+  scope(t).defer(() => journal.close());
+  const a = f.admission(); a.setWorkRecords(async () => journal.work);
+  const d = await f.d('cancel-wave5'), key = f.key(d.processed_event_id);
+  await a.admit(d, 'session', 'skill');
+  await until(() => a.get('owner', 'session', d.processed_event_id)?.state === 'running');
+  const runId = a.get('owner', 'session', d.processed_event_id)!.run_id!;
+  await a.cancel('owner', 'session', d.processed_event_id);
+  await until(async () => (await a.readOnly('owner', 'session', d.processed_event_id))?.state === 'cancelled');
+  assert.ok((await f.storage.list('run-cancel-intents')).includes(key), 'legacy run-cancel-intents dual-written');
+  const row = journal.work.get('owner', runWorkId(key));
+  assert.equal(typeof row?.cancel_requested_at_ms, 'number');
+  assert.equal(row?.terminal_status, 'cancelled');
+  await a.close();
+  for (const dir of ['admissions', 'run-bindings', 'run-cancel-intents', 'run-terminals'])
+    await fs.rm(join(f.path, dir, key));
+  await f.storage.publish('processed-events', digest({principal_id: 'owner', processed_event_id: d.processed_event_id}), Buffer.from(canonical(d)));
+  const b = f.admission(); b.setWorkRecords(async () => journal.work);
+  const stopped = await b.pendingTreeStops();
+  assert.deepEqual(stopped.map(entry => entry.record.run_id), [runId]);
+  assert.equal((await b.readOnly('owner', 'session', d.processed_event_id))?.cancel_requested_at_ms, row?.cancel_requested_at_ms);
+  // Cold legacy run-cancel-intents read-through backfill onto canonical run:<key>.
+  const legacyD = await f.d('cancel-legacy'), legacyKey = f.key(legacyD.processed_event_id);
+  const legacyOnly = f.admission();
+  await legacyOnly.admit(legacyD, 'session', 'skill');
+  await until(() => legacyOnly.get('owner', 'session', legacyD.processed_event_id)?.state === 'running');
+  await legacyOnly.cancel('owner', 'session', legacyD.processed_event_id);
+  await until(async () => (await legacyOnly.readOnly('owner', 'session', legacyD.processed_event_id))?.state === 'cancelled');
+  await legacyOnly.close();
+  const backfilled = await b.readOnly('owner', 'session', legacyD.processed_event_id);
+  assert.equal(typeof backfilled?.cancel_requested_at_ms, 'number');
+  assert.equal(journal.work.get('owner', runWorkId(legacyKey))?.cancel_requested_at_ms, backfilled?.cancel_requested_at_ms);
 });

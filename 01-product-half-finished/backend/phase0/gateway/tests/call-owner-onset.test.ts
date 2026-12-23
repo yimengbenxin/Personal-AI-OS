@@ -4,6 +4,15 @@ import {createCallTurnManager,type CallSpeakerEvidence} from '../src/call-turn-m
 import {callVad} from '../src/call-vad.ts';
 import type {SpeechTranscript} from '../../../services/personal-aios-integration/src/voiceprint/contracts.ts';
 import {createCallSpeechIdentity} from '../src/call-speech-identity.ts';
+import {
+  CONTINUOUS_LOOKBACK_SAMPLES,
+  CONTINUOUS_NON_OWNER_MIN_MS,
+  MAX_CONTINUOUS_GATE_SAMPLES,
+  createContinuousSpeakerGate,
+  decideContinuousInterrupt,
+  onsetVoice,
+  type ContinuousPcmFrame,
+} from '../src/call-owner-onset.ts';
 
 const settle=async()=>{for(let i=0;i<4;i++)await new Promise<void>(r=>setImmediate(r));};
 const pendingCallTurnManager=(options:Omit<Parameters<typeof createCallTurnManager>[0],'callIdentity'>)=> createCallTurnManager({...options,callIdentity:()=> 'pending'});
@@ -243,4 +252,101 @@ test('Face ID trust alone cannot supply acoustic interruption authority',async()
   const evidence=await helper.identify(new Float32Array(4800),300,abort.signal);
   assert.equal((evidence as {interruptible?:boolean}).interruptible,false);
   abort.abort();
+});
+
+test('decideContinuousInterrupt gates stop phrases and onset to owner-like voices across keyword, end, and verify windows',()=>{
+  const detail=(speech_ms:number,reason:'verify'|'keyword'|'end')=>({
+    samples:new Float32Array(speech_ms*16),asr_samples:new Float32Array(speech_ms*16),speech_ms,reason,
+  });
+  for(const acoustic of [{verdict:'unknown'},{verdict:'guest'},{verdict:'assistant'},{verdict:'owner',interruptible:false},undefined] as const){
+    const voice=onsetVoice(acoustic);
+    for(const reason of ['keyword','end','verify'] as const){
+      for(const text of ['等等','停一下','我想换个话题']){
+        assert.equal(decideContinuousInterrupt({detail:detail(500,reason),voice,text,blocked:false,interrupt_min_speech_ms:300}),undefined,`${JSON.stringify(acoustic)} ${reason} ${text}`);
+      }
+    }
+  }
+  for(const [acoustic,ms] of [[{verdict:'owner'},320],[{verdict:'uncertain'},CONTINUOUS_NON_OWNER_MIN_MS]] as const){
+    const voice=onsetVoice(acoustic);
+    for(const reason of ['keyword','end','verify'] as const){
+      for(const stop of ['停一下','等等']){
+        assert.equal(decideContinuousInterrupt({detail:detail(ms,reason),voice,text:stop,blocked:false,interrupt_min_speech_ms:300}),'explicit_stop',`${acoustic.verdict} ${reason} ${stop}`);
+      }
+    }
+  }
+  assert.equal(decideContinuousInterrupt({detail:detail(320,'verify'),voice:onsetVoice({verdict:'owner'}),text:'我想换个话题',blocked:false,interrupt_min_speech_ms:300}),'owner_onset');
+  assert.equal(decideContinuousInterrupt({detail:detail(500,'verify'),voice:onsetVoice({verdict:'uncertain'}),text:'我想换个话题',blocked:false,interrupt_min_speech_ms:300}),undefined);
+  assert.equal(decideContinuousInterrupt({detail:detail(320,'verify'),voice:onsetVoice({verdict:'owner'}),text:'停一下',blocked:true,interrupt_min_speech_ms:300}),undefined);
+});
+
+test('createContinuousSpeakerGate enforces zero non-zero audio leak and lossless owner lookback replay',()=>{
+  const emitted:ContinuousPcmFrame<string>[]=[];
+  const nonZeroCount=(frames:ContinuousPcmFrame<string>[])=>frames.reduce((sum,f)=>sum+f.pcm.filter(v=>v!==0).length,0);
+  const gate=createContinuousSpeakerGate<string>({emitFrames:frames=>emitted.push(...frames)});
+  assert.equal(CONTINUOUS_LOOKBACK_SAMPLES,2560);
+  assert.equal(MAX_CONTINUOUS_GATE_SAMPLES,32000);
+
+  // Idle lookback emits only silence and trims to the lookback window.
+  for(let i=1;i<=7;i++)gate.pushPcm({pcm:new Int16Array(512).fill(i),archive:`idle-${i}`,microphone_id:'mic-1'});
+  assert.equal(gate.state,'idle');
+  assert.equal(nonZeroCount(emitted),0,'idle never leaks non-zero audio');
+
+  // Utterance 1 (owner): verifying emits only silence, short unknown stays verifying, owner flushes lookback + pending losslessly.
+  gate.onUtteranceStart();
+  assert.equal(gate.state,'verifying');
+  gate.pushPcm({pcm:new Int16Array(512).fill(8),archive:'u1-8',microphone_id:'mic-1'});
+  gate.pushPcm({pcm:new Int16Array(512).fill(9),archive:'u1-9',microphone_id:'mic-1'});
+  assert.equal(nonZeroCount(emitted),0,'verifying never leaks non-zero audio');
+  assert.equal(gate.applyVerdict(onsetVoice({verdict:'unknown'}),320,false),'verifying');
+  assert.equal(gate.applyVerdict(onsetVoice({verdict:'uncertain'}),320,false),'verifying');
+  assert.equal(nonZeroCount(emitted),0);
+  const beforeAdmit=emitted.length;
+  assert.equal(gate.applyVerdict(onsetVoice({verdict:'owner'}),320,false),'admitted');
+  const flushed=emitted.slice(beforeAdmit);
+  assert.deepEqual(flushed.map(f=>[f.pcm[0],f.archive,f.microphone_id]),[
+    [3,'idle-3','mic-1'],[4,'idle-4','mic-1'],[5,'idle-5','mic-1'],[6,'idle-6','mic-1'],[7,'idle-7','mic-1'],
+    [8,'u1-8','mic-1'],[9,'u1-9','mic-1'],
+  ]);
+  gate.pushPcm({pcm:new Int16Array(512).fill(10),archive:'u1-10',microphone_id:'mic-1'});
+  assert.equal(emitted.at(-1)!.pcm[0],10,'admitted passes frames directly');
+  gate.onUtteranceEnd();
+  assert.equal(gate.state,'idle');
+
+  // Utterance 2 (stranger >= 450 ms unknown): zero non-zero audio for the entire utterance, and end clears lookback.
+  const beforeStranger=emitted.length;
+  gate.pushPcm({pcm:new Int16Array(512).fill(21),archive:'s-1'});
+  gate.onUtteranceStart();
+  gate.pushPcm({pcm:new Int16Array(512).fill(22),archive:'s-2'});
+  assert.equal(gate.applyVerdict(onsetVoice({verdict:'unknown'}),320,false),'verifying');
+  assert.equal(gate.applyVerdict(onsetVoice({verdict:'unknown'}),CONTINUOUS_NON_OWNER_MIN_MS,false),'rejected');
+  gate.pushPcm({pcm:new Int16Array(512).fill(23),archive:'s-3'});
+  assert.equal(nonZeroCount(emitted.slice(beforeStranger)),0,'rejected stranger leaks zero non-zero samples');
+  gate.onUtteranceEnd();
+  assert.equal(gate.state,'idle');
+
+  // Utterance 3 (owner uncertain >= 450 ms): no stranger bleed from prior lookback.
+  const beforeRecovery=emitted.length;
+  gate.pushPcm({pcm:new Int16Array(512).fill(31),archive:'r-1'});
+  gate.onUtteranceStart();
+  gate.pushPcm({pcm:new Int16Array(512).fill(32),archive:'r-2'});
+  assert.equal(gate.applyVerdict(onsetVoice({verdict:'uncertain'}),CONTINUOUS_NON_OWNER_MIN_MS,false),'admitted');
+  const recovered=emitted.slice(beforeRecovery).filter(f=>f.pcm.some(v=>v!==0));
+  assert.deepEqual(recovered.map(f=>[f.pcm[0],f.archive]),[[31,'r-1'],[32,'r-2']]);
+  gate.onUtteranceEnd();
+
+  // maxPendingSamples fails closed without leaking audio, and onUtteranceEnd while verifying fails closed.
+  const bounded:ContinuousPcmFrame[]=[];
+  const small=createContinuousSpeakerGate({lookbackSamples:512,maxPendingSamples:1024,emitFrames:frames=>bounded.push(...frames)});
+  small.pushPcm({pcm:new Int16Array(512).fill(41)});
+  small.onUtteranceStart();
+  small.pushPcm({pcm:new Int16Array(512).fill(42)});
+  assert.equal(small.state,'verifying');
+  small.pushPcm({pcm:new Int16Array(512).fill(43)});
+  assert.equal(small.state,'rejected','exceeding maxPendingSamples fails closed');
+  small.onUtteranceEnd();
+  small.pushPcm({pcm:new Int16Array(512).fill(44)});
+  small.onUtteranceStart();
+  small.onUtteranceEnd();
+  assert.equal(small.state,'idle');
+  assert.equal(bounded.reduce((sum,f)=>sum+f.pcm.filter(v=>v!==0).length,0),0);
 });

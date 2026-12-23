@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {promises as fs} from 'node:fs';
@@ -15,7 +16,7 @@ const signal=new AbortController().signal;
 async function fixture(t:test.TestContext,fold=false){
   const directory=await fs.mkdtemp(join(tmpdir(),'derived-delete-')),storage=new PosixStorage(directory),archive=new RawArchive(storage,100000);
   archive.setSessionFolding(fold);
-  t.after(async()=>{await archive.close();await storage.close();await fs.rm(directory,{recursive:true,force:true});});
+  scope(t).defer(()=>fs.rm(directory,{recursive:true,force:true}));scope(t).defer(async()=>{await archive.close();await storage.close();});
   const original=(id:string)=>archive.archive({schema_version:'paios.event.v1',event_id:id,device_id:'watch',device_type:'watch',
     captured_at:'2026-10-18T00:00:00.000Z',source:{channel:'watch_connectivity'},media_type:'audio',mime:'audio/mp4',representation:'uploaded_original',payload:Buffer.from(id)},trusted);
   return {directory,storage,archive,original};
@@ -42,7 +43,7 @@ test('raw delete owns unique PCM and metadata, keeps shared PCM and survives res
   for(const namespace of namespaces)assert.deepEqual(await storage.list(namespace),[kept.ref.split(':')[1]]);
   await assert.rejects(storage.read('objects',sha256(unique)),{code:'ENOENT'});
   assert.deepEqual(Buffer.from(await storage.read('objects',sha256(shared))),shared);
-  const restarted=new RawArchive(storage,100000);t.after(()=>restarted.close());await restarted.recover();
+  const restarted=new RawArchive(storage,100000);scope(t).defer(()=>restarted.close());await restarted.recover();
   assert.equal((await restarted.readDerivation(b,kept.ref)).ref,kept.ref);
   await assert.rejects(restarted.readDerivation(a,removed.ref),/RAW_DELETED/);
 });
@@ -80,7 +81,7 @@ test('restart resumes deletion after derived metadata vanished but object remova
   const remove=storage.removeOriginals.bind(storage);let armed=true;
   storage.removeOriginals=async records=>{for(const record of records){await remove([record]);if(armed&&record.namespace===failure){armed=false;throw new Error('delete crash');}}};
   await assert.rejects(archive.delete(event.raw_ref,'owner'),/delete crash/);storage.removeOriginals=remove;
-  const restarted=new RawArchive(storage,100000);t.after(()=>restarted.close());await restarted.recover();
+  const restarted=new RawArchive(storage,100000);scope(t).defer(()=>restarted.close());await restarted.recover();
   for(const namespace of namespaces)assert.deepEqual(await storage.list(namespace),[]);
   assert.deepEqual(await storage.list('objects'),[]);
   }
@@ -108,7 +109,7 @@ test('folded record inventory survives a crash between session-index and file re
   assert.ok(await storage.readFinal(event.raw_ref));
   await assert.rejects(archive.delete(event.raw_ref,'owner'),/fold cleanup crash/);
   assert.equal(await storage.readFinal(event.raw_ref),null);storage.removeOriginals=remove;
-  const restarted=new RawArchive(storage,100000);t.after(()=>restarted.close());await restarted.recover();
+  const restarted=new RawArchive(storage,100000);scope(t).defer(()=>restarted.close());await restarted.recover();
   await assert.rejects(storage.read(record.namespace,record.key),{code:'ENOENT'});
 });
 
@@ -148,17 +149,17 @@ for(const fold of [false,true])test(`source deletion preserves shared consumer m
   assert.ok(await storage.read('audio-consumer-spans',span));
   await assert.rejects(storage.read(own.namespace,own.key),{code:'ENOENT'});
   assert.deepEqual(await consumer.selected(events[1]!),{consumer:'media',lane:'continuous'});
-  const restarted=new RawArchive(storage,100000);t.after(()=>restarted.close());await restarted.recover();
+  const restarted=new RawArchive(storage,100000);scope(t).defer(()=>restarted.close());await restarted.recover();
   assert.ok(await storage.read('audio-consumer-spans',span));
   await restarted.delete(events[1]!.raw_ref,'owner');
   await assert.rejects(storage.read('audio-consumer-spans',span),{code:'ENOENT'});
 });
 
 for(const cold of [false,true])test(`folded delete preserves decoded slices outside the folded route index (cold=${cold})`,async t=>{
-  const directory=await fs.mkdtemp(join(tmpdir(),'fold-derived-delete-')),dav=cold?await webdav(t,directory):null;
+  const directory=await fs.mkdtemp(join(tmpdir(),'fold-derived-delete-'));scope(t).defer(()=>fs.rm(directory,{recursive:true,force:true}));const dav=cold?await webdav(t,directory):null;
   const root=join(directory,'hot'),storage=new PosixStorage(root,dav?{cold:dav.config}:{}),archive=new RawArchive(storage,100000);
   archive.setSessionFolding(true);
-  t.after(async()=>{await archive.close();await storage.close();await fs.rm(directory,{recursive:true,force:true});});
+  scope(t).defer(async()=>{await archive.close();await storage.close();});
   const shared=Buffer.alloc(320,7),unique=Buffer.alloc(320,8);
   const original=await archive.archive({schema_version:'paios.event.v1',event_id:'kept-compressed',device_id:'watch',device_type:'watch',
     captured_at:'2026-10-18T00:00:00.000Z',source:{channel:'watch_connectivity'},media_type:'audio',mime:'audio/mp4',representation:'uploaded_original',payload:Buffer.from('compressed')},trusted);

@@ -1,3 +1,4 @@
+import {scope as cleanupScope} from './support/harness.ts';
 import {waitForCondition as until} from './native-run-stream-fixture.ts';
 // Opt-in consumer contract against a producer built from this checkout's lock.
 // From the repository root, install the checkout-owned producer and Python environment:
@@ -111,6 +112,7 @@ test('real rebuilt producer satisfies HermesClient create/status/replay/read-onl
   process.stdout.write(gate.stdout); process.stderr.write(gate.stderr);
   assert.equal(gate.status,0,`the tree under test must be the locked producer:\n${gate.stderr}`);
   const parent=await mkdtemp(join(tmpdir(),'paios-producer-live-'));
+  cleanupScope(t).defer(()=>rm(parent,{recursive:true,force:true}));
   const home=join(parent,'hermes-home'); await mkdir(home,{mode:0o700}); const profile=await realpath(home);
   const key='producer-contract-'+sha256(parent).slice(0,24);
   await mkdir(join(home,'plugins'),{mode:0o700});
@@ -118,7 +120,7 @@ test('real rebuilt producer satisfies HermesClient create/status/replay/read-onl
   await symlink(join(repoRoot,'integrations/hermes/yimi_gateway'),join(home,'plugins/yimi_gateway'));
   const internalKey='producer-contract-internal-fixture-key';await writeFile(join(home,'internal.key'),internalKey,{mode:0o600});
   const model=stubModel(internalKey); const modelPort=await listen(model);
-  t.after(()=>{model.closeAllConnections(); model.close();});
+  cleanupScope(t).defer(()=>{model.closeAllConnections(); model.close();});
   const baseUrl=`http://127.0.0.1:${modelPort}/v1`,projectionPath=join(home,'model-projection.json');
   const transport={model:{default:'stub-model',provider:'stub',base_url:baseUrl,key_env:'PAIOS_STUB_MODEL_KEY',
     context_length:65536,request_overrides:{max_tokens:128}},
@@ -161,8 +163,7 @@ test('real rebuilt producer satisfies HermesClient create/status/replay/read-onl
   for(const file of origin.stdout.trim().split('\n'))assert.ok(file.startsWith(dir+'/'),`${file} not imported from ${dir}`);
   const child=spawn(python,[join(repoRoot,'integrations/hermes/personal_aios/run_api.py')],{cwd:dir,env,stdio:['ignore','pipe','pipe']});
   let log=''; child.stdout.on('data',d=>{log+=String(d);process.stdout.write(d);}); child.stderr.on('data',d=>{log+=String(d);process.stderr.write(d);});
-  t.after(async()=>{if(child.exitCode===null){child.kill('SIGINT'); await new Promise(r=>{const k=setTimeout(()=>child.kill('SIGKILL'),10000); child.once('exit',()=>{clearTimeout(k);r(null);});});}assert.equal(child.exitCode,0,'planned native shutdown must finish before deleting its home');});
-  t.after(()=>rm(parent,{recursive:true,force:true}));
+  cleanupScope(t).defer(async()=>{if(child.exitCode===null){child.kill('SIGINT'); await new Promise(r=>{const k=setTimeout(()=>child.kill('SIGKILL'),10000); child.once('exit',()=>{clearTimeout(k);r(null);});});}assert.equal(child.exitCode,0,'planned native shutdown must finish before deleting its home');});
   await until(async()=>{
     if(child.exitCode!==null)throw new Error(`Hermes exited ${child.exitCode}:\n${log}`);
     let response;
@@ -209,7 +210,7 @@ test('real rebuilt producer satisfies HermesClient create/status/replay/read-onl
   const storage=new PosixStorage(join(parent,'central')),ingress=new UnifiedIngress(new RawArchive(storage,16384));
   const admission=new RunAdmission(storage,client,{max_pending_events:4,max_pending_bytes:100000,max_event_age_ms:180000,
     poll_interval_ms:25,native_idempotency_retention_ms:180000,policy_version:'producer-public-profile'});
-  t.after(async()=>{await admission.close();await storage.close();});
+  cleanupScope(t).defer(async()=>{await admission.close();await storage.close();});
   async function restricted(speaker:string,text:string,id:string){
     const d=await ingress.accept({schema_version:EVENT_SCHEMA,event_id:id,device_id:'glasses',device_type:'glasses',
       captured_at:new Date().toISOString(),source:{channel:'fixture'},media_type:'app_event',mime:'application/json',

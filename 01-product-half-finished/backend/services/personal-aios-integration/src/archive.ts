@@ -54,7 +54,8 @@ export type StreamArchiveRecord = VerifiedStreamRecord & {kind:'stream';event:Bo
 export type ArchiveRecord = OriginalArchiveRecord | StreamArchiveRecord;
 export type ArchiveReadOptions=StreamReadOptions&{read_purpose?:'user'|'system'};
 export type CallAudio={raw_ref:string;archive_revision:string;start_ms:number;end_ms:number;microphone_id?:string};
-export async function callAudioSource(storage:StoragePort,d:ProcessedEvent):Promise<{audio:CallAudio;processed_event_id:string}|undefined> {
+export type CallHandoffLookup=(principalId:string,eventId:string)=>Promise<{processed_event_id:string;handoff_processed_event_id?:string}|undefined>;
+export async function callAudioSource(storage:StoragePort,d:ProcessedEvent,handoffLookup?:CallHandoffLookup):Promise<{audio:CallAudio;processed_event_id:string}|undefined> {
   const app=d.content.app_event as {kind?:string;phase?:string;handoff_event_id?:string}|undefined;
   if(app?.kind!=='voice_turn')return;
   const read=async(id:string):Promise<(CallAudio&{call_turn:true})|undefined>=>{
@@ -64,9 +65,11 @@ export async function callAudioSource(storage:StoragePort,d:ProcessedEvent):Prom
   let source=d.processed_event_id,saved=await read(source);
   const event_id=app.phase==='handoff'?d.event_id:app.phase==='complete'?app.handoff_event_id:undefined;
   if(!saved&&event_id){
-    let link:{processed_event_id:string;handoff_processed_event_id?:string};
-    try{link=JSON.parse(Buffer.from(await storage.read('call-handoff-completions',digest({principal_id:d.principal_id,event_id}))).toString());}
-    catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return;throw error;}
+    let link:{processed_event_id:string;handoff_processed_event_id?:string}|undefined;
+    if(handoffLookup)link=await handoffLookup(d.principal_id,event_id);
+    else try{link=JSON.parse(Buffer.from(await storage.read('call-handoff-completions',digest({principal_id:d.principal_id,event_id}))).toString());}
+      catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return;throw error;}
+    if(!link)return;
     const other=app.phase==='handoff'&&link.handoff_processed_event_id===d.processed_event_id?link.processed_event_id:
       app.phase==='complete'&&link.processed_event_id===d.processed_event_id?link.handoff_processed_event_id:undefined;
     if(other){source=other;saved=await read(other);}
@@ -117,7 +120,8 @@ export class RawArchive implements OriginalArchive {
   private readonly tierProgress={hot_bytes:0,cold_bytes:0,evicted_records:0,evicted_bytes:0};
   private evictionAfter='';
   private reclaimAfter='';
-  private evictionPack:string|undefined;
+  private evictionPacks:string[]=[];
+  private enqueueEvictionPack(pack:string){if(!this.evictionPacks.includes(pack))this.evictionPacks.push(pack);}
   private foldWork:Promise<void>|undefined;
   private foldResume:(()=>void)|undefined;
   private foldPaused=Promise.withResolvers<void>();
@@ -129,7 +133,9 @@ export class RawArchive implements OriginalArchive {
     active_raw_ref:null as string|null,last_error:null as string|null,observed_at:null as string|null};
   private removal:((principal:string,processed:readonly string[],rawRefs:readonly string[])=>void|Promise<void>)|undefined;
   private originalDescendants:((principal:string,rawRefs:readonly string[])=>Promise<readonly string[]>)|undefined;
+  private handoffLookup:CallHandoffLookup|undefined;
   setOriginalDescendants(resolve:NonNullable<RawArchive['originalDescendants']>){this.originalDescendants=resolve;}
+  setHandoffLookup(resolve:CallHandoffLookup):void {this.handoffLookup=resolve;}
   get originalBudget(){return this.maxEventBytes;}
   async setRemoval(owner:(principal:string,processed:readonly string[],rawRefs:readonly string[])=>void|Promise<void>):Promise<void> {
     this.removal=owner;
@@ -155,14 +161,14 @@ export class RawArchive implements OriginalArchive {
       const derived=Array.isArray(observations)&&observations.some(o=>o!==null&&typeof o==='object'&&!Array.isArray(o)&&
         o.observation_kind==='sourced_speech'&&o.evidence!==null&&typeof o.evidence==='object'&&!Array.isArray(o.evidence)&&
         typeof o.evidence.raw_ref==='string'&&targets.has(o.evidence.raw_ref));
-      const source=d.principal_id===principal?await callAudioSource(this.storage,d):undefined;
+      const source=d.principal_id===principal?await callAudioSource(this.storage,d,this.handoffLookup):undefined;
       const callAudio=source!==undefined&&targets.has(source.audio.raw_ref);
       if(d.principal_id===principal&&(targets.has(d.raw_ref)||derived||callAudio))processed.push(d.processed_event_id);
     }
     await this.removal(principal,processed,[...targets]);
   }
   async callTurnAudio(d:ProcessedEvent):Promise<CallAudio|undefined> {
-    const source=await callAudioSource(this.storage,d);if(source)await requireRawAvailable(this.storage,source.audio.raw_ref);return source?.audio;
+    const source=await callAudioSource(this.storage,d,this.handoffLookup);if(source)await requireRawAvailable(this.storage,source.audio.raw_ref);return source?.audio;
   }
   private readonly systemReads=new AsyncLocalStorage<true>();
   /** Normal use of a session's archive. Folding, tiering, evidence verification, deletion and backup reads do not count. */
@@ -641,11 +647,13 @@ export class RawArchive implements OriginalArchive {
       const disk=this.storage as PosixStorage;
       while(!await disk.advanceTierIngress(64)){gate();await new Promise<void>(resolve=>setImmediate(resolve));}
       this.tierSignals=disk.tierSignals();
+      let evictedSignal=`${this.tierSignals.read}:${this.tierSignals.ingress}:${this.tierSignals.producer}`;
+      const drainEvictions=async()=>{while(evictAt!==undefined&&this.evictionPacks.length&&!yielded())await this.evictCold(evictAt,false,0,yielded,gate);};
       const inventoryDeadline=Math.min(deadline,performance.now()+Math.min(1000,(upload.budget_ms??5000)*0.05));
       for(let pages=0;pages<16;pages++){gate();const result=await disk.advanceTierInventory(this.tierBefore,64);
         if(result.agesCurrent||performance.now()>=inventoryDeadline)break;await new Promise<void>(resolve=>setImmediate(resolve));}
       await this.refreshTierBacklog();
-      if(evictAt!==undefined&&this.evictionPack)await this.evictCold(evictAt,false,0,yielded,gate);
+      await drainEvictions();
       // 3072 items keep the existing 1-MiB decoded header contract. No new pack format or index migration.
       // Pending bytes survive realtime yields; after restart, verified locations are the resume authority.
       while(!finished&&!yielded()){
@@ -661,9 +669,14 @@ export class RawArchive implements OriginalArchive {
             const location=(await cold?.locations([record]))?.[0];
             if(location){
               // Hot discovery, not the size of cold history, determines the age-to-eviction delay.
+              const s=disk.tierSignals(),signal=`${s.read}:${s.ingress}:${s.producer}`;
+              if(signal!==evictedSignal){evictedPacks.clear();evictedSignal=signal;}
               if(evictAt!==undefined&&!evictedPacks.has(location.pack))try{
                 if(await this.lastUse(record,record.modified)<evictAt-this.hotDays*86400000){
-                  evictedPacks.add(location.pack);this.evictionPack??=location.pack;await this.evictCold(evictAt,false,0,yielded,gate);
+                  this.enqueueEvictionPack(location.pack);
+                  await drainEvictions();
+                  if(this.evictionPacks.length)break;
+                  evictedPacks.add(location.pack);
                 }
               }catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
               this.tierNext=undefined;continue;
@@ -722,9 +735,9 @@ export class RawArchive implements OriginalArchive {
           const eligibleSize=batch.reduce((n,record)=>n+record.bytes.length,0);
           segments++;hot_bytes+=eligibleSize;cold_bytes+=receipt.bytes;
           this.tierProgress.hot_bytes+=eligibleSize;this.tierProgress.cold_bytes+=receipt.bytes;this.tierPending=eligible.slice(batch.length);
-          this.evictionPack??=receipt.pack;
-          if(evictAt!==undefined)await this.evictCold(evictAt,false,0,yielded,gate);}}
-        if(this.tierPage&&!this.tierPending.length){const outcomes=await this.tierWorkOutcomes(this.tierPage.page,referenceNow,gate);
+          this.enqueueEvictionPack(receipt.pack);
+          await drainEvictions();}}
+        if(this.tierPage&&!this.tierPending.length&&(evictAt===undefined||!this.evictionPacks.length)){const outcomes=await this.tierWorkOutcomes(this.tierPage.page,referenceNow,gate);
           await (this.storage as PosixStorage).commitTierWorkPage(this.tierPage.page,outcomes,this.tierPage.next);this.tierPage=undefined;this.tierSettle=undefined;}
       }
       return {segments,hot_bytes,cold_bytes};
@@ -743,7 +756,7 @@ export class RawArchive implements OriginalArchive {
     const before=now-this.hotDays*86400000;let freed=0;
     const modifiedAt=async(record:{namespace:string;key:string})=>record.namespace==='session-finals'?
       (await disk.tierHotFileStat(record.namespace,record.key)).modified:disk.modifiedAt(record.namespace,record.key);
-    const preferred=this.evictionPack;
+    const preferred=this.evictionPacks[0];
     const after=emergency?this.reclaimAfter:this.evictionAfter;
     let packs=preferred?[{key:preferred}]:await cold.packs(true,after,8);
     if(!preferred&&packs.length===0&&after){if(emergency)this.reclaimAfter='';else this.evictionAfter='';packs=await cold.packs(true,'',8);}
@@ -762,7 +775,7 @@ export class RawArchive implements OriginalArchive {
           check(selection.length===1,'COLD_LOCATION_INVALID',500);
           const result=await cold.advanceMultipartVerification(selection[0]!.namespace,selection[0]!.key,gate);
           check(result,'COLD_LOCATION_INVALID',500);
-          if(!result.complete){this.evictionPack=pack.key;return freed;}
+          if(!result.complete){if(preferred!==pack.key){const i=this.evictionPacks.indexOf(pack.key);if(i>=0)this.evictionPacks.splice(i,1);this.evictionPacks.unshift(pack.key);}return freed;}
           check(result.location,'COLD_LOCATION_INVALID',500);verified=[result.location];
         }else verified=await cold.verifiedRecords(selection,gate);}
       catch(error){if(error instanceof TierUploadDeferred)throw error;this.notify('L5_COLD_VERIFICATION_FAILED');throw new AggregateError([error],'L5_COLD_VERIFICATION_FAILED');}
@@ -824,9 +837,9 @@ export class RawArchive implements OriginalArchive {
         if(!proceed){if(multipart)await cold.finishMultipartVerification(pack.key);return freed;}
       }
       if(multipart)await cold.finishMultipartVerification(pack.key);
-      if(preferred)this.evictionPack=undefined;else if(emergency)this.reclaimAfter=pack.key;else this.evictionAfter=pack.key;
+      if(preferred){const i=this.evictionPacks.indexOf(preferred);if(i>=0)this.evictionPacks.splice(i,1);}else if(emergency)this.reclaimAfter=pack.key;else this.evictionAfter=pack.key;
     }
-    if(emergency&&preferred&&!this.evictionPack&&!await disk.reserveFits(pendingBytes))
+    if(emergency&&preferred&&!this.evictionPacks.includes(preferred)&&!await disk.reserveFits(pendingBytes))
       freed+=await this.evictCold(now,true,pendingBytes,yieldWork,gate);
     return freed;
   }
@@ -1256,8 +1269,8 @@ export class RawArchive implements OriginalArchive {
     }}return {packs:receipt.dependency_packs.length,objects};});
   })));}
   async uploadBackup(name:string,bytes:Uint8Array){check(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$/u.test(name),'BACKUP_NAME_INVALID');
-    const cold=(this.storage as PosixStorage).cold;check(cold,'COLD_STORAGE_NOT_CONFIGURED',503);
-    const receipt=await cold.upload(`backups/${name}`,bytes);return {name,size:receipt.size,sha256:receipt.hash};}
+    return this.exclusively(async()=>{const cold=(this.storage as PosixStorage).cold;check(cold,'COLD_STORAGE_NOT_CONFIGURED',503);
+      const receipt=await cold.upload(`backups/${name}`,bytes);return {name,size:receipt.size,sha256:receipt.hash};});}
   async downloadBackup(name:string){check(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$/u.test(name),'BACKUP_NAME_INVALID');
     const cold=(this.storage as PosixStorage).cold;check(cold,'COLD_STORAGE_NOT_CONFIGURED',503);return cold.download(`backups/${name}`);}
   async deriveMedia(original:ArchivedEvent,port:DemuxPort,signal:AbortSignal):Promise<VerifiedDerivedRecord> {

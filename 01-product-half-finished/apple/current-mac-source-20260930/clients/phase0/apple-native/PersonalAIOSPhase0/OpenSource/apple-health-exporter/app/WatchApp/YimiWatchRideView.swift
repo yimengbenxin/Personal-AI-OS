@@ -43,7 +43,13 @@ struct YimiWatchRideView: View {
                 let heartRate = WatchCyclingMetricMapper.fresh(metric?.heartRateBPM, at: metric?.heartRateSampleAt, observedAt: now)
                 if presentation.update(heartRate: heartRate, phoneReachable: phoneReachable, now: now) { alertHaptic() }
             }
-            .confirmationDialog("要保存这次骑行吗？", isPresented: Binding(get: { workout.awaitingSaveDecision }, set: { _ in }), titleVisibility: .visible) {
+            .confirmationDialog("要保存这次骑行吗？", isPresented: Binding(get: { workout.awaitingSaveDecision }, set: { presented in
+                if !presented && workout.awaitingSaveDecision {
+                    Task { @MainActor in
+                        if workout.awaitingSaveDecision { workout.decideSave(true) }
+                    }
+                }
+            }), titleVisibility: .visible) {
                 Button("保存") { workout.decideSave(true) }
                 Button("不保存", role: .destructive) { workout.decideSave(false) }
             }

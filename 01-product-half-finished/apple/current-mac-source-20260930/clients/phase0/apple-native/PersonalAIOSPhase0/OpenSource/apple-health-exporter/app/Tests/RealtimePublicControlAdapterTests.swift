@@ -300,10 +300,13 @@ final class RealtimePublicControlAdapterTests: XCTestCase {
         let provider = makeProvider(
             bodies: bodies,
             credentials: credentials,
-            e2eeNow: { Self.e2eeVectorNow }
+            e2eeNow: { Self.e2eeVectorNow },
+            buildCommit: String(repeating: "a", count: 40)
         )
 
         RealtimeURLProtocolSpy.handler = { [self] request in
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Client-Commit"),
+                request.url?.path == "/v1/realtime/bootstrap" ? String(repeating: "a", count: 40) : nil)
             switch request.url?.path {
             case "/v1/realtime/bootstrap":
                 return response(
@@ -411,6 +414,18 @@ final class RealtimePublicControlAdapterTests: XCTestCase {
                 observation.body,
                 bodyByPath[observation.path]
             )
+        }
+    }
+
+    func testBootstrapOmitsMissingOrInvalidBuildCommit() async throws {
+        for commit in ["", "invalid", String(repeating: "A", count: 40), String(repeating: "a", count: 40) + "\n"] {
+            RealtimeURLProtocolSpy.reset()
+            RealtimeURLProtocolSpy.handler = { [self] request in
+                XCTAssertNil(request.value(forHTTPHeaderField: "X-Client-Commit"))
+                return response(for: request, body: fixture("bootstrap-response.valid.json"))
+            }
+            _ = try await makeProvider(bodies: [.bootstrap: fixture("bootstrap-request.valid.json")], buildCommit: commit)
+                .bootstrap(for: AssistantStartIntent(userInitiated: true))
         }
     }
 
@@ -2952,6 +2967,7 @@ final class RealtimePublicControlAdapterTests: XCTestCase {
         bootstrapRecoveryWindow: Duration = .zero,
         originProbeNow: @escaping @Sendable () -> Date = { Date() },
         e2eeNow: @escaping @Sendable () -> Date = { Date() },
+        buildCommit: String = "",
         contextObserver: (@Sendable (
             RealtimeCanonicalRequestContext
         ) async -> Void)? = nil,
@@ -2975,6 +2991,7 @@ final class RealtimePublicControlAdapterTests: XCTestCase {
             credentialStore: credentials,
             canonicalBodyProvider: canonicalBodyProvider,
             session: session,
+            buildCommit: buildCommit,
             bootstrapRecoveryWindow: bootstrapRecoveryWindow,
             originProbeNow: originProbeNow,
             pendingStopDatabase: pendingStopDatabase,
@@ -4398,8 +4415,64 @@ extension RealtimePublicControlAdapterTests {
         XCTAssertEqual(identity.snapshot(), authenticated)
         identity.invalidate()
         XCTAssertNil(identity.snapshot().identity)
+        XCTAssertNil(identity.snapshot().deviceID)
+        XCTAssertNil(identity.ownerAndDevice())
         XCTAssertEqual(identity.snapshot().generation, authenticated.generation + 1)
         XCTAssertNotEqual(identity.snapshot(), authenticated)
+    }
+
+    func testPairingSessionIdentityExposesOwnerAndDeviceWithoutKeychain() throws {
+        let identity = RealtimePairingSessionIdentity()
+        XCTAssertNil(identity.ownerAndDevice())
+        let pairing = try RealtimeDevicePairing.decode(pairingData())
+        identity.authenticate(pairing)
+        let pair = try XCTUnwrap(identity.ownerAndDevice())
+        XCTAssertEqual(pair.identity, CentralOwnerDataIdentity.pairing(pairing))
+        XCTAssertEqual(pair.deviceID, pairing.deviceID)
+        XCTAssertEqual(identity.snapshot().deviceID, pairing.deviceID)
+        identity.invalidate()
+        XCTAssertNil(identity.ownerAndDevice())
+    }
+
+    func testRestorePendingStopTreatsLockScreenCredentialErrorsAsTransient() async throws {
+        let origin = "https://api.example:9443"
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("lock-restore-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let database = try AssistantLocalOperationDatabase(url: root.appendingPathComponent("pending.sqlite"))
+        let bodies: [RealtimePublicControlOperation: Data] = [.bootstrap: fixture("bootstrap-request.valid.json")]
+        RealtimeURLProtocolSpy.handler = { _ in throw URLError(.networkConnectionLost) }
+        do {
+            _ = try await makeProvider(bodies: bodies, endpoint: origin, pendingStopDatabase: database)
+                .bootstrap(for: AssistantStartIntent(userInitiated: true))
+            XCTFail("Expected lost bootstrap response")
+        } catch {}
+        let preserved = try XCTUnwrap(database.pendingStopReplay(kind: "bootstrap"))
+
+        final class FailingCredentialStore: CredentialStoring, @unchecked Sendable {
+            let error: Error
+            init(_ error: Error) { self.error = error }
+            func apiToken() throws -> String? { throw error }
+            func apiToken(for origin: String) throws -> String? { throw error }
+            func setAPIToken(_ token: String) throws { throw error }
+            func deviceID() throws -> UUID { UUID() }
+        }
+        let transientErrors: [Error] = [
+            RealtimePublicControlAdapterError.missingBearerCredential,
+            RealtimePublicControlAdapterError.invalidPublicOrigin,
+            RealtimePublicControlAdapterError.staleBinding,
+            RealtimeDevicePairingError.unavailable
+        ]
+        for error in transientErrors {
+            let restored = try await makeProvider(
+                bodies: bodies,
+                credentials: FailingCredentialStore(error),
+                endpoint: origin,
+                pendingStopDatabase: database
+            ).restorePendingStop()
+            XCTAssertNil(restored)
+            XCTAssertEqual(try database.pendingStopReplay(kind: "bootstrap")?.payload, preserved.payload)
+        }
     }
 
     private func credentialFormalWatchReceipt() throws -> [String: Any] {

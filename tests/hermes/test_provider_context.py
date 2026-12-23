@@ -682,7 +682,7 @@ def phone_source_execution(seam, monkeypatch, native_runtime):
     monkeypatch.setitem(sys.modules, seam.module.__name__ + '.cron', SimpleNamespace(register=lambda *args: None))
     from integrations.hermes.personal_aios import effects
     monkeypatch.setitem(sys.modules, seam.module.__name__ + '.effects', SimpleNamespace(
-        check_effect=lambda *args: None, register=lambda *args: None,
+        revoke_effect=lambda *args: None, register=lambda *args: None,
         http_error_result=effects.http_error_result, http_error_block=effects.http_error_block,
         register_execution_gate=effects.register_execution_gate))
     monkeypatch.setattr(seam.module, 'PersonalAIOSProvider', lambda: seam.provider)

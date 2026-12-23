@@ -16,7 +16,7 @@ export async function serveFake(root: URL) {
   const revisions = new Map<string, number>();
   const server = new Server({name: 'yimi-ts-fixture', version: '1'}, {capabilities: {tools: {}}});
   const schemas = enabledToolSchemas({memory: true, actions: true, ambient: true, visual: true, voiceprint: true,
-    health: true, contacts: true, places: true, movement: true, desktop_queue: true, model_settings: true});
+    health: true, contacts: true, reminders: true, scheduled_tasks: true, places: true, movement: true, desktop_queue: true, model_settings: true, sky_harness: true});
   server.setRequestHandler(ListToolsRequestSchema, async () => ({tools: schemas.filter(tool => manifest.tools[tool.name])
     .map(({name, description, parameters}) => ({name, description, inputSchema: parameters}))}));
   server.setRequestHandler(CallToolRequestSchema, async call => {

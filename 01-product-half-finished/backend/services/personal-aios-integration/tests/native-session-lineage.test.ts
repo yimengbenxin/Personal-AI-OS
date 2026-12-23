@@ -1,3 +1,4 @@
+import {TEST_HANG_TIMEOUT_MS} from './support/harness.ts';
 import {waitForCondition as eventually} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -63,7 +64,7 @@ function assertIdentityError(error:unknown,invalidPrimitive:boolean) {
   return true;
 }
 
-test('real native GET proof reaches existing Admission and OUT with one unchanged D/run',{timeout:60000},async t=>{
+test('real native GET proof reaches existing Admission and OUT with one unchanged D/run',{timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
   assert.notEqual(nativeProof.session_id,scope);
   const f=await setup(t,nativeProof,true);
   await eventually(()=>!!f.admission.find(nativeProof.run_id,scope));

@@ -509,7 +509,7 @@ class BatchActions(unittest.IsolatedAsyncioTestCase):
                     return {'success': False, 'answer': result.output}
                 with patch.object(server, '_errand_task', side_effect=work):
                     response = await server.phone_task(goal, app='千问', principal_id='owner', job_id=jid,
-                        effect={'kind': 'external', 'task_type': 'purchase_errand', 'requested': True})
+                        task_type='purchase_errand')
                     self.assertEqual(response['status'], 'started')
                     with self.assertRaises(ProcessDied):
                         await server._jobs[jid]['task']
@@ -524,9 +524,9 @@ class BatchActions(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((report['completed'], report['stopped_at'], report['phase']), (7, 8, 'input'))
                 with patch.object(server, '_start') as start:
                     replay = await server.phone_task(goal, app='千问', principal_id='owner', job_id=jid,
-                        repeat=True, effect={'kind': 'external', 'task_type': 'purchase_errand', 'requested': True})
+                        repeat=True, task_type='purchase_errand')
                     uncertain = await server.phone_task(goal, app='千问', principal_id='owner', repeat=True,
-                        effect={'kind': 'external', 'task_type': 'purchase_errand', 'requested': True})
+                        task_type='purchase_errand')
                 self.assertEqual(replay['status'], 'duplicate')
                 self.assertEqual(uncertain['status'], 'reconciliation_required')
                 start.assert_not_called()

@@ -4,12 +4,50 @@ import {dirname,join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {getLoadablePath} from 'sqlite-vec';
 import {canonical,check,ContractError,digest,type ArchivedEvent} from '../contracts.ts';
+import type {PlatformOperation} from '../platform-operation.ts';
 import type {RawArchive} from '../memory/archive-entry.ts';
 import {openOwnerDatabase,inTransaction} from '../memory/owner-db-entry.ts';
 import {hasTerminalCapability,type RegisteredDevice} from '../source-authority.ts';
 import type {VoiceprintRegistry} from '../voiceprint/registry.ts';
 import {prepareVisualImage,VISUAL_IMAGE_BYTES,type FaceEngine} from './image.ts';
 import {VisualEmbeddingSpaces,type EmbeddingSpace,type EmbeddingProvider,type EmbeddingCandidate} from './embedding-spaces.ts';
+
+export function operations({visual, capturePolicies, trashMany, captureTarget}: {
+  visual: VisualMemory | undefined;
+  capturePolicies: CameraCapturePolicies;
+  trashMany: RawArchive['trashMany'];
+  captureTarget: (principal_id: string) => Promise<{source: RegisteredDevice; push(policy: CameraCapturePolicy): Promise<void>} | null>;
+}): PlatformOperation[] {
+  return [{
+    id: 'platform:visual_capture_policy',
+    invalid_code: 'CAMERA_CAPTURE_POLICY_INVALID',
+    owner_request: args => args.enabled === true || args.private_paused === false,
+    gesture_denied: args => Object.keys(args).length > 0,
+    async run(args, {principal_id}) {
+      const target = await captureTarget(principal_id);
+      check(target, 'TERMINAL_NOT_CONNECTED', 409);
+      const change = Object.keys(args).length;
+      const policy = change ? await capturePolicies.set(target.source, args as Partial<CameraCapturePolicy>) :
+        await capturePolicies.policyForConnect(target.source);
+      if (change) await target.push(policy);
+      return {...policy, camera_statuses: capturePolicies.statusesFor(principal_id)};
+    }
+  }, {
+    id: 'platform:visual_delete',
+    invalid_code: 'VISUAL_DELETE_ARGUMENT_INVALID',
+    owner_request: () => true,
+    owner_request_before_validation: true,
+    gesture_denied: () => true,
+    async run(args, {principal_id}) {
+      if (args.raw_refs !== undefined) {
+        check(args.from === undefined && args.until === undefined, 'VISUAL_DELETE_SCOPE_CONFLICT');
+        return trashMany(args.raw_refs as string[], principal_id);
+      }
+      check(visual, 'VISUAL_NOT_CONFIGURED', 503);
+      return visual.deleteRange(principal_id, args);
+    }
+  }];
+}
 
 export const VISUAL_INGEST_LIMITS=Object.freeze({active_jobs:1,image_bytes:VISUAL_IMAGE_BYTES});
 
@@ -204,8 +242,10 @@ export class VisualMemory {
         fenced.throwIfAborted();
         return {archived,signal:fenced};
       }catch(error){
-        if(fenced.aborted&&fenced.reason instanceof ContractError&&fenced.reason.code==='VISUAL_DELETED')
-          [capture.trash_ref]=(await this.rawArchive!.trashMany([archived.raw_ref],principal)).trash_refs;
+        if(fenced.aborted&&fenced.reason instanceof ContractError&&fenced.reason.code==='VISUAL_DELETED'){
+          const [ref]=(await this.rawArchive!.trashMany([archived.raw_ref],principal)).trash_refs;
+          if(ref!==undefined)capture.trash_ref=ref;
+        }
         throw error;
       }
     })().finally(()=>this.captures.delete(capture));capture.pending=pending;return pending;

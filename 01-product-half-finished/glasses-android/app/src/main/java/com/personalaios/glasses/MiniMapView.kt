@@ -114,6 +114,7 @@ class MiniMapView(context: Context) : View(context) {
         canvas.restore()
     }
     private fun drawOverview(canvas: Canvas, s: MiniMapState, map: HudTextRect) {
+        if (s.route.isEmpty()) return
         canvas.save(); canvas.scale(width/640f, height/480f)
         val top = RectF(40f, 30f, 600f, 86f)
         fill(Color.rgb(16, 23, 38)); canvas.drawRoundRect(top, 14f, 14f, paint)

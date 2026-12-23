@@ -106,18 +106,11 @@ class WorkshopHandler(NativeHandler):
         self.wfile.write(payload)
 
 
-cert, private = HOME / 'fixture-ca.pem', HOME / 'fixture-tls.pem'
-subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
-    '-keyout', str(private), '-out', str(cert), '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1'],
-    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 (HOME / 'workshop-token').write_text('synthetic-workshop-token')
 builder = ThreadingHTTPServer(('127.0.0.1', 0), WorkshopHandler)
-tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-tls.load_cert_chain(cert, private)
-builder.socket = tls.wrap_socket(builder.socket, server_side=True)
 threading.Thread(target=builder.serve_forever, daemon=True).start()
-service = {**request['config'], 'builder_url': 'https://127.0.0.1:' + str(builder.server_port),
-    'builder_ca_file': str(cert), 'builder_token_file': str(HOME / 'workshop-token')}
+service = {**request['config'], 'builder_url': 'http://127.0.0.1:' + str(builder.server_port),
+    'builder_token_file': str(HOME / 'workshop-token')}
 families = request['families']
 servers, skills, tools = load_packages(ROOT, {'capability_packages': {'enabled': families, 'gateway': families}}, HOME,
     staging=True, environ={'PAIOS_INTEGRATION_PORT': request['integration_port']})
@@ -195,7 +188,8 @@ def send_result(value):
     print('N13:' + json.dumps(value, ensure_ascii=False), flush=True)
 
 
-send_result({'ready': True, 'native_port': native.server_port, 'native_token': key})
+os.environ.update(PAIOS_BUILDER_URL=service['builder_url'], PAIOS_BUILDER_TOKEN_FILE=service['builder_token_file'])
+send_result({'ready': True, 'builder_url': service['builder_url'], 'native_port': native.server_port, 'native_token': key})
 try:
     for line in sys.stdin:
         turn = json.loads(line)

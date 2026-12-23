@@ -18,6 +18,9 @@ import release_identity as identity
 def observed(tmp_path, monkeypatch):
     current = tmp_path / 'release'
     (current / '.release').mkdir(parents=True)
+    (current / 'deploy/cloud').mkdir(parents=True)
+    (current / 'deploy/cloud/release-contract.json').write_text(json.dumps({'service_roles': json.loads(
+        (Path(__file__).resolve().parents[2] / 'deploy/cloud/release-contract.json').read_text())['service_roles']}))
     (current / '.release/source.json').write_text('{"commit": "commit"}')
     (current / '.release/snapshot.json').write_text(json.dumps({'as_of': '2026-10-24T03:00:00Z'}))
     cloud = tmp_path / 'cloud.json'

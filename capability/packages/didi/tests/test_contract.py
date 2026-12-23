@@ -65,7 +65,7 @@ class Contract(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True):
             result = server.query('taxi_estimate', {})
         self.assertEqual(result['status']['reason_code'], 'CREDENTIAL_NOT_CONFIGURED')
-        with tempfile.TemporaryDirectory(dir=self.package / 'tests') as folder:
+        with tempfile.TemporaryDirectory() as folder:
             token = Path(folder) / 'fixture'
             token.write_text('synthetic')
             with patch.dict(os.environ, {'DIDI_MCP_KEY':str(token)}, clear=True), patch.object(server, 'remote') as remote:
@@ -109,7 +109,7 @@ class Contract(unittest.TestCase):
                 body = {'content':[{'type':'text','text':'官方响应'}], 'structuredContent':data}
             return httpx.Response(200, json={'jsonrpc':'2.0','id':message['id'],'result':body})
         client_class = httpx.AsyncClient
-        with tempfile.TemporaryDirectory(dir=self.package / 'tests') as folder:
+        with tempfile.TemporaryDirectory() as folder:
             token = Path(folder) / 'fixture'
             token.write_text('synthetic&value')
             with patch.dict(os.environ, {'DIDI_MCP_KEY':str(token)}, clear=True), \
@@ -156,7 +156,7 @@ class Contract(unittest.TestCase):
         def fail(request):
             raise httpx.ConnectError('transport failed: ' + str(request.url), request=request)
         try:
-            with tempfile.TemporaryDirectory(dir=self.package / 'tests') as folder:
+            with tempfile.TemporaryDirectory() as folder:
                 token = Path(folder) / 'fixture'
                 token.write_text('synthetic-private')
                 with patch.dict(os.environ, {'DIDI_MCP_KEY':str(token)}, clear=True), \

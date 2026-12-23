@@ -32,12 +32,11 @@ class Progress(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.dir.cleanup)
         self.addCleanup(server._jobs.clear)
 
-    async def test_phone_tool_contract_requires_typed_effect(self):
+    async def test_phone_tool_contract_requires_task_type(self):
         schema = next(tool.inputSchema for tool in await server.mcp.list_tools() if tool.name == "phone_task")
-        self.assertIn("effect", schema["required"])
-        self.assertEqual(schema["properties"]["effect"]["type"], "object")
-        rejected = await server.phone_task("读取首页", principal_id="owner", effect=None)
-        self.assertEqual(rejected["error_code"], "EFFECT_CLASSIFICATION_REQUIRED")
+        self.assertIn("task_type", schema["required"])
+        self.assertEqual(schema["properties"]["task_type"]["type"], "string")
+        self.assertNotIn("effect", schema["properties"])
 
     def marker(self, job_id):
         return json.loads((self.spool / f"{job_id}.running.json").read_text())
@@ -46,7 +45,7 @@ class Progress(unittest.IsolatedAsyncioTestCase):
         patch = mock.patch.object(server, "_errand_task", fake)  # the job task runs after phone_task returns
         patch.start()
         self.addCleanup(patch.stop)
-        res = await server.phone_task("在千问里点一杯香柠养乐多\n第二行", app="千问", **kw, principal_id=kw.pop("principal_id", "owner"), effect={"kind": "external", "task_type": "purchase_errand", "requested": True})
+        res = await server.phone_task("在千问里点一杯香柠养乐多\n第二行", app="千问", **kw, principal_id=kw.pop("principal_id", "owner"), task_type="purchase_errand")
         return res["job_id"]
 
     async def test_principal_survives_creation_progress_and_completion(self):
@@ -55,8 +54,8 @@ class Progress(unittest.IsolatedAsyncioTestCase):
             await gate.wait()
             return {"success": True, "answer": "owned result"}
         with mock.patch.object(server, "_errand_task", fake):
-            a = await server.phone_task("same private task", app="千问", principal_id="owner-a", effect={"kind": "external", "task_type": "purchase_errand", "requested": True})
-            b = await server.phone_task("same private task", app="千问", principal_id="owner-b", effect={"kind": "external", "task_type": "purchase_errand", "requested": True})
+            a = await server.phone_task("same private task", app="千问", principal_id="owner-a", task_type="purchase_errand")
+            b = await server.phone_task("same private task", app="千问", principal_id="owner-b", task_type="purchase_errand")
             self.assertNotEqual(a["job_id"], b["job_id"], "dedup is principal scoped")
             for job, owner in ((a, "owner-a"), (b, "owner-b")):
                 self.assertEqual(self.marker(job["job_id"])["principal_id"], owner)
@@ -67,9 +66,9 @@ class Progress(unittest.IsolatedAsyncioTestCase):
                 result = json.loads((self.spool / f"{job['job_id']}.done.json").read_text())
                 self.assertEqual(result["principal_id"], owner)
                 self.assertNotIn("origin_processed_event_id", result)
-            self.assertEqual((await server.phone_task("same private task", app="千问", principal_id="owner-a", effect={"kind": "external", "task_type": "purchase_errand", "requested": True}))["job_id"], a["job_id"])
+            self.assertEqual((await server.phone_task("same private task", app="千问", principal_id="owner-a", task_type="purchase_errand"))["job_id"], a["job_id"])
         with self.assertRaisesRegex(ValueError, "ERRAND_PRINCIPAL_REQUIRED"):
-            await server.phone_task("unowned task", effect={"kind": "external", "task_type": "purchase_errand", "requested": True})
+            await server.phone_task("unowned task", task_type="purchase_errand")
 
     async def test_active_index_tracks_dispatched_jobs_and_retires_on_completion(self):
         gate = asyncio.Event()
@@ -97,8 +96,7 @@ class Progress(unittest.IsolatedAsyncioTestCase):
             await gate.wait()
             return {"success": True, "answer": "done"}
         with mock.patch.object(server, "_errand_task", fake):
-            started = await server.phone_task("读取首页", principal_id="owner",
-                effect={"kind": "read", "task_type": "read_app", "requested": True})
+            started = await server.phone_task("读取首页", principal_id="owner", task_type="read_app")
             jid = started["job_id"]
             try:
                 self.assertIsInstance(self.marker(jid)["app"], str)
@@ -258,7 +256,7 @@ class Progress(unittest.IsolatedAsyncioTestCase):
     async def test_wire_lineage_rejects_invalid_identifiers(self):
         for args in ({"job_id": "../job-0123456789ab"}, {"origin_processed_event_id": "bad origin"}):
             with self.assertRaises(ValueError):
-                await server.phone_task("read", principal_id="owner", effect={"kind": "read", "task_type": "read", "requested": True}, **args)
+                await server.phone_task("read", principal_id="owner", task_type="read", **args)
 
     async def test_schema_and_title(self):
         gate = asyncio.Event()

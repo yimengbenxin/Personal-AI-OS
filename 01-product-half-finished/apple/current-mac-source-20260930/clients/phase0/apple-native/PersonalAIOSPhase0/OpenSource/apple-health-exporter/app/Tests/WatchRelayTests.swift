@@ -124,23 +124,44 @@ final class WatchRelayTests: XCTestCase {
     }
     func testChangesOnlyAndPersistentRevisionAndBoundedEncoding() throws {
         var source = sources(question: try question())
-        var published: [Data?] = []
+        var published: [(state: Data?, credential: Data?)] = []
         let defaults = defaults()
         let make = {
-            WatchRelay(sources: { source }, currentOwner: { principal, _ in principal == "owner" }, publish: { state, _ in published.append(state) },
+            WatchRelay(sources: { source }, currentOwner: { principal, _ in principal == "owner" }, publish: { state, cred in published.append((state, cred)) },
                 answerQuestion: { _, _ in true }, cancelErrand: { _, _ in true }, careSafe: { _ in true },
                 refreshCredential: {}, defaults: defaults)
         }
+        let credential = WatchCredential(version: 1, kind: "watch_credential", token: "keep-me",
+            expires_at: "2030-01-01T00:00:00Z", server: "https://example.com", scope: scopeA)
         let relay = make()
         try relay.projectBinding(authority(scopeA), credential: nil); try relay.synchronize()
         XCTAssertEqual(published.count, 1)
-        let first = try WatchYimiState.decodeStrict(XCTUnwrap(published.last!))
+        let first = try WatchYimiState.decodeStrict(XCTUnwrap(published.last?.state))
         try make().projectBinding(authority(scopeA), credential: nil)
-        let second = try WatchYimiState.decodeStrict(XCTUnwrap(published.last!))
+        let second = try WatchYimiState.decodeStrict(XCTUnwrap(published.last?.state))
         XCTAssertGreaterThan(second.rev, first.rev)
-        source = sources(care: CentralAmbientReply(id: "care", heard: "", text: String(repeating: "字", count: 9000)))
+        try relay.projectBinding(authority(scopeA), credential: credential)
+        let rideMetrics = WatchYimiRideMetrics(ride_id: UUID().uuidString.lowercased(), workout_id: "w-1", ended: false,
+            speed_kmh: 24, avg_kmh: 21, max_kmh: 30, distance_m: 1200, elapsed_s: 200, moving_s: 190,
+            hr_bpm: 145, hr_avg: nil, hr_max: nil, kcal: 50)
+        source = sources(
+            items: [YimiItem(id: "item-1", kind: .her, text: String(repeating: "话", count: 600), date: Date(timeIntervalSince1970: 10))],
+            question: try question(),
+            care: CentralAmbientReply(id: "care", heard: "", text: String(repeating: "字", count: 9000))
+        )
+        source.rideMetrics = rideMetrics
+        try relay.synchronize()
+        let boundedData = try XCTUnwrap(published.last?.state)
+        XCTAssertLessThanOrEqual(boundedData.count, WatchYimiState.maximumEncodedBytes)
+        let bounded = try WatchYimiState.decodeStrict(boundedData)
+        XCTAssertEqual(bounded.scope, scopeA)
+        XCTAssertEqual(bounded.ride?.metrics, rideMetrics)
+        XCTAssertNotNil(published.last?.credential, "Bounded relay must preserve watch_credential")
+        // An unencodable field (invalid history_epoch) throws without wiping state or watch_credential.
+        let countBeforeFailure = published.count
+        source.historyEpoch = "not-a-32-hex-epoch"
         XCTAssertThrowsError(try relay.synchronize())
-        XCTAssertNil(published.last!)
+        XCTAssertEqual(published.count, countBeforeFailure, "Encoding failure must not publish(nil, nil)")
     }
     func testScopeRevisionRestartsAndKeepsOnlyCurrentBindingAcrossPhoneRestart() throws {
         let sender = ScopedPhoneSender(), adapter = WatchConnectivityPhoneAdapter(sender: sender), defaults = defaults()

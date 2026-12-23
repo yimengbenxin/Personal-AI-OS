@@ -45,7 +45,8 @@ export interface SourceMediaPermissionPort {
    */
   readonly withPermission: <T>(binding: SourceMediaCaptureBinding, modality: SourceMediaModality,
     consume: (permission: SourceMediaPermissionSnapshot) => Promise<T>,
-    inspect?: (client: CredentialFenceAdmissionClient | undefined, permission: SourceMediaPermissionSnapshot) => Promise<void>) => Promise<T>;
+    inspect?: (client: CredentialFenceAdmissionClient | undefined, permission: SourceMediaPermissionSnapshot) => Promise<void>,
+    client?: CredentialFenceAdmissionClient) => Promise<T>;
 }
 
 export class SourceMediaPermissionError extends Error {
@@ -55,17 +56,28 @@ export class SourceMediaPermissionError extends Error {
 
 export function createSourceMediaPermission(options: {
   readonly readCurrentBinding: (lookup: CurrentBindingLookup) => Promise<RealtimeCurrentBindingProjection | undefined>;
-  readonly readCurrentBindingInAdmission?: (client: CredentialFenceAdmissionClient, lookup: CurrentBindingLookup) => Promise<RealtimeCurrentBindingProjection | undefined>;
+  readonly readCurrentBindingInAdmission?: (
+    client: CredentialFenceAdmissionClient,
+    lookup: CurrentBindingLookup,
+    readOptions?: { readonly readOnly?: boolean },
+  ) => Promise<RealtimeCurrentBindingProjection | undefined>;
   readonly equality: OpaqueEqualityPort;
   readonly credentialFence: Pick<CredentialFencePort, 'verify' | 'withAdmission'>;
   readonly now: () => string;
 }): SourceMediaPermissionPort {
   const fail = (code: string): never => { throw new SourceMediaPermissionError(code); };
-  const project = async (expected: SourceMediaCaptureBinding, client?: CredentialFenceAdmissionClient): Promise<SourceMediaPermissionSnapshot> => {
+  const project = async (
+    expected: SourceMediaCaptureBinding,
+    client?: CredentialFenceAdmissionClient,
+    readOptions?: { readonly readOnly?: boolean },
+  ): Promise<SourceMediaPermissionSnapshot> => {
     if (expected.realtimeSessionRef === undefined) fail('MEDIA_SESSION_REQUIRED');
     const lookup = { realtimeSessionRef: expected.realtimeSessionRef! };
     if (client && !options.readCurrentBindingInAdmission) fail('MEDIA_ADMISSION_READER_REQUIRED');
-    const current = client ? await options.readCurrentBindingInAdmission!(client, lookup)
+    const current = client
+      ? (readOptions !== undefined
+        ? await options.readCurrentBindingInAdmission!(client, lookup, readOptions)
+        : await options.readCurrentBindingInAdmission!(client, lookup))
       : await options.readCurrentBinding(lookup);
     if (current === undefined) fail('MEDIA_CURRENT_BINDING_MISSING');
     const { session, lease } = current!;
@@ -112,8 +124,10 @@ export function createSourceMediaPermission(options: {
     },
     withPermission: async <T>(binding: SourceMediaCaptureBinding, modality: SourceMediaModality,
       consume: (permission: SourceMediaPermissionSnapshot) => Promise<T>,
-      inspect?: (client: CredentialFenceAdmissionClient | undefined, permission: SourceMediaPermissionSnapshot) => Promise<void>): Promise<T> => {
-      const initial = await project(binding);
+      inspect?: (client: CredentialFenceAdmissionClient | undefined, permission: SourceMediaPermissionSnapshot) => Promise<void>,
+      outerClient?: CredentialFenceAdmissionClient): Promise<T> => {
+      // Preserve pairing -> fence -> session lock order: never take realtime_sessions FOR UPDATE before the fence.
+      const initial = await project(binding, outerClient, outerClient ? { readOnly: true } : undefined);
       const committed = await options.credentialFence.withAdmission(initial.credentialFenceTuple, async (client) => {
         // Read again under the existing fence lock, so a changed lease cannot use the old tuple.
         const permission = await project(binding, client);
@@ -124,7 +138,7 @@ export function createSourceMediaPermission(options: {
         if (!permission.modalities.includes(modality)) fail('MEDIA_MODALITY_NOT_AUTHORIZED');
         await inspect?.(client,permission);
         return permission;
-      });
+      }, outerClient);
       // A failed COMMIT or release never reaches original-byte publication.
       return consume(committed);
     },

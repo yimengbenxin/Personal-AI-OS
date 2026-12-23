@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import {waitForCondition} from './native-run-stream-fixture.ts';
 // Real sherpa-onnx models on macOS-synthesized voices through the interval_v2 ambient lane, for the two rules that close the
 // lane's identity gaps: (1) "依米" said alone and a short request ("关灯", too short to identify alone) are identified together
@@ -37,10 +38,10 @@ test('real models: a short owner request after a split "依米" verifies as one 
   {skip:!realModelsPresent||!present?'sherpa models or macOS say voices absent':false,timeout:600000},async t=>{
   const directory=await mkdtemp(join(tmpdir(),'paios-voiceprint-echo-real-'));
   const engine=await LocalSpeechEngine.open(realSpeechConfig);
-  t.after(async()=>{await engine.close();await rm(directory,{recursive:true,force:true});});
+  scope(t).defer(()=>rm(directory,{recursive:true,force:true}));scope(t).defer(async()=>{await engine.close();});
   const say=(voice:string,text:string,rate?:number)=>synthesize(directory,voice,text,rate);
   const registry=new VoiceprintRegistry(new PosixStorage(join(directory,'voiceprints')),engine.speaker_model,{policy:{min_enroll_samples:3}});
-  t.after(()=>registry.close());
+  scope(t).defer(()=>registry.close());
   const samples=[];
   for(const text of ['今天下午三点提醒我去开会','帮我查一下明天北京的天气','我想点一杯少糖的珍珠奶茶']){
     const pcm=await say(OWNER,text);samples.push({embedding:await engine.embed(floats(pcm)),speech_ms:pcm.length/32});}

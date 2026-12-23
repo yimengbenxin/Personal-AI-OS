@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import {committedCount} from './stream-materialized-fixture.ts';
 import assert from 'node:assert/strict';
@@ -39,10 +40,8 @@ const defaultBudget:ContinuousBudget={max_streams:2,max_pending_chunks:8,max_pen
 const T0=1_760_000_000_000;
 async function fixture(t:test.TestContext,options:{worker?:WorkerPort;workerTimeout?:number;budget?:Partial<ContinuousBudget>;pending?:number;context?:'missing';hang?:boolean;detector?:VadStreamFactory;contextWait?:Promise<void>;interval?:boolean;transcript?:boolean;realtimeBusy?:()=>boolean;callOwned?:(range:{start_ms:number;end_ms:number})=>boolean}={}) {
   const directory=await fs.mkdtemp(join(tmpdir(),'paios-continuous-'));
-  let runtime:PersonalAIOSRuntime|undefined;
-  t.after(async()=>{await runtime?.close();
-    if(evidenceRoot){await fs.mkdir(evidenceRoot,{recursive:true});await fs.cp(directory,join(evidenceRoot,basename(directory)),{recursive:true});}
-    await fs.rm(directory,{recursive:true,force:true});});
+  scope(t).defer(()=>fs.rm(directory,{recursive:true,force:true}));
+  if(evidenceRoot)scope(t).defer(async()=>{await fs.mkdir(evidenceRoot,{recursive:true});await fs.cp(directory,join(evidenceRoot,basename(directory)),{recursive:true});});
   const storage=new PosixStorage(join(directory,'storage'));
   const archiveBudget={max_chunk_bytes:1000000,max_total_bytes:3000000,max_chunks:100,max_revisions:100,max_seq:100};
   const archive=new RawArchive(storage,1000000,undefined,archiveBudget),streamArchive=new StreamArchive(storage,archiveBudget);
@@ -67,13 +66,14 @@ async function fixture(t:test.TestContext,options:{worker?:WorkerPort;workerTime
   const deviceRecord={principal_id:'owner',device_id:'mac',device_type:'mac' as const,consent_ref:'fixture',channel:'controlled',
     route_version:'fixture',output_modes:['text'],token_sha256:sha256('token')};
   const journal=await testJournal(t);
-  runtime=new PersonalAIOSRuntime({storage,archive,admission,native,output:new OutputAuthority(storage),media:service,ambient_journal:journal,
+  const runtime=new PersonalAIOSRuntime({storage,archive,admission,native,output:new OutputAuthority(storage),media:service,ambient_journal:journal,
     ...(options.interval?{audio_route:async()=>({consumer:'media' as const,source_scope:'mac',capture_span:'interval-fixture',purpose_evidence_ref:'fixture',input_contract:'interval_v2' as const})}:{}),
     ...(options.realtimeBusy?{realtime_busy:options.realtimeBusy}:{}),...(options.callOwned?{call_heard:(_principal,_device,range)=>options.callOwned!(range)}:{}),
     devices:[deviceRecord],skill:'controlled',max_read_bytes:1000000,continuous_context:async(_source,_event,chunk)=>{
       if(options.contextWait)await options.contextWait;
       if(options.context==='missing')throw new Error('CLOCK_MAP_REQUIRED');return {session:'same-continuity',clock_maps:[{modality:'audio',track_id:chunk.track_id,
         stream_epoch:chunk.stream_epoch,source_timebase_id:'samples',target_timebase_id:'utc_epoch_ms',offset_ms:T0,drift_ppm:0,uncertainty_ms:1,basis_ref:'fixture-clock'}]};}});
+  scope(t).defer(()=>runtime.close());
   const device=await runtime.authenticate('token');
   const ownedRuntime=runtime;
   const raw=(payload:Buffer):RawEvent=>({schema_version:'paios.event.v1',event_id:'raw',device_id:'mac',device_type:'mac',
@@ -177,11 +177,11 @@ test('concurrent duplicate appends create one detection epoch and one verified p
 });
 test('durable candidate backpressure retains exact C and bounds explicit retries without failing detection',async t=>{
   const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
-  t.after(()=>release.resolve());
   const f=await fixture(t,{budget:{max_pending_candidates:1},worker:{analyze:async(request)=>{
     entered.resolve();await release.promise;return {event_id:request.event_id,segment_id:request.segment_id,
       archive_revision:request.archive_revision,time_range:request.time_range,content:{audio_observations:['CONTROLLED']},speakers:[],warnings:[],status:'partial'};
   }}});
+  scope(t).defer(()=>release.resolve());
   await f.append(Buffer.concat([marker(1024,true),marker(512,false),marker(1024,true),marker(512,false)]),0,0);
   await entered.promise;await until(async()=>(await f.storage.list('media-continuous-candidates')).length===2);
   assert.equal((await f.storage.list('media-continuous-candidates')).length,2);assert.equal(f.runtime.continuousMedia().snapshot().pending_candidates,1);
@@ -202,7 +202,7 @@ test('restart rejects implicit state restoration and explicit next-chunk reset r
   const context={session:'same-continuity',clock_maps:[{modality:'audio' as const,track_id:'mic',stream_epoch:'source-epoch',source_timebase_id:'samples',
     target_timebase_id:'common',offset_ms:0,drift_ppm:0,uncertainty_ms:1,basis_ref:'fixture-clock'}]};
   const restarted=new ContinuousMediaSource({storage:f.storage,archive:f.archive,detector:f.detector,budget:defaultBudget,
-    process:async()=>[],admit:async()=>{},onError:error=>assert.fail(String(error))});t.after(()=>restarted.close());
+    process:async()=>[],admit:async()=>{},onError:error=>assert.fail(String(error))});scope(t).defer(()=>restarted.close());
   await assert.rejects(restarted.accept(archived.event,chunk,context),/RESET_REQUIRED/);
   await restarted.accept(archived.event,chunk,context,true);await restarted.drain();
   const candidates=await f.records<ContinuousCandidate>('media-continuous-candidates');assert.equal(candidates.length,1);
@@ -223,8 +223,8 @@ test('finish and accept are serialized; finish does not infer silence or claim s
 
 test('actual sherpa Silero detector cuts two spoken utterances into automatic L5 C D and two journal entries',
   {skip:!realModelsPresent||!sayPresent?'sherpa models or macOS say voices absent':false},async t=>{
-  const engine=await LocalSpeechEngine.open(realSpeechConfig);t.after(()=>engine.close());
-  const voices=await fs.mkdtemp(join(tmpdir(),'paios-continuous-voices-'));t.after(()=>fs.rm(voices,{recursive:true,force:true}));
+  const voices=await fs.mkdtemp(join(tmpdir(),'paios-continuous-voices-'));scope(t).defer(()=>fs.rm(voices,{recursive:true,force:true}));
+  const engine=await LocalSpeechEngine.open(realSpeechConfig);scope(t).defer(()=>engine.close());
   const input=Buffer.concat([silence(0.3),await synthesize(voices,VOICE_A,'今天中午我们去吃面条吧。'),silence(0.9),
     await synthesize(voices,VOICE_B,'好的，下午三点再开会。'),silence(0.9)]);
   const f=await fixture(t,{detector:new SherpaSileroStreamFactory(async()=>engine),transcript:true});
@@ -272,7 +272,7 @@ test('runtime close joins owned postarchive context/receipt work and fences fres
 
 test('public source mutation queue is bounded before asynchronous checkpoint lookup; overflow keeps L5 durable',async t=>{
   const gate=Promise.withResolvers<void>(),entered=Promise.withResolvers<void>();const f=await fixture(t,{budget:{max_streams:1,max_pending_chunks:1}});
-  t.after(()=>gate.resolve());const read=f.storage.read.bind(f.storage);f.storage.read=async(namespace,key)=>{
+  scope(t).defer(()=>gate.resolve());const read=f.storage.read.bind(f.storage);f.storage.read=async(namespace,key)=>{
     if(namespace==='media-source-progress'){entered.resolve();await gate.promise;}return read(namespace,key);};
   const first=f.append(marker(1024,false),0,0);await entered.promise;
   const second=f.append(marker(1024,false),0,0);await until(()=>f.runtime.continuousMedia().snapshot().pending_control===2);
@@ -347,7 +347,7 @@ test('interval v2 cold reset starts a new partial detection epoch with exact sou
  const f=await fixture(t,{interval:true});await intervalAppend(f,[0,1]);await f.runtime.continuousMedia().drain();await f.runtime.continuousMedia().close();
  const chunk={...intervalChunk(2),source_range:{kind:'interval' as const,timebase_id:'samples',stream_epoch:'source-epoch',start_ms:40,end_ms:136}},a=await f.service.append(f.raw(marker(1536,true)),{principal_id:'owner',device_id:'mac',device_type:'mac',consent_ref:'fixture',channel:'controlled',submission:'observation'},chunk);
  const context={session:'same-continuity',clock_maps:[{modality:'audio' as const,track_id:'mic',stream_epoch:'source-epoch',source_timebase_id:'samples',target_timebase_id:'common',offset_ms:0,drift_ppm:0,uncertainty_ms:1,basis_ref:'fixture-clock'}]};
- const next=new ContinuousMediaSource({storage:f.storage,archive:f.archive,detector:f.detector,budget:defaultBudget,process:async()=>[],admit:async()=>{},onError:e=>assert.fail(String(e))});t.after(()=>next.close());
+ const next=new ContinuousMediaSource({storage:f.storage,archive:f.archive,detector:f.detector,budget:defaultBudget,process:async()=>[],admit:async()=>{},onError:e=>assert.fail(String(e))});scope(t).defer(()=>next.close());
  const owner=new AudioConsumption(f.storage,1000000),claims=[{event:a.event,identity:{track_id:chunk.track_id,stream_epoch:chunk.stream_epoch,source_range:chunk.source_range},payloadHash:a.chunk.object_hash}];
  await assert.rejects(next.acceptInterval([{event:a.event,chunk,context}],queue=>owner.interval(claims,queue)),/RESET_REQUIRED/);
  await next.acceptInterval([{event:a.event,chunk,context}],queue=>owner.interval(claims,queue),true);await next.drain();
@@ -398,7 +398,7 @@ test('interval v2 cold completed nonzero replay needs no epoch; mixed fresh requ
  const f=await fixture(t,{interval:true}),completed=await intervalAppend(f,[0,1,2]);await f.runtime.continuousMedia().drain();await f.runtime.continuousMedia().close();
  const context={session:'same-continuity',clock_maps:[{modality:'audio' as const,track_id:'mic',stream_epoch:'source-epoch',source_timebase_id:'samples',target_timebase_id:'common',offset_ms:0,drift_ppm:0,uncertainty_ms:1,basis_ref:'fixture-clock'}]};
  let detector=0,process=0,admit=0;
- const next=new ContinuousMediaSource({storage:f.storage,archive:f.archive,detector:{open:async signal=>{detector++;return f.detector.open(signal);}},budget:defaultBudget,process:async()=>{process++;return [];},admit:async()=>{admit++;},onError:e=>assert.fail(String(e))});t.after(()=>next.close());
+ const next=new ContinuousMediaSource({storage:f.storage,archive:f.archive,detector:{open:async signal=>{detector++;return f.detector.open(signal);}},budget:defaultBudget,process:async()=>{process++;return [];},admit:async()=>{admit++;},onError:e=>assert.fail(String(e))});scope(t).defer(()=>next.close());
  const owner=new AudioConsumption(f.storage,1000000),entries=completed.slice(1).map((a,n)=>({event:a.event,chunk:intervalChunk(n+1),context}));
  const claims=(values:typeof entries)=>values.map(({event,chunk})=>({event,identity:{track_id:chunk.track_id,stream_epoch:chunk.stream_epoch,source_range:chunk.source_range},payloadHash:completed[0]!.chunk.object_hash}));
  const epochs=(await f.storage.list('media-detection-epochs')).length,native=f.native.calls;
@@ -443,8 +443,9 @@ test('live calls defer ambient analysis in the existing bounded chain and idle r
 });
 
 test('candidate capacity backpressures detection during a call and resumes without failing the source',async t=>{
-  let busy=true;t.after(()=>{busy=false;});
+  let busy=true;
   const f=await fixture(t,{realtimeBusy:()=>busy,budget:{max_pending_candidates:1}});
+  scope(t).defer(()=>{busy=false;});
   const pcm=Buffer.concat([marker(1024,true),marker(512,false)]);
   await f.append(pcm,0,0);await until(()=>f.runtime.continuousMedia().snapshot().pending_candidates===1);
   await f.append(pcm,1,1536);await until(async()=>(await f.storage.list('media-continuous-candidates')).length===2);
@@ -457,8 +458,9 @@ test('candidate capacity backpressures detection during a call and resumes witho
 });
 
 for(const action of ['close','reset','call_owned','cancelProcessing'] as const)test(`candidate capacity wait releases for ${action}`,async t=>{
-  let busy=true,owned=false;t.after(()=>{busy=false;});
+  let busy=true,owned=false;
   const f=await fixture(t,{realtimeBusy:()=>busy,callOwned:()=>owned,budget:{max_pending_candidates:1}});
+  scope(t).defer(()=>{busy=false;});
   const pcm=Buffer.concat([marker(1024,true),marker(512,false)]);
   await f.append(pcm,0,0);await until(()=>f.runtime.continuousMedia().snapshot().pending_candidates===1);
   await f.append(pcm,1,1536);await until(async()=>(await f.storage.list('media-continuous-candidates')).length===2);
@@ -486,8 +488,9 @@ for(const action of ['close','reset','call_owned','cancelProcessing'] as const)t
 });
 
 test('candidate capacity shared by two sources resumes both after the call',async t=>{
-  let busy=true;t.after(()=>{busy=false;});
+  let busy=true;
   const f=await fixture(t,{realtimeBusy:()=>busy,budget:{max_pending_candidates:1}});
+  scope(t).defer(()=>{busy=false;});
   const pcm=Buffer.concat([marker(1024,true),marker(512,false)]);
   await f.append(pcm,0,0);await until(()=>f.runtime.continuousMedia().snapshot().pending_candidates===1);
   const chunk:TrackChunk={track_id:'mic',stream_epoch:'other-source',seq:0,modality:'audio',format:'pcm_s16le:16000:1',
@@ -523,7 +526,7 @@ test('call ownership acquired during audio acceptance cancels before dispatch wi
 test('call-owned spans release before the deferred ambient candidate budget and do not fail detection',async t=>{
   let busy=true;const f=await fixture(t,{budget:{max_pending_candidates:1},realtimeBusy:()=>busy,
     callOwned:range=>range.start_ms>=T0+96});
-  t.after(()=>{busy=false;});
+  scope(t).defer(()=>{busy=false;});
   await f.append(Buffer.concat([marker(1024,true),marker(512,false)]),0,0);
   await until(()=>f.runtime.continuousMedia().snapshot().pending_candidates===1);
   try {

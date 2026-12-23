@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import {waitForCondition} from './native-run-stream-fixture.ts';
 import {materialized,webdav} from './stream-materialized-fixture.ts';
 import assert from 'node:assert/strict';
@@ -24,7 +25,7 @@ const raw=(payload=new Uint8Array(200)):RawEvent=>({schema_version:EVENT_SCHEMA,
 const chunk=(seq:number):TrackChunk=>({track_id:'mic',stream_epoch:'e1',seq,modality:'audio',format:'pcm_s16le:1000:1',
   source_range:{kind:'interval',timebase_id:'audio_pts',stream_epoch:'e1',start_ms:seq*100,end_ms:(seq+1)*100}});
 async function fixture(t:test.TestContext,layout?:'files'){const root=await fs.mkdtemp(join(tmpdir(),'paios-unified-read-'));
-  t.after(()=>fs.rm(root,{recursive:true,force:true}));const storage=new PosixStorage(root,layout?{layout}:{});
+  scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));const storage=new PosixStorage(root,layout?{layout}:{});
   return {root,storage,original:new RawArchive(storage,4096,()=>at,budget),stream:new StreamArchive(storage,budget)};}
 async function processMedia(f:Awaited<ReturnType<typeof fixture>>,event:Awaited<ReturnType<StreamArchive['append']>>,end=100){
   const aligned=await alignSegment(event.event,(await materialized(f.storage,event)),{kind:'interval',timebase_id:'capture',start_ms:0,end_ms:end},'speech_candidate',
@@ -47,7 +48,7 @@ test('owner deletion keeps file and stream bytes in recoverable cloud trash afte
     const manifest=JSON.parse(await fs.readFile(join(f.root,'trash',result.trash_refs[index]!), 'utf8'));
     assert.deepEqual(await fs.readFile(join(f.root,'trash',manifest.objects[0].key)),expected);
   }
-  const restored=new RawArchive(new PosixStorage(f.root),4096,()=>at,budget);t.after(()=>restored.close());
+  const restored=new RawArchive(new PosixStorage(f.root),4096,()=>at,budget);scope(t).defer(()=>restored.close());
   await assert.rejects(restored.locate(file.raw_ref,'owner'),/RAW_DELETED/);
 });
 test('unified original read verifies actual metadata, bytes, revision and owner; original byte API stays exact',async t=>{
@@ -65,7 +66,7 @@ test('unified original read verifies actual metadata, bytes, revision and owner;
   await assert.rejects(f.original.readRecord(d.raw_ref,'owner','a'.repeat(64)),/ARCHIVE_REVISION_CONFLICT/);
   await assert.rejects(f.original.readRecord(d.raw_ref,'owner',d.archive_revision,{maxReadBytes:2}),/RAW_READ_BUDGET_EXCEEDED/);
   const pressure=new PosixStorage(f.storage.root,{min_free_bytes:Number.MAX_SAFE_INTEGER}),owner=new RawArchive(pressure,4096,()=>at,budget);
-  t.after(async()=>{await owner.close();await pressure.close();});
+  scope(t).defer(async()=>{await owner.close();await pressure.close();});
   await assert.rejects(pressure.publish('objects',sha256('new input'),Buffer.from('new input')),/DISK_RESERVE_EXHAUSTED/);
   await owner.delete(d.raw_ref,'owner');
   await assert.rejects(owner.read(d.raw_ref,'owner',d.archive_revision),/RAW_DELETED/);
@@ -97,7 +98,7 @@ test('stream D evidence reads current pinned raw chunks and immutable old revisi
   assert.equal(await f.original.validateEvidence(forged),false);
 });
 test('cold evidence proofs equal the hot proofs and read each pack once',async t=>{
-  const root=await fs.mkdtemp(join(tmpdir(),'paios-cold-proof-')),dav=await webdav(t,root),hot=join(root,'hot');t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const root=await fs.mkdtemp(join(tmpdir(),'paios-cold-proof-'));scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));const dav=await webdav(t,root),hot=join(root,'hot');
   const f={storage:new PosixStorage(hot,{cold:dav.config})},archive=new RawArchive(f.storage,4096,()=>at,budget),stream=new StreamArchive(f.storage,budget);
   const text=await new UnifiedIngress(archive).accept({...raw(Buffer.from('request')),media_type:'text',mime:'text/plain;charset=utf-8'},{...trusted,submission:'explicit_text'});
   let last;for(let n=0;n<6;n++)last=await stream.append(raw(new Uint8Array(200).fill(n)),trusted,at,chunk(n));
@@ -105,7 +106,7 @@ test('cold evidence proofs equal the hot proofs and read each pack once',async t
   const proved=async(owner:RawArchive)=>{const out=[];for(const p of proofs)out.push(await owner.validateEvidence(p));return out;};
   const expected=await proved(archive);assert.deepEqual(expected,[true,false,true,false]);
   await waitForCondition(async()=>{await archive.moveCold(2,Date.now()+3*86400000);return (await f.storage.listHot('stream-revisions')).length===0;});await f.storage.close();dav.state.gets.length=0;
-  const storage=new PosixStorage(hot,{cold:dav.config});t.after(()=>storage.close());const reopened=new RawArchive(storage,4096,()=>at,budget);
+  const storage=new PosixStorage(hot,{cold:dav.config});scope(t).defer(()=>storage.close());const reopened=new RawArchive(storage,4096,()=>at,budget);
   assert.deepEqual(await proved(reopened),expected);
   const packs=new Set(dav.state.gets.map(get=>get.split(' ')[0]));assert.ok(packs.size>0);
   assert.equal(dav.state.gets.length,packs.size,'one Range read per pack carries its header and blocks; later objects reuse it');
@@ -183,7 +184,7 @@ test('runtime L5 tool exposes and forwards bounded chunk selection with original
     output:new OutputAuthority(f.storage),skill:'fixed',max_read_bytes:200,devices:[{
       principal_id:'owner',device_id:'glasses',device_type:'glasses',channel:'livekit',consent_ref:'consent',
       token_sha256:sha256('range-fixture'),route_version:'route',output_modes:['text']}]});
-  t.after(()=>runtime.close());
+  scope(t).defer(()=>runtime.close());
   const source=await runtime.authenticate('range-fixture');
   const {processed_event:d}=await runtime.submit({...raw(Buffer.from('question')),event_id:'question',media_type:'text',mime:'text/plain;charset=utf-8'},source,'session',true);
   await waitForCondition(async()=>Boolean((await admission.getAsync('owner','session',d.processed_event_id))?.run_id));
@@ -291,8 +292,8 @@ test('a late lane D validates its selected PCM and prefix proof without rereadin
 });
 
 test('versioned snapshot restores its coherent cut while live tiering and owner deletion proceed',async t=>{
-  const root=await fs.mkdtemp(join(tmpdir(),'paios-snapshot-')),dav=await webdav(t,root),stores:PosixStorage[]=[];
-  t.after(async()=>{for(const store of stores)await store.close();await fs.rm(root,{recursive:true,force:true});});
+  const root=await fs.mkdtemp(join(tmpdir(),'paios-snapshot-'));scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));const dav=await webdav(t,root),stores:PosixStorage[]=[];
+  scope(t).defer(async()=>{for(const store of stores)await store.close();});
   const storage=new PosixStorage(join(root,'hot'),{cold:dav.config});stores.push(storage);
   const archive=new RawArchive(storage,4096,()=>at,budget),file=(name:string)=>({...raw(Buffer.from(name)),event_id:name,media_type:'file' as const,mime:'application/octet-stream',representation:'uploaded_original' as const});
   const deleted=await archive.archive(file('deleted-before-cut'),trusted);await archive.delete(deleted.raw_ref,'owner');
@@ -330,7 +331,7 @@ test('online snapshot preserves existing turn labels and excludes post-cut audio
   const owner=await fs.mkdtemp(join(tmpdir(),'paios-consumer-cut-')),storage=new PosixStorage(join(owner,'central-storage'));
   const archive=new RawArchive(storage,4096,()=>at,budget),labels=join(owner,'state','call-turns');
   await fs.mkdir(labels,{recursive:true});
-  t.after(async()=>{await archive.close();await storage.close();await fs.rm(owner,{recursive:true,force:true});});
+  scope(t).defer(()=>fs.rm(owner,{recursive:true,force:true}));scope(t).defer(async()=>{await archive.close();await storage.close();});
   const save=async(id:string,value:number)=>{const admitted=await archive.admitStream({...raw(new Uint8Array(200).fill(value)),event_id:id},trusted,chunk(0));
     const saved=await admitted.commit;await fs.writeFile(join(labels,`${id}.json`),JSON.stringify({schema:'paios.call-turn.v2',label:'finished',probability:1,audio:[{event:saved.event,chunk:chunk(0),sample_from:0,sample_to:100}]}));return saved.event;};
   const before=await save('before-cut',1),journal=join(storage.root,'consumer-journal.log');await fs.writeFile(journal,'before\n');
@@ -355,7 +356,7 @@ test('consumer cut enumerates gateway roots only; foreign protected mounts stay 
   const archive=new RawArchive(storage,4096,()=>at,budget),foreign=join(owner,'desktop-out');
   await fs.mkdir(foreign,{mode:0o000});await fs.mkdir(join(owner,'state'),{recursive:true});
   await fs.writeFile(join(owner,'state','owner.json'),'retained');
-  t.after(async()=>{await fs.chmod(foreign,0o700);await archive.close();await storage.close();await fs.rm(owner,{recursive:true,force:true});});
+  scope(t).defer(()=>fs.rm(owner,{recursive:true,force:true}));scope(t).defer(async()=>{await fs.chmod(foreign,0o700);await archive.close();await storage.close();});
   const receipt=await archive.snapshot(true);
   assert.equal(await fs.readFile(join(receipt.consumer_root!,'state','owner.json'),'utf8'),'retained');
   assert.deepEqual(await fs.readdir(receipt.consumer_root!),['state']);
@@ -383,7 +384,7 @@ test('interrupted deletion persists queued hashes before cleanup and authorizes 
 
 test('durable PCM batch groups ingress I/O and publishes exact individual source chunks',async t=>{
   const f=await fixture(t,'files'),publish=f.storage.publishIngressBatch.bind(f.storage);let admissions=0;
-  t.after(()=>f.original.close());
+  scope(t).defer(()=>f.original.close());
   await f.storage.prepareCapture();
   const actualRoot=await fs.realpath(f.root);
   const disk=f.storage as unknown as {syncDirectory(path:string):Promise<void>},sync=disk.syncDirectory.bind(disk),directories:string[]=[];
@@ -418,7 +419,7 @@ test('durable PCM batch recovers all chunks after publication failure and restar
   const pending=JSON.parse(Buffer.from(await f.storage.read('raw-ingress',admitted.key[0]!)).toString());
   assert.equal(pending.record.kind,'stream');assert.equal(pending.bytes,200);
   await f.original.close();await assert.rejects(admitted.commit,/RAW_INGRESS_PENDING_AT_CLOSE/);
-  blocked=false;const restart=new RawArchive(f.storage,4096,()=>at,budget);t.after(()=>restart.close());
+  blocked=false;const restart=new RawArchive(f.storage,4096,()=>at,budget);scope(t).defer(()=>restart.close());
   // Re-admission joins the recovered durable original rather than writing a second ingress.
   const recovered=await restart.admitStreamBatch([1,2].map((value,seq)=>({raw:raw(Buffer.alloc(200,value)),chunk:chunk(seq)})),trusted,{max_chunks:2,max_bytes:400});
   assert.deepEqual(recovered.key,admitted.key);const saved=await recovered.commit;
@@ -429,7 +430,7 @@ test('durable PCM batch recovers all chunks after publication failure and restar
 
 test('durable PCM batch joins duplicate and in-flight originals while admitting new frames',async t=>{
   const f=await fixture(t),publish=f.storage.publishIngressBatch.bind(f.storage),entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
-  t.after(async()=>{release.resolve();await f.original.close();});
+  scope(t).defer(async()=>{release.resolve();await f.original.close();});
   t.mock.method(f.storage,'publishIngressBatch',async(...args:Parameters<typeof publish>)=>{entered.resolve();await release.promise;return publish(...args);});
   const frame=(seq:number)=>({raw:raw(Buffer.alloc(200,seq+1)),chunk:chunk(seq)}),limit={max_chunks:3,max_bytes:600};
   const first=f.original.admitStreamBatch([frame(0),frame(0),frame(1)],trusted,limit);await entered.promise;
@@ -456,15 +457,15 @@ test('durable PCM batch deletion cancels the whole event and pre-ACK failures st
   assert.deepEqual(await f.storage.list('raw-ingress'),[]);
   assert.deepEqual(await f.storage.list('objects'),[]);
   await assert.rejects(f.original.admitStreamBatch(inputs,trusted,limit),/RAW_DELETED/);await f.original.close();
-  const denied=await fixture(t);t.after(()=>denied.original.close());
+  const denied=await fixture(t);scope(t).defer(()=>denied.original.close());
   t.mock.method(denied.storage,'publishIngressBatch',async()=>{throw Object.assign(new Error('denied'),{code:'EACCES'});});
   await assert.rejects(denied.original.admitStreamBatch(inputs,trusted,limit),{code:'EACCES'});
   assert.deepEqual(await denied.storage.list('raw-ingress'),[]);
 });
 
 test('hot metadata replay works during cold outage and failed snapshot construction leaves no dependency pins',async t=>{
-  const root=await fs.mkdtemp(join(tmpdir(),'paios-hot-offline-')),dav=await webdav(t,root),storage=new PosixStorage(join(root,'hot'),{cold:dav.config});
-  t.after(async()=>{await storage.close();await fs.rm(root,{recursive:true,force:true});});
+  const root=await fs.mkdtemp(join(tmpdir(),'paios-hot-offline-'));scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));const dav=await webdav(t,root),storage=new PosixStorage(join(root,'hot'),{cold:dav.config});
+  scope(t).defer(async()=>{await storage.close();});
   const archive=new RawArchive(storage,4096,()=>at,budget),input={...raw(Buffer.from('photo')),event_id:'photo',media_type:'visual' as const,mime:'image/jpeg'};
   const original=await archive.archive(input,trusted);await archive.moveCold();dav.state.unavailable=true;
   assert.deepEqual(await archive.archive(input,trusted),original);assert.deepEqual(await archive.read(original.raw_ref,'owner',original.archive_revision),Buffer.from('photo'));

@@ -721,3 +721,92 @@ test("T11B current-binding projection follows connected, released, and ended fac
   assert.equal(terminal.lease.state, "released");
   assert.equal(await service.readCurrentBinding({ continuityId: started.continuityId }), undefined);
 });
+
+test("fully_disconnected verifies transport disconnection outside transactions and rejects expired continuity", async () => {
+  const repository = new Repository();
+  let inTransaction = 0;
+  const origTx = repository.transaction.bind(repository);
+  repository.transaction = async <T>(operation: string, work: (tx: RealtimeAuthorityTransaction) => Promise<T>): Promise<T> => {
+    inTransaction += 1;
+    try { return await origTx(operation, work); }
+    finally { inTransaction -= 1; }
+  };
+  let readOnlyCalls = 0;
+  let now = assertCanonicalTimestamp("2026-08-23T12:45:00.000Z");
+  let verifyInsideTransaction: number | undefined;
+  const basePorts = ports(repository);
+  const service = new RealtimeSessionService({
+    ...basePorts,
+    repository: {
+      transaction: repository.transaction.bind(repository),
+      readCurrentBindingReadOnly: async (lookup) => {
+        readOnlyCalls += 1;
+        return repository.readCurrentBinding(lookup);
+      },
+    },
+    clock: { now: () => now },
+    transportDisconnection: {
+      async verify(input) {
+        verifyInsideTransaction = inTransaction;
+        return basePorts.transportDisconnection.verify(input);
+      },
+    },
+  });
+  const started = await service.bootstrap({
+    requestId: "fd-start",
+    idempotencyKey: "fd-start-idem",
+    mode: "initial",
+    userId: "user-1",
+    deviceId: "device-1",
+    capabilities: ["audio.publish"],
+    purpose: "conversation",
+    occurredAt: assertCanonicalTimestamp("2026-08-23T12:00:00.000Z"),
+    governance: "governance-1",
+  });
+  const current = await service.readCurrentBinding({ realtimeSessionRef: started.realtimeSessionRef });
+  assert.ok(current);
+  assert.equal(readOnlyCalls, 1);
+
+  const rebound = await service.bootstrap({
+    requestId: "fd-rebind",
+    idempotencyKey: "fd-rebind-idem",
+    mode: "fully_disconnected",
+    userId: "user-1",
+    deviceId: "device-2",
+    continuityId: started.continuityId,
+    existingSessionRef: started.realtimeSessionRef,
+    existingBinding: started.binding,
+    capabilities: ["audio.publish"],
+    purpose: "conversation",
+    occurredAt: assertCanonicalTimestamp("2026-08-23T12:10:00.000Z"),
+    governance: "governance-1",
+  });
+  assert.equal(verifyInsideTransaction, 0);
+  assert.equal(rebound.connectionEpoch, "2");
+
+  // Once continuity expires, fully_disconnected fails closed without mutating session/lease state.
+  now = assertCanonicalTimestamp("2026-08-24T12:00:00.000Z");
+  const sessionBefore = repository.sessions.get(String(rebound.realtimeSessionRef));
+  const leaseBefore = repository.leases.get(String(rebound.deviceLeaseRef));
+  verifyInsideTransaction = undefined;
+  await assert.rejects(
+    () => service.bootstrap({
+      requestId: "fd-expired",
+      idempotencyKey: "fd-expired-idem",
+      mode: "fully_disconnected",
+      userId: "user-1",
+      deviceId: "device-3",
+      continuityId: rebound.continuityId,
+      existingSessionRef: rebound.realtimeSessionRef,
+      existingBinding: rebound.binding,
+      capabilities: ["audio.publish"],
+      purpose: "conversation",
+      occurredAt: assertCanonicalTimestamp("2026-08-24T12:00:00.000Z"),
+      governance: "governance-1",
+    }),
+    /CONTINUITY_EXPIRED/,
+  );
+  assert.equal(verifyInsideTransaction, undefined);
+  assert.equal(repository.sessions.get(String(rebound.realtimeSessionRef)), sessionBefore);
+  assert.equal(repository.leases.get(String(rebound.deviceLeaseRef)), leaseBefore);
+});

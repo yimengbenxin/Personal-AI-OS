@@ -9,19 +9,28 @@ import UniformTypeIdentifiers
     @Published var error: String?
     private let desktop: any DesktopControl
     private let attachments: URL
+    private let trash: (URL) throws -> Void
     private(set) var dropTasks: [UUID: Task<Void, Never>] = [:]
     private var dropProgress: [UUID: Progress] = [:]
     private var pending = 0
     private var generation = UUID()
-    init(desktop: any DesktopControl, attachments: URL = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/依米/附件", isDirectory: true)) {
-        self.desktop = desktop; self.attachments = attachments
+    init(desktop: any DesktopControl,
+         attachments: URL = FileManager.default.homeDirectoryForCurrentUser
+             .appendingPathComponent("Library/Application Support/依米/附件", isDirectory: true),
+         trash: @escaping (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }) {
+        self.desktop = desktop; self.attachments = attachments; self.trash = trash
     }
     enum InputError: LocalizedError {
         case folder, limit
         var errorDescription: String? {
             switch self { case .folder: return "文件夹请到设置里添加"; case .limit: return "每条消息最多添加 10 个文件" }
         }
+    }
+    private func isStagedAttachment(_ url: URL) -> Bool {
+        let stdRoot = attachments.standardizedFileURL.path
+        if url.standardizedFileURL.path.hasPrefix(stdRoot + "/") { return true }
+        let realRoot = attachments.resolvingSymlinksInPath().path
+        return url.resolvingSymlinksInPath().path.hasPrefix(realRoot + "/")
     }
     func checkAddition(count: Int) throws {
         guard files.count + pending + count <= 10 else { throw InputError.limit }
@@ -51,7 +60,10 @@ import UniformTypeIdentifiers
         let file = directory.appendingPathComponent(UUID().uuidString.lowercased()).appendingPathExtension(type.preferredFilenameExtension ?? "data")
         try data.write(to: file, options: .withoutOverwriting)
         do { try await attach([file], via: via) }
-        catch { try FileManager.default.removeItem(at: file); throw error }
+        catch {
+            if FileManager.default.fileExists(atPath: file.path) { try? trash(file) }
+            throw error
+        }
     }
     /// Returning false leaves the normal text editor's paste behaviour intact.
     func paste(_ pasteboard: NSPasteboard) async throws -> Bool {
@@ -67,18 +79,46 @@ import UniformTypeIdentifiers
         return false
     }
     static func nonFileTypes(_ identifiers: [String], plainText: Bool) -> [UTType] {
+        guard !plainText else { return [] }
         let types = identifiers.compactMap { UTType($0) }
         let binary = types.filter { $0.conforms(to: .image) || $0.conforms(to: .pdf) }
-        return binary + (plainText ? [] : types.filter { $0.conforms(to: .rtf) || $0.conforms(to: .html) })
+        return binary + types.filter { $0.conforms(to: .rtf) || $0.conforms(to: .html) }
     }
-    func remove(id: String) { files.removeAll { $0.id == id } }
+    @discardableResult func remove(id: String) -> Task<Void, Never>? {
+        guard let index = files.firstIndex(where: { $0.id == id }) else { return nil }
+        let removed = files.remove(at: index)
+        return reclaim([removed])
+    }
     func prepare() -> [CentralAttachment] {
         files.map { CentralAttachment(grantID: $0.id, path: $0.path, name: $0.name, size: $0.size, kind: $0.kind) }
     }
-    func clear() {
+    @discardableResult func clear() -> Task<Void, Never>? {
+        let removed = files
         generation = UUID(); text = ""; files = []; error = nil
         for task in dropTasks.values { task.cancel() }
         for progress in dropProgress.values { progress.cancel() }
+        return removed.isEmpty ? nil : reclaim(removed)
+    }
+    func purgeStagedAttachments() throws {
+        guard FileManager.default.fileExists(atPath: attachments.path) else { return }
+        for item in try FileManager.default.contentsOfDirectory(at: attachments, includingPropertiesForKeys: nil) {
+            try trash(item)
+        }
+    }
+    private func reclaim(_ removed: [FileGrant]) -> Task<Void, Never> {
+        for item in removed {
+            let url = URL(fileURLWithPath: item.path)
+            if isStagedAttachment(url), FileManager.default.fileExists(atPath: url.path) {
+                do { try trash(url) }
+                catch { self.error = DesktopUserFacingError.message(error) }
+            }
+        }
+        return Task { [desktop] in
+            for item in removed {
+                do { try await desktop.revoke(grant: item.id) }
+                catch { self.error = DesktopUserFacingError.message(error) }
+            }
+        }
     }
     func submitted(text: String, files ids: Set<String>) {
         if self.text == text { self.text = "" }

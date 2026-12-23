@@ -53,9 +53,11 @@ class ConnectionLoopTest {
         val ready = JSONObject().put("schema_version", "paios.central.text-envelope.v1")
             .put("session_id", "continuity-current").put("operation", "ready")
         assertEquals("ready", formalPacket(ready.toString().toByteArray(), "continuity-current").getString("operation"))
+        assertEquals("ready", formalPacket(JSONObject(ready.toString()).put("extra", true)
+            .toString().toByteArray(), "continuity-current").getString("operation"))
         assertEquals("accepted", formalPacket(JSONObject(ready.toString()).put("operation", "accepted")
             .toString().toByteArray(), "continuity-current").getString("operation"))
-        val rejected = listOf(JSONObject(ready.toString()).put("extra", true),
+        val rejected = listOf(
             JSONObject(ready.toString()).put("session_id", "previous"),
             JSONObject(ready.toString()).put("schema_version", "other"))
         rejected.forEach { value ->
@@ -138,5 +140,29 @@ class ConnectionLoopTest {
             fail("Pairing loss must propagate")
         } catch (error: PairingAuthenticationLost) { assertSame(lost, error) }
         assertEquals(1, attempts); assertEquals(0, retries); assertEquals(0, waits)
+    }
+    @Test fun wakeInterruptsBackoffImmediatelyAndResetsNextDelay() = runBlocking<Unit> {
+        val retries = mutableListOf<Long>()
+        val inLongWait = CompletableDeferred<Unit>()
+        var attempts = 0
+        val loop = ConnectionLoop { ms ->
+            if (ms == 2000L) {
+                inLongWait.complete(Unit)
+                awaitCancellation()
+            }
+        }
+        val driver = launch {
+            try {
+                loop.run({
+                    if (++attempts == 4) throw CancellationException("done")
+                    throw IOException("offline")
+                }, { _, delay -> retries += delay })
+            } catch (_: CancellationException) { }
+        }
+        inLongWait.await()
+        loop.wake()
+        driver.join()
+        assertEquals(4, attempts)
+        assertEquals(listOf(1000L, 2000L, 1000L), retries)
     }
 }

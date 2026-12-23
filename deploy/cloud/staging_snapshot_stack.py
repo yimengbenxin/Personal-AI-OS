@@ -1,3 +1,9 @@
+# AI_NATIVE_SPEC
+# role: infra
+# responsibility: Coordinate deployed Compose staging/production stack operations and probe the gateway authenticated live-call resource authority.
+# invariants: Resolves application writer unit services from release-contract.json and retries timed-out idle probes while immediately honoring BUSY responses.
+# forbidden: Do not proceed with disruptive snapshot or switch operations while an owned live call is active or bypass internal bearer auth.
+# entry_usage: Imported by release_checks.py and staging_snapshot_restore.py for stack control and live-call idle gating.
 """Use the deployed Compose services and gateway's authenticated resource authority."""
 import json
 import os
@@ -12,9 +18,14 @@ from uuid import uuid4
 from types import SimpleNamespace
 
 import migrate
+import release_migrations
 
 TOOLS = Path(__file__).resolve().parent
-WRITERS = ('gateway', 'hermes', 'workshop', 'workshop-link')
+
+
+def writers(release, services, suffix=None):
+    """Return unit services (application writers) from release-contract.json service_roles."""
+    return tuple(release_migrations.unit_roles(release, services, suffix=suffix))
 
 
 # A gateway that does not answer in time is not a busy one: the probe says so and exits 75, which the caller may ask again.
@@ -81,6 +92,15 @@ class Stack:
 
     def run(self, args, **kwargs):
         return subprocess.run(self.compose + args, check=True, **kwargs)
+
+    def release_root(self):
+        compose = Path(self.settings['compose']).resolve()
+        return compose.parents[2] if compose.parent.name == 'cloud' and compose.parent.parent.name == 'deploy' else compose.parent
+
+    def writers(self):
+        services = {name: service for name, service in self.definition['services'].items()
+                    if bool(name.endswith('-staging')) == self.stage}
+        return writers(self.release_root(), services)
 
     def release_lock_path(self):
         watchdog = self.definition['services']['release-watchdog' + self.suffix]

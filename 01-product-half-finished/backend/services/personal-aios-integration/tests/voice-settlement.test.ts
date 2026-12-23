@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { promises as fs } from 'node:fs';
@@ -13,7 +14,7 @@ import { ContractError, digest, EVENT_SCHEMA } from '../src/contracts.ts';
 const now = '2026-10-01T00:00:00.000Z';
 async function fixture(t: test.TestContext) {
   const path = await fs.mkdtemp(join(tmpdir(), 'paios-output-'));
-  t.after(() => fs.rm(path, {recursive: true, force: true}));
+  scope(t).defer(() => fs.rm(path, {recursive: true, force: true}));
   const storage = new PosixStorage(path);
   const d = await new UnifiedIngress(new RawArchive(storage, 4096, () => now)).accept({
     schema_version: EVENT_SCHEMA, event_id: 'event-one', device_id: 'mac-one', device_type: 'mac',
@@ -38,7 +39,7 @@ async function deferredOutput(t:test.TestContext,mode:'voice'|'text_and_voice'='
  const trusted={...ctx,target:{...ctx.target,output_modes:['text','voice']}};
  const out=new OutputAuthority(storage,{tts:{synthesize:async()=>{calls++;entered.resolve();await release.promise;return wavFixture();}}});
  out.setVoiceOwner(async(_ctx,error)=>{fault=error;settled.resolve();});await out.open(trusted,{reply_mode:mode});
- t.after(async()=>{release.resolve();await out.close();});return {storage,ctx:trusted,out,entered,release,settled,calls:()=>calls,fault:()=>fault};
+ scope(t).defer(async()=>{release.resolve();await out.close();});return {storage,ctx:trusted,out,entered,release,settled,calls:()=>calls,fault:()=>fault};
 }
 test('durable text returns before provider settles, then voice independently ready and ACK bound',async t=>{
  const f=await deferredOutput(t);const result=await f.out.seal(f.ctx,native);assert.equal(result.voice_status,'pending');await f.entered.promise;
@@ -53,16 +54,16 @@ test('voice-only has zero captions before and after independent settlement',asyn
 });
 test('TTS failure retains durable text; explicit retry never starts another native run',async t=>{
  const {storage,ctx}=await fixture(t);const trusted={...ctx,target:{...ctx.target,output_modes:['text','voice']}};let calls=0;const first=Promise.withResolvers<void>();
- const out=new OutputAuthority(storage,{tts:{synthesize:async()=>{if(++calls===1)throw Error('down');return wavFixture();}}});out.setVoiceOwner(async()=>first.resolve());t.after(()=>out.close());await out.open(trusted,{reply_mode:'text_and_voice'});
+ const out=new OutputAuthority(storage,{tts:{synthesize:async()=>{if(++calls===1)throw Error('down');return wavFixture();}}});out.setVoiceOwner(async()=>first.resolve());scope(t).defer(()=>out.close());await out.open(trusted,{reply_mode:'text_and_voice'});
  await out.seal(trusted,native);await first.promise;const failed=await out.readFinalized(trusted);assert.equal(failed.result.voice_status,'failed');assert.equal(failed.result.reply_status,'complete');assert.equal(failed.chunks.map(x=>x.text).join(''),native.output);
  assert.equal((await out.retryVoice(trusted,native)).voice_status,'ready');assert.equal(calls,2);await assert.rejects(out.retryVoice(trusted,native),/RETRY_NOT_SAFE/);
 });
 test('unknown remote claim preserves text; cold owner requires explicit retry before another request',async t=>{
  const {storage,ctx}=await fixture(t);const trusted={...ctx,target:{...ctx.target,output_modes:['text','voice']}};let calls=0;const settled=Promise.withResolvers<void>();let fault:unknown;
  const faulty={read:storage.read.bind(storage),list:storage.list.bind(storage),removePending:storage.removePending.bind(storage),publish:async(n:string,k:string,b:Uint8Array)=>{if(n==='derived-audio')throw Error('disk');return storage.publish(n,k,b);}};
- const out=new OutputAuthority(faulty,{tts:{synthesize:async()=>{calls++;return wavFixture();}}});out.setVoiceOwner(async(_ctx,e)=>{fault=e;settled.resolve();});t.after(()=>out.close());await out.open(trusted,{reply_mode:'text_and_voice'});
+ const out=new OutputAuthority(faulty,{tts:{synthesize:async()=>{calls++;return wavFixture();}}});out.setVoiceOwner(async(_ctx,e)=>{fault=e;settled.resolve();});scope(t).defer(()=>out.close());await out.open(trusted,{reply_mode:'text_and_voice'});
  await out.seal(trusted,native);await settled.promise;assert.match(String(fault),/disk/);assert.equal((await out.readFinalized(trusted)).result.reply_status,'complete');
- const cold=new OutputAuthority(storage,{tts:{synthesize:async()=>{calls++;return wavFixture();}}});const reconciled=Promise.withResolvers<void>();cold.setVoiceOwner(async()=>reconciled.resolve());t.after(()=>cold.close());await cold.seal(trusted,native);await reconciled.promise;
+ const cold=new OutputAuthority(storage,{tts:{synthesize:async()=>{calls++;return wavFixture();}}});const reconciled=Promise.withResolvers<void>();cold.setVoiceOwner(async()=>reconciled.resolve());scope(t).defer(()=>cold.close());await cold.seal(trusted,native);await reconciled.promise;
  assert.equal((await cold.readFinalized(trusted)).result.voice_status,'reconcile_required');assert.equal(calls,1);await cold.retryVoice(trusted,native);
  assert.equal((await cold.readFinalized(trusted)).result.voice_status,'ready');assert.equal(calls,2);await assert.rejects(cold.retryVoice(trusted,native),/RETRY_NOT_SAFE/);assert.equal(calls,2);
 });
@@ -79,7 +80,7 @@ test('a queued read of another durable claim expires without duplicate synthesis
  const f=await deferredOutput(t);await f.out.seal(f.ctx,native);await f.entered.promise;
  const release=Promise.withResolvers<void>(),entered=Promise.withResolvers<void>(),checked=Promise.withResolvers<void>();let otherCalls=0;
  const other=new OutputAuthority(f.storage,{tts:{synthesize:async()=>{otherCalls++;entered.resolve();await release.promise;return wavFixture();}}});
- other.setVoiceOwner(async context=>{if(context.run_id===f.ctx.run_id)checked.resolve();},1);t.after(async()=>{release.resolve();await other.close();});
+ other.setVoiceOwner(async context=>{if(context.run_id===f.ctx.run_id)checked.resolve();},1);scope(t).defer(async()=>{release.resolve();await other.close();});
  const blocker={...f.ctx,run_id:'read-blocker',tool_call_id:'read-blocker'};await other.open(blocker,{reply_mode:'text_and_voice'});await other.seal(blocker,{...native,run_id:blocker.run_id});await entered.promise;
  t.mock.timers.enable({apis:['Date','setTimeout'],now:Date.now()});await other.seal(f.ctx,native);t.mock.timers.tick(60001);await checked.promise;
  assert.equal(otherCalls,1);assert.equal((await other.readFinalized(f.ctx)).result.voice_status,'reconcile_required');t.mock.timers.reset();
@@ -115,7 +116,7 @@ test('total voice budget refuses overflow durably, cancels a middle waiter, drai
  const runs=contexts.map((context,i)=>({...native,run_id:context.run_id,output:String(i)}));
  const out=new OutputAuthority(storage,{tts:{synthesize:async(text,_id,signal)=>{calls.push(text);signals.push(signal!);started[Number(text)]!.resolve();if(text==='3')throw Error('provider failure');await gates[Number(text)]!.promise;return wavFixture();}}});
  out.setVoiceOwner(async context=>done[Number(context.run_id.split('-').at(-1))]!.resolve(),2);
- t.after(async()=>{for(const gate of gates)gate.resolve();await out.close();});
+ scope(t).defer(async()=>{for(const gate of gates)gate.resolve();await out.close();});
  for(let i=0;i<7;i++){
   await out.open(contexts[i]!,{reply_mode:'text_and_voice'});const value=await out.seal(contexts[i]!,runs[i]!);
   assert.equal(value.voice_status,i<4?'pending':'failed');if(i>=4)assert.equal(value.voice_error,'OUTPUT_VOICE_CAPACITY_NOT_STARTED');
@@ -128,14 +129,14 @@ test('total voice budget refuses overflow durably, cancels a middle waiter, drai
  const closing=out.close();gates[1]!.resolve();gates[7]!.resolve();await closing;
  assert.ok(signals[1]!.aborted && signals[3]!.aborted);assert.deepEqual(calls,['0','1','3','7']);
  assert.equal((await out.readFinalized(contexts[9]!)).result.voice_error,'OUTPUT_VOICE_CLOSED_NOT_STARTED');
- let restartCalls=0;const cold=new OutputAuthority(storage,{tts:{synthesize:async()=>{restartCalls++;return wavFixture();}}});t.after(()=>cold.close());
+ let restartCalls=0;const cold=new OutputAuthority(storage,{tts:{synthesize:async()=>{restartCalls++;return wavFixture();}}});scope(t).defer(()=>cold.close());
  for(const i of [0,1,2,3,4,5,6,9]){await cold.seal(contexts[i]!,runs[i]!);assert.notEqual((await cold.readFinalized(contexts[i]!)).result.voice_status,'pending');}
  await cold.close();assert.equal(restartCalls,0);
 });
 test('retained voice bytes and persisted queue age are bounded while the provider is blocked',async t=>{
  const {storage,ctx}=await fixture(t),release=Promise.withResolvers<void>(),expired=Promise.withResolvers<void>();let calls=0;
  const out=new OutputAuthority(storage,{maxTextBytes:20000,tts:{synthesize:async()=>{calls++;await release.promise;return wavFixture();}}});out.setVoiceOwner(async context=>{if(context.run_id==='aged')expired.resolve();},1);
- t.after(async()=>{release.resolve();await out.close();});
+ scope(t).defer(async()=>{release.resolve();await out.close();});
  const active={...ctx,target:{...ctx.target,output_modes:['text','voice']}},large={...native,output:'x'.repeat(12000)};
  await out.open(active,{reply_mode:'text_and_voice'});assert.equal((await out.seal(active,large)).voice_status,'pending');
  const second={...active,run_id:'bytes',tool_call_id:'bytes'};await out.open(second,{reply_mode:'text_and_voice'});

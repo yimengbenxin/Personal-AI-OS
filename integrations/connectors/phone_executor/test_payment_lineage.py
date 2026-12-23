@@ -394,7 +394,7 @@ class Lineage(unittest.IsolatedAsyncioTestCase):
             with patch.dict(os.environ, PAIOS_ERRAND_SPOOL=self.folder), patch.object(fake, 'LOG', os.devnull), \
                  patch.object(fake, '_jobs', {}), patch.object(fake, '_cashier', cashier), \
                  patch.object(fake, '_cashier_scope', ('owner', '千问')):
-                jid = (await fake.phone_task(FIXTURE['task'], app='千问', principal_id='owner', effect={"kind": "external", "task_type": "purchase_errand", "requested": True}))['job_id']
+                jid = (await fake.phone_task(FIXTURE['task'], app='千问', principal_id='owner', task_type="purchase_errand"))['job_id']
                 await fake._jobs[jid]['task']
                 record = json.loads(Path(self.folder, jid+'.done.json').read_text())
                 self.assertEqual(record['terminal_reason'], reason)
@@ -445,7 +445,7 @@ class Lineage(unittest.IsolatedAsyncioTestCase):
             with patch.dict(os.environ, PAIOS_ERRAND_SPOOL=self.folder, PAIOS_FAKE_CASHIER=str(scenario)), \
                  patch.object(fake, 'LOG', os.devnull), patch.object(fake, '_jobs', {}), \
                  patch.object(fake, '_one_phone', lock):
-                jid = (await fake.phone_task('new payment', payment_intent=OWNER['intent_id'], app='千问', principal_id='owner', effect={"kind": "external", "task_type": "purchase_errand", "requested": True}))['job_id']
+                jid = (await fake.phone_task('new payment', payment_intent=OWNER['intent_id'], app='千问', principal_id='owner', task_type="purchase_errand"))['job_id']
                 if entered:
                     await asyncio.sleep(0)  # The coroutine now waits behind the current phone owner.
                 await fake.phone_cancel(jid)
@@ -460,13 +460,13 @@ class Lineage(unittest.IsolatedAsyncioTestCase):
     async def test_fake_prestart_cancel_and_generic_continuation(self):
         from test_fake_cashier import fake
         with patch.dict(os.environ,PAIOS_ERRAND_SPOOL=self.folder), patch.object(fake,'LOG',os.devnull), patch.object(fake,'_jobs',{}):
-            jid=(await fake.phone_task(FIXTURE['task'],app='千问',principal_id='owner', effect={"kind": "external", "task_type": "purchase_errand", "requested": True}))['job_id']
+            jid=(await fake.phone_task(FIXTURE['task'],app='千问',principal_id='owner', task_type="purchase_errand"))['job_id']
             await fake.phone_cancel(jid)
             rec=json.loads(Path(self.folder,jid+'.done.json').read_text())
             self.assertEqual(rec['payment_reconciliation']['state'],'unknown')
             self.assertNotIn('payment_intent',rec)
             Path(self.folder,OWNER['of_job']+'.delivered.json').unlink()
-            jid=(await fake.phone_task(FIXTURE['task'],app='千问',principal_id='owner', effect={"kind": "external", "task_type": "purchase_errand", "requested": True}))['job_id']
+            jid=(await fake.phone_task(FIXTURE['task'],app='千问',principal_id='owner', task_type="purchase_errand"))['job_id']
             await fake._jobs[jid]['task']
             rec=json.loads(Path(self.folder,jid+'.done.json').read_text())
             self.assertNotIn('payment_reconciliation',rec)

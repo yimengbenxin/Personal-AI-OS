@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import {waitForCondition as until,waitForCondition} from './native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -43,8 +44,7 @@ const vad:MediaVadPort={candidates:async(request)=>{assert.ok(request.views.ever
   assert.ok(Buffer.from(request.views[0]!.bytes).equals(pcm));return [{start_ms:0,end_ms:100,semantic_status:'open',basis:'controlled'}];}};
 async function mediaFixture(t:test.TestContext, worker=defaultWorker, override:Partial<MediaServiceConfig>={},large=false) {
   const scratch=new URL('../../../../../.scratch/tm1/round2/',import.meta.url);await mkdir(scratch,{recursive:true});
-  const directory=await mkdtemp(fileURLToPath(new URL('paios-media-service-',scratch)));t.after(async()=>{await fixtureRuntimeClose();await rm(directory,{recursive:true,force:true});});
-  let fixtureRuntimeClose=async()=>{};
+  const directory=await mkdtemp(fileURLToPath(new URL('paios-media-service-',scratch)));scope(t).defer(()=>rm(directory,{recursive:true,force:true}));
   const storage=new PosixStorage(directory);
   const budget={max_chunk_bytes:large?100000:10000,max_total_bytes:100000,max_chunks:20,max_revisions:20,max_seq:20};
   const archive=new RawArchive(storage,large?100000:10000,undefined,budget);
@@ -54,8 +54,8 @@ async function mediaFixture(t:test.TestContext, worker=defaultWorker, override:P
   const config:MediaServiceConfig={storage,archive,streamArchive,processor,capabilities:async()=>[cap],vad,
     align:{max_chunks:20,max_visual_refs:10,max_frame_gap_ms:100,max_uncertainty_ms:2},max_segments:4,max_window_ms:200,
     fixtureOnly:true,...override};
-  t.after(()=>processor.close());
-  return {setCleanup:(close:()=>Promise<void>)=>{fixtureRuntimeClose=close;},storage,archive,processor,service:new MediaService(config),config};
+  scope(t).defer(()=>processor.close());
+  return {storage,archive,processor,service:new MediaService(config),config};
 }
 
 import {EventEmitter} from 'node:events';
@@ -90,7 +90,7 @@ async function voiceFixture(t:test.TestContext,configured=true,formal=false,macP
  const runtime=new PersonalAIOSRuntime({storage:f.storage,archive:f.archive,admission,native,output:new OutputAuthority(f.storage,macPtt?{tts:{synthesize:async()=>{ttsCalls++;throw new Error('MAC_PTT_MUST_NOT_SYNTHESIZE');}}}:{}),media:f.service,voice,
   devices:[{...source,...(macPtt?{capabilities:['display','microphone','chat_ui','desktop_tools',...(ptt?['owner_unlock' as const]:[])] as const}:{}),route_version:'route',output_modes:['text'],token_sha256:sha256('token')},...(ptt?.device_type==='mac'?[{...trusted,device_id:'phone',device_type:'phone' as const,route_version:'phone-route',output_modes:['text' as const],token_sha256:sha256('phone-token')}]:[])],skill:'controlled',max_read_bytes:100000,
   audio_route:async()=>({consumer:'voice',source_scope:'authenticated-continuity',capture_span:'button-span',purpose_evidence_ref:'capture:controlled'})});
- f.setCleanup(()=>runtime.close());const device=await runtime.authenticate('token');
+ scope(t).defer(()=>runtime.close());const device=await runtime.authenticate('token');
  const audio=ptt?.audio??pcm,range={...window,end_ms:audio.length/32};
  const append=()=>runtime.appendMedia({...raw(),device_id:source.device_id,device_type:source.device_type,payload:audio},device,{...chunk(),source_range:{...chunk().source_range,end_ms:audio.length/32} as TimeRange});
  const process=(event:{raw_ref:string;archive_revision:string},op='voice-op')=>runtime.processVoice(device,'session',op,{...event,time_range:range,clock_maps:[maps[0]!]});
@@ -307,7 +307,7 @@ test('managed call keeps provider ASR, commits exact audio and creates only an e
  const events:Record<string,unknown>[]=[],front=createFrontRealtimeSession({provider:'dashscope',model:'qwen3.8-omni-flash-realtime',dialect:'nested-audio',transcription_model:'qwen3-asr-flash-realtime',region:'cn-beijing',
   endpoint:'wss://workspace.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime',voice:'test-call-voice',apiKey:'synthetic-offline-only',WebSocket:Socket,
   manualTurns:true,instructions:'call',session_options:{enable_search:true},onEvent:(event:Record<string,unknown>)=>events.push(event)});
- t.after(async()=>{front.close();await front.join();});await front.connect();const socket=Socket.sockets.at(-1)!;
+ scope(t).defer(async()=>{front.close();await front.join();});await front.connect();const socket=Socket.sockets.at(-1)!;
  await front.setInstructions('same call scope');
  for(const event of socket.sent.filter(e=>e.type==='session.update')){assert.equal(event.session.turn_detection,null);assert.deepEqual(event.session.tools,[]);assert.equal(event.session.enable_search,true);assert.deepEqual(event.session.input_audio_transcription,{model:'qwen3-asr-flash-realtime'});}
  front.appendAudio(pcm.toString('base64'));front.commitInput();
@@ -336,7 +336,7 @@ test('call front defers output pressure until handshake is ready and resumes the
  const front=createFrontRealtimeSession({provider:'dashscope',model:'qwen3.8-omni-flash-realtime',dialect:'nested-audio',transcription_model:'qwen3-asr-flash-realtime',region:'cn-beijing',
   endpoint:'wss://workspace.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime',voice:'test-call-voice',apiKey:'synthetic-offline-only',WebSocket:PressureSocket,
   instructions:'call',onEvent:()=>{}});
- t.after(async()=>{front.close();await front.join();});front.setOutputPaused(true);await front.connect();
+ scope(t).defer(async()=>{front.close();await front.join();});front.setOutputPaused(true);await front.connect();
  const socket=Socket.sockets.at(-1)! as PressureSocket;
  assert.equal(front.ready(),true);assert.equal(socket.paused,true);
  front.setOutputPaused(false);assert.equal(socket.paused,false);assert.equal(Socket.sockets.at(-1),socket);
@@ -347,7 +347,7 @@ test('call front switches search and gestures atomically on the same connection'
  const front=createFrontRealtimeSession({provider:'dashscope',model:'qwen3.8-omni-flash-realtime',dialect:'nested-audio',transcription_model:'qwen3-asr-flash-realtime',region:'cn-beijing',
   endpoint:'wss://workspace.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime',voice:'test-call-voice',apiKey:'synthetic-offline-only',WebSocket:Socket,
   manualTurns:true,instructions:'voice',session_options:{enable_search:true},onTool:(...args:unknown[])=>{calls.push(args);return {sent:true};},onEvent:()=>{}});
- t.after(async()=>{front.close();await front.join();});await front.connect();const socket=Socket.sockets.at(-1)!,connections=Socket.sockets.length;
+ scope(t).defer(async()=>{front.close();await front.join();});await front.connect();const socket=Socket.sockets.at(-1)!,connections=Socket.sockets.length;
  const updates=()=>socket.sent.filter(e=>e.type==='session.update');
  assert.deepEqual(updates().at(-1)!.session.tools,[]);assert.equal(updates().at(-1)!.session.enable_search,true);
  socket.acknowledgeUpdates=false;
@@ -372,7 +372,7 @@ test('call front native gesture output preserves tool items and queues its spoke
  const front=createFrontRealtimeSession({provider:'dashscope',model:'qwen3.8-omni-flash-realtime',dialect:'nested-audio',transcription_model:'qwen3-asr-flash-realtime',region:'cn-beijing',
   endpoint:'wss://workspace.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime',voice:'test-call-voice',apiKey:'synthetic-offline-only',WebSocket:Socket,
   manualTurns:true,instructions:'call',session_options:{enable_search:true},onTool:(name:string,args:unknown)=>{calls.push([name,args]);return {sent:true};},onEvent:()=>{},onError:(error:unknown)=>errors.push(error)});
- t.after(async()=>{front.close();await front.join();});await front.connect();const socket=Socket.sockets.at(-1)!;
+ scope(t).defer(async()=>{front.close();await front.join();});await front.connect();const socket=Socket.sockets.at(-1)!;
  await front.setInstructions('video',{tools:[tool]});assert.deepEqual(socket.sent.filter(e=>e.type==='session.update').at(-1)!.session.tools,[tool]);
  await front.setInstructions('same call scope');assert.equal(socket.sent.filter(e=>e.type==='session.update').at(-1)!.session.enable_search,false);
  const reply=front.requestReply();await until(()=>socket.sent.some(e=>e.type==='response.create'));
@@ -417,7 +417,7 @@ test('call front surfaces gesture callback failures, sends a refusal receipt and
  const errors:unknown[]=[],failure=new Error('gesture transport failed'),front=createFrontRealtimeSession({provider:'dashscope',model:'qwen3.8-omni-flash-realtime',dialect:'nested-audio',transcription_model:'qwen3-asr-flash-realtime',region:'cn-beijing',
   endpoint:'wss://workspace.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime',voice:'test-call-voice',apiKey:'synthetic-offline-only',WebSocket:Socket,
   instructions:'call',tools:[{type:'function',name:'avatar_gesture',parameters:{type:'object'}}],onTool:()=>{throw failure;},onEvent:()=>{},onError:(error:unknown)=>errors.push(error)});
- t.after(async()=>{front.close();await front.join();});await front.connect();const socket=Socket.sockets.at(-1)!;
+ scope(t).defer(async()=>{front.close();await front.join();});await front.connect();const socket=Socket.sockets.at(-1)!;
  socket.incoming({type:'response.created',response:{id:'failure'}});
  socket.incoming({type:'response.function_call_arguments.done',response_id:'failure',call_id:'failed-call',name:'avatar_gesture',arguments:'{}'});
  socket.incoming({type:'response.done',response:{id:'failure',status:'completed',output:[{type:'function_call'}]}});
@@ -469,7 +469,7 @@ test('call backchannels stay silent and discarded unheard replies leave no cloud
  const front=createFrontRealtimeSession({provider:'dashscope',model:'qwen-audio-3.1-realtime-plus',dialect:'flat-smart-turn',transcription_model:'qwen3-asr-flash-realtime',region:'cn-beijing',
   endpoint:'wss://workspace.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime',voice:'longanqian_v3.1',apiKey:'synthetic-offline-only',
   WebSocket:Socket,instructions:'only call context',onEvent:()=>{}});
- t.after(async()=>{front.close();await front.join();});await front.connect();const socket=Socket.sockets.at(-1)!;
+ scope(t).defer(async()=>{front.close();await front.join();});await front.connect();const socket=Socket.sockets.at(-1)!;
  assert.deepEqual(socket.sent.find(e=>e.type==='session.update')!.session.turn_detection,{type:'smart_turn'});
  front.appendAudio(pcm.toString('base64'));await front.setInstructions('updated call context');
  assert.equal('turn_detection' in socket.sent.filter(e=>e.type==='session.update').at(-1)!.session,false,
@@ -495,7 +495,7 @@ test('Omni interrupted replies do not alter the provider conversation',async t=>
  const front=createFrontRealtimeSession({provider:'dashscope',model:'qwen3.8-omni-flash-realtime',dialect:'nested-audio',transcription_model:'qwen3-asr-flash-realtime',region:'cn-beijing',
   endpoint:'wss://workspace.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime',voice:'Tina',apiKey:'synthetic-offline-only',
   WebSocket:Socket,instructions:'call context',onEvent:()=>{}});
- t.after(async()=>{front.close();await front.join();});await front.connect();const socket=Socket.sockets.at(-1)!;
+ scope(t).defer(async()=>{front.close();await front.join();});await front.connect();const socket=Socket.sockets.at(-1)!;
  socket.incoming({type:'response.created',response:{id:'unheard'}});
  socket.incoming({type:'response.output_item.added',response_id:'unheard',item:{id:'early-item'}});
  front.discardReply('unheard');
@@ -524,7 +524,7 @@ test('call front instruction promotion waits for configured session ACK and reje
  }
 });
 test('H manual ASR config survives configured refresh, commits once and never creates response',async t=>{
- const frontend=manualFrontend();t.after(async()=>{frontend.close();await frontend.join();});
+ const frontend=manualFrontend();scope(t).defer(async()=>{frontend.close();await frontend.join();});
  assert.throws(()=>frontend.commitInput(),/EMPTY_OR_NOT_READY/);await frontend.connect();let socket=Socket.sockets.at(-1)!;
  const checkSession=()=>{const sessions=socket.sent.filter(event=>event.type==='session.update');assert.ok(sessions.length);for(const event of sessions){assert.equal(event.session.turn_detection,null);assert.deepEqual(event.session.input_audio_transcription,{model:'alternate-ptt-asr'});assert.deepEqual(event.session.modalities,['text']);}};
  checkSession();socket.incoming({type:'session.created'});checkSession();assert.throws(()=>frontend.appendAudio(''),/INPUT_AUDIO_EMPTY/);
@@ -533,12 +533,12 @@ test('H manual ASR config survives configured refresh, commits once and never cr
  frontend.appendAudio(pcm.toString('base64'));frontend.close();await frontend.join();await frontend.connect();socket=Socket.sockets.at(-1)!;checkSession();assert.throws(()=>frontend.commitInput(),/EMPTY_OR_NOT_READY/);assert.equal(socket.sent.filter(event=>event.type==='input_audio_buffer.commit').length,0);
  const internal=createEmbeddedRealtimeSession({provider:'dashscope',model:'qwen-audio-3.1-realtime-plus',dialect:'flat-smart-turn-internal-asr',region:'cn-beijing',
   endpoint:'wss://workspace.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime',voice:'longanqian_v3.1',apiKey:'fixture-key',WebSocket:Socket,instructions:'only candidate',onCandidate:()=>{}});
- t.after(async()=>{internal.close();await internal.join();});await internal.connect();
+ scope(t).defer(async()=>{internal.close();await internal.join();});await internal.connect();
  const selected=Socket.sockets.at(-1)!.sent.find(event=>event.type==='session.update')!.session;
  assert.deepEqual(selected.input_audio_transcription,{language:'zh'});assert.equal(selected.turn_detection,null);assert.deepEqual(selected.modalities,['text']);
 });
 test('original transport commits only sent audio and closes when a commit cannot be sent',async t=>{
- const core=originalTransport();t.after(async()=>{core.close();await core.join();});
+ const core=originalTransport();scope(t).defer(async()=>{core.close();await core.join();});
  core.appendAudio(pcm.toString('base64'));assert.throws(()=>core.commitInput(),/EMPTY_OR_NOT_READY/);
  await core.connect();const socket=Socket.sockets.at(-1)!;const session=socket.sent.find(event=>event.type==='session.update')!.session;
  assert.notEqual(session.turn_detection,null);assert.equal(session.input_audio_transcription,undefined);
@@ -547,7 +547,7 @@ test('original transport commits only sent audio and closes when a commit cannot
  core.appendAudio(pcm.toString('base64'));socket.bufferedAmount=1024*1024+1;assert.throws(()=>core.commitInput(),/NOT_SENT/);await core.join();assert.equal(socket.readyState,3);assert.throws(()=>core.commitInput(),/EMPTY_OR_NOT_READY/);
 });
 test('append send rejection cannot manufacture nonempty manual buffer',async t=>{
- const core=originalTransport();t.after(async()=>{core.close();await core.join();});await core.connect();const socket=Socket.sockets.at(-1)!;
+ const core=originalTransport();scope(t).defer(async()=>{core.close();await core.join();});await core.connect();const socket=Socket.sockets.at(-1)!;
  socket.bufferedAmount=512*1024+1;core.appendAudio(pcm.toString('base64'));assert.throws(()=>core.commitInput(),/EMPTY_OR_NOT_READY/);await core.join();assert.equal(socket.readyState,3);assert.equal(socket.sent.some(event=>event.type==='input_audio_buffer.append'||event.type==='input_audio_buffer.commit'),false);
 });
 test('audio upload drain has a local PCM/base64 horizon and closes a sub-budget stalled transport',async t=>{
@@ -660,7 +660,7 @@ test('Mac formal PTT PCM and voice_send produce a text-only reply without TTS or
  const d=(await work).processed_events[0]!;
  assert.equal(d.device_type,'mac');assert.equal(d.user_identity,'unknown');assert.equal(principalAttribution(d),null);
  assert.deepEqual(await ownerActionGrant(d),[]);assert.equal(await f.archive.validateEvidence(d),true);
- assert.deepEqual((await new OutputTargetAuthority(f.storage).read(d)).output_modes,['text']);
+ assert.deepEqual((await new OutputTargetAuthority(f.storage,()=>f.runtime.workRecords()).read(d)).output_modes,['text']);
  await until(()=>f.creates()===1);
  let run:string|undefined;
  await until(async()=>{run=(await f.runtime.event(f.device,'session',d.processed_event_id)).admission.run_id??undefined;return Boolean(run);});
@@ -693,7 +693,7 @@ test('late clear and commit ACKs cannot erase newer manually appended input',asy
  const front=createFrontRealtimeSession({provider:'dashscope',model:'qwen3.8-omni-flash-realtime',dialect:'nested-audio',transcription_model:'qwen3-asr-flash-realtime',region:'cn-beijing',
   endpoint:'wss://workspace.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime',voice:'test-call-voice',apiKey:'synthetic-offline-only',WebSocket:Socket,
   manualTurns:true,instructions:'call',onEvent:()=>{}});
- t.after(async()=>{front.close();await front.join();});await front.connect();const socket=Socket.sockets.at(-1)!;
+ scope(t).defer(async()=>{front.close();await front.join();});await front.connect();const socket=Socket.sockets.at(-1)!;
  front.appendAudio(pcm.toString('base64'));front.clearInput();front.appendAudio(pcm.toString('base64'));
  socket.incoming({type:'input_audio_buffer.cleared'});assert.doesNotThrow(()=>front.commitInput(),'late clear ACK does not clear newer input');
  front.appendAudio(pcm.toString('base64'));socket.incoming({type:'input_audio_buffer.committed',item_id:'earlier'});
@@ -706,7 +706,7 @@ test('aborted queued call progress injects no stale item and leaves the final re
  const front=createFrontRealtimeSession({provider:'dashscope',model:'qwen3.8-omni-flash-realtime',dialect:'nested-audio',transcription_model:'qwen3-asr-flash-realtime',region:'cn-beijing',
   endpoint:'wss://workspace.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime',voice:'test-call-voice',apiKey:'synthetic-offline-only',WebSocket:Socket,
   manualTurns:true,instructions:'call',onEvent:()=>{}});
- t.after(async()=>{front.close();await front.join();});await front.connect();const socket=Socket.sockets.at(-1)!;
+ scope(t).defer(async()=>{front.close();await front.join();});await front.connect();const socket=Socket.sockets.at(-1)!;
  const first=front.respond('先前正在播放的回复');await until(()=>socket.sent.some(e=>e.type==='conversation.item.create'));
  socket.incoming({type:'conversation.item.created',item:socket.sent.find(e=>e.type==='conversation.item.create')!.item});
  await until(()=>socket.sent.some(e=>e.type==='response.create'));
@@ -740,7 +740,7 @@ test(`formal ${device_type} PTT scores ${verdict} through the unified registry b
  const audio=Buffer.alloc((speech+4096)*2);for(let n=0;n<speech;n++)audio.writeInt16LE(1,n*2);
  const f=await voiceFixture(t,true,true,device_type==='mac',{device_type,audio,
   identity:async(request,signal)=>({result:await worker.analyzeIdentity(request,signal),capability:sherpaAudioCapability(engine,true,'turn')})});
- registry=new VoiceprintRegistry(f.storage,engine.speaker_model);t.after(()=>registry.close());
+ registry=new VoiceprintRegistry(f.storage,engine.speaker_model);scope(t).defer(()=>registry.close());scope(t).defer(()=>f.runtime.close());
  const fileVoice=new Float32Array(32);fileVoice[4]=1;
  await registry.enrollOwner({speaker_model:engine.speaker_model,channel:'file',mode:'replace',samples:Array.from({length:5},()=>({embedding:fileVoice,speech_ms:2000}))});
  await registry.enrollOwner({speaker_model:engine.speaker_model,channel:device_type==='phone'?'phone_app':'mac',mode:'replace',samples:Array.from({length:5},()=>({embedding:axis(1),speech_ms:2000}))});
@@ -748,10 +748,10 @@ test(`formal ${device_type} PTT scores ${verdict} through the unified registry b
  assert.equal(other.kind,'speaker');
  await f.runtime.configureTimeline({directory:join(f.storage.root,'timeline')});
  const phone=device_type==='phone'?f.device:await f.runtime.authenticate('phone-token');
- t.after(await f.runtime.watchCare(phone,async()=>true));
+ scope(t).defer(await f.runtime.watchCare(phone,async()=>true));
  const updates:import('../src/runtime.ts').PendingVoiceConfirmation[][]=[],deliveredAt:number[]=[];
  const watchStartedAt=Date.now();
- const unwatch=await f.runtime.watchVoiceConfirmations(phone,async pending=>{updates.push(pending);deliveredAt.push(Date.now());},error=>{throw error;});t.after(unwatch);
+ const unwatch=await f.runtime.watchVoiceConfirmations(phone,async pending=>{updates.push(pending);deliveredAt.push(Date.now());},error=>{throw error;});scope(t).defer(unwatch);
  const a=await f.append(),work=f.process(a.event),record=await f.final();
  await f.runtime.confirmFormalVoice(f.device,'session','voice-op',{candidate_ref:record.candidate_ref,candidate_revision:record.candidate_revision,
   window_ref:record.window_ref,selected_input_sha256:record.selected_input_sha256,transcript_sha256:sha256(String(record.candidate.event.transcript))});
@@ -815,7 +815,7 @@ test('restart preserves an immutable legacy PTT final and does not rescore or re
   window_ref:record.window_ref,selected_input_sha256:record.selected_input_sha256,transcript_sha256:sha256(String(record.candidate.event.transcript))});
  const d=(await work).processed_events[0]!;assert.equal(d.processing.path_id,'voice_frontend');assert.deepEqual(d.speakers,[]);
  const key=digest([d.raw_ref,d.segment_id,1]),before=await f.storage.read('processed-media-inputs',key);
- const restarted=new MediaProcessor(f.storage,new Map(),f.processor.config);t.after(()=>restarted.close());
+ const restarted=new MediaProcessor(f.storage,new Map(),f.processor.config);scope(t).defer(()=>restarted.close());
  const [segment,request,text,candidateRef,requestRef,model]=captured!;
  const restored=await restarted.finalizeVoice(segment,request,text,candidateRef,requestRef,model,new AbortController().signal,async()=>{throw new Error('LEGACY_FINAL_MUST_NOT_BE_RESCORED');});
  assert.deepEqual(restored,d);assert.equal(restored.revision,1);
@@ -827,7 +827,7 @@ test('owner deletion fences a late real voice candidate and legacy candidate rea
  const committed=Promise.withResolvers<void>(),saved=Promise.withResolvers<VoiceRecord>();
  const send=Socket.prototype.send,publish=f.storage.publish.bind(f.storage);
  Socket.prototype.send=function(wire:string){send.call(this,wire);if(JSON.parse(wire).type==='input_audio_buffer.commit')committed.resolve();};
- t.after(()=>{Socket.prototype.send=send;f.storage.publish=publish;});
+ scope(t).defer(()=>{Socket.prototype.send=send;f.storage.publish=publish;});
  f.storage.publish=async(namespace,key,bytes)=>{const result=await publish(namespace,key,bytes);
   if(namespace==='voice-transcripts')saved.resolve(JSON.parse(Buffer.from(result).toString()) as VoiceRecord);return result;};
  const work=f.process(a.event).catch(error=>error);
@@ -855,13 +855,13 @@ test('source revocation probe precedes a consistent snapshot of newly persisted 
  const f=await voiceFixture(t),a=await f.append(),committed=Promise.withResolvers<void>();
  const send=Socket.prototype.send,read=f.storage.read.bind(f.storage);
  Socket.prototype.send=function(wire:string){send.call(this,wire);if(JSON.parse(wire).type==='input_audio_buffer.commit')committed.resolve();};
- t.after(()=>{Socket.prototype.send=send;f.storage.read=read;});
+ scope(t).defer(()=>{Socket.prototype.send=send;f.storage.read=read;});
  const work=f.process(a.event).catch(error=>error);
  await committed.promise;
  f.socket()!.incoming({type:'conversation.item.input_audio_transcription.completed',item_id:'snapshot:first',transcript:'first candidate'});
  const first=await f.service.voiceCandidates(f.device,'voice-op');assert.equal(first.length,1);
  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();let armed=true;
- t.after(()=>release.resolve());
+ scope(t).defer(()=>release.resolve());
  f.storage.read=async(namespace,key)=>{
   if(armed&&namespace==='owner-deletions'&&key===a.event.raw_ref.slice(3)){armed=false;entered.resolve();await release.promise;}
   return read(namespace,key);

@@ -252,6 +252,11 @@ class HudUiTest {
         assertEquals(HudTransition(costAccepted), reduceHud(costAccepted, HudGesture.LongClick, call, 0))
     }
 
+    @Test fun avatarConsentShowsTheConfiguredPriceAndScope() {
+        assertEquals("费用 每分钟 1 元\n仅本次通话", avatarConsentText(AvatarQuote("q", "每分钟 1 元", "仅本次通话")))
+        assertTrue(avatarConsentText(null).startsWith("开启数字人可能产生费用"))
+    }
+
     @Test fun cameraAndAvatarControlsUseTheirOwnReceipts() {
         val call = paired.copy(callId = "call", avatarPhase = "Waiting")
         assertEquals("等待画面", avatarLabel(call))
@@ -265,6 +270,52 @@ class HudUiTest {
         assertEquals("AVATAR_OFF", reduceHud(menu, HudGesture.Click, call, 0).action)
         assertEquals("CAMERA", reduceHud(menu.copy(focus = 1), HudGesture.Click, call, 0).action)
         assertEquals(listOf("AVATAR", "CAMERA", "MUTE", "STOP"), hudMenu(call).map { it.action })
+    }
+
+    @Test fun clearMovementAndIdleNavClearStaleRouteWhileRideNavPreservesPreFixNavigation() {
+        val route = JSONObject("""{"operation":"nav_route","coordinate_system":"wgs84","nav_id":"n","revision":1,"mode":"bicycling","destination":{"name":"西湖"},"total_m":1000,"total_s":300,"steps":[{"polyline":[{"lat":31.23,"lng":121.47},{"lat":31.231,"lng":121.47}]}],"overview":{"version":1,"selected":0,"show":true,"alternatives":[{"total_m":1200,"total_s":360,"polyline":[{"lat":31.23,"lng":121.47},{"lat":31.232,"lng":121.47}]}]}}""")
+        val message = HudCard("message", "微信", listOf("到家说一声"), 1, Long.MAX_VALUE)
+        val started = paired.copy(cards = listOf(message)).move(route, 1000)
+        // Pre-GPS ride_nav without nav retains navigation and route overview.
+        val preFix = started.move(JSONObject().put("operation", "move_hud").put("kind", "ride_nav").put("at", "t"), 1100)
+        assertNotNull(preFix.nav); assertNotNull(preFix.navigationRoute); assertEquals(3000L, preFix.routeOverviewUntil)
+        // Switching to ride-only or idle clears navigationRoute so stale alternatives never hijack slides.
+        val rideOnly = preFix.move(JSONObject().put("operation", "move_hud").put("kind", "ride").put("at", "t"), 1200)
+        assertNull(rideOnly.nav); assertNull(rideOnly.navigationRoute); assertEquals(0L, rideOnly.routeOverviewUntil)
+        assertEquals(HudTransition(HudScreen.Move(1)), reduceHud(HudScreen.Move(0), HudGesture.Forward, rideOnly, 1200))
+        val summary = started.move(JSONObject().put("operation", "ride_summary").put("distance_m", 500), 1300)
+        assertNull(summary.navigationRoute); assertNull(summary.nav); assertNull(summary.ride)
+        val cleared = started.move(frame("ride_nav"), 1400).move(JSONObject().put("operation", "move_say").put("text", "右转"), 1400).clearMovement()
+        assertNull(cleared.ride); assertNull(cleared.nav); assertNull(cleared.navigationRoute); assertNull(cleared.navigationFix)
+        assertNull(cleared.say); assertNull(cleared.summary); assertEquals(0L, cleared.routeOverviewUntil)
+        assertEquals(HudScreen.Card("message"), reconcileHud(HudScreen.Move(), visibleHud(cleared, 1400)))
+    }
+
+    @Test fun reconcileHudLeavesSummaryWhenClearMovementClearsSummary() {
+        val summary = JSONObject().put("operation", "ride_summary").put("distance_m", 1000)
+        val message = HudCard("message", "微信", listOf("到家说一声"), 1, Long.MAX_VALUE)
+        val ended = paired.move(summary, 5000)
+        val shown = HudScreen.Summary(ended.summaryAt)
+        assertEquals(shown, reconcileHud(shown, ended))
+        assertEquals(HudScreen.Idle, reconcileHud(shown, ended.clearMovement()))
+        assertEquals(HudScreen.Card("message"), reconcileHud(shown, ended.copy(cards = listOf(message)).clearMovement()))
+        assertEquals(HudScreen.Pairing(), reconcileHud(shown, ended.copy(paired = false).clearMovement()))
+        assertEquals(HudScreen.Locked, reconcileHud(shown, ended.copy(paymentLock = GlassesLockState(enabled = true, locked = true)).clearMovement()))
+    }
+
+    @Test fun approvePermissionGateAppliesOnlyToCallAcceptCommands() {
+        val callOffer = HudCard("offer", "来电", emptyList(), 2, Long.MAX_VALUE, actions = listOf(
+            HudAction("accept", "接听", JSONObject().put("operation", "call_offer_answer").put("offer_id", "o1").put("answer", "accept")),
+            HudAction("decline", "拒绝", JSONObject().put("operation", "call_offer_answer").put("offer_id", "o1").put("answer", "decline"))))
+        val choice = HudCard("choice", "午饭", emptyList(), 1, Long.MAX_VALUE, actions = listOf(
+            HudAction("shop-a", "甲店", JSONObject().put("operation", "card_answer").put("card_id", "choice").put("option_id", "shop-a"))))
+        val care = HudCard("care", "安全确认", emptyList(), 2, Long.MAX_VALUE, actions = listOf(
+            HudAction("safe", "我安全", JSONObject().put("operation", "care_safe").put("care_id", "c1"))))
+        val state = paired.copy(cards = listOf(callOffer, choice, care))
+        assertTrue(approveStartsCapture(state, "offer", "accept"))
+        assertFalse(approveStartsCapture(state, "offer", "decline"))
+        assertFalse(approveStartsCapture(state, "choice", "shop-a"))
+        assertFalse(approveStartsCapture(state, "care", "safe"))
     }
 
 }

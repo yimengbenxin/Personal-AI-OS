@@ -20,8 +20,10 @@ import watchdog_platform
 CONFIG = '/etc/nginx/conf.d/default.conf'
 GUARD = '/etc/paios-roaming/paios_roaming_guard.js'
 FRONT_IMAGE = 'sha256:' + 'f' * 64
-NAMESPACE = ('release-watchdog', 'task-watchdog', 'frpc', 'owner-mac-relay', 'owner-mac-visitor', 'gateway', 'hermes', 'livekit')
-STARTED_BY_START = ('gateway', 'hermes', 'livekit', 'task-watchdog', 'owner-mac-relay', 'owner-mac-visitor', 'frpc')
+NAMESPACE = ('release-watchdog', 'task-watchdog', 'frpc', 'owner-mac-relay', 'owner-mac-visitor',
+             'gateway', 'hermes', 'livekit')
+STARTED_BY_START = ('gateway', 'hermes', 'livekit', 'task-watchdog', 'owner-mac-relay',
+                    'owner-mac-visitor', 'frpc')
 
 
 class Docker:
@@ -117,9 +119,11 @@ def stack(tmp_path, monkeypatch):
     root = tmp_path / 'srv/paios'
     stack = SimpleNamespace(root=root, tls=root / 'tls', live=root / 'front-live')
     stack.current, stack.previous, stack.pinned = (root / 'releases' / name for name in ('07846c83', 'e7d0ea7b', '171093a5'))
+    contract = json.dumps({'service_roles': json.loads((ROOT / 'deploy/cloud/release-contract.json').read_text())['service_roles']})
     for selected in (stack.current, stack.previous, stack.pinned):
         (selected / '.release').mkdir(parents=True)
         (selected / 'deploy/cloud/.build').mkdir(parents=True)
+        (selected / 'deploy/cloud/release-contract.json').write_text(contract)
     for selected in (stack.current, stack.previous):
         (selected / '.release/env').write_text('PAIOS_PROJECT=paios\nPAIOS_TLS_DIR=' + str(stack.tls) + '\n')
     stack.tls.mkdir()

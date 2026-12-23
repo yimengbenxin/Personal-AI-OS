@@ -1,5 +1,5 @@
 """A failed N16 boot after the real v3 open retains the candidate and never starts N15."""
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 import fcntl
 import json
 from pathlib import Path
@@ -41,6 +41,9 @@ class N16ForwardOnly(unittest.TestCase):
             root = Path(folder).resolve()
             for name in ('old', 'candidate'):
                 (root / 'releases' / name / '.release').mkdir(parents=True)
+                (root / 'releases' / name / 'deploy/cloud').mkdir(parents=True)
+                (root / 'releases' / name / 'deploy/cloud/release-contract.json').write_text(
+                    json.dumps({'service_roles': contract['service_roles']}))
             current, candidate = root / 'releases/old', root / 'releases/candidate'
             (root / 'current').symlink_to(current)
             images = {role: 'sha256:' + 'a' * 64 for role in ('front', 'gateway', 'hermes', 'workshop', 'watchdog')}
@@ -55,7 +58,7 @@ class N16ForwardOnly(unittest.TestCase):
             script = ('import {Timeline} from ' + json.dumps((ROOT / '01-product-half-finished/backend/services/'
                 'personal-aios-integration/src/timeline.ts').as_uri()) + ';'
                 'const timeline=new Timeline({directory:process.argv[1]});await timeline.close();')
-            def start(h, rel, run, receipt):
+            def start(h, rel, run, receipt, before_services=None, migrate=False):
                 started.append(rel.name)
                 subprocess.run(['node', '--input-type=module', '-e', script, str(store)], check=True,
                                capture_output=True, text=True)
@@ -88,6 +91,9 @@ def test_owner_hold_retires_running_n15_watchdog_before_flip_and_timer_expiry(tm
     stack = Stack(tmp_path, monkeypatch, fail_start=True)
     old, candidate, older = (stack.root / 'releases' / name for name in ('old', 'cand', 'older'))
     (older / '.release').mkdir(parents=True)
+    (older / 'deploy/cloud').mkdir(parents=True)
+    (older / 'deploy/cloud/release-contract.json').write_text(
+        json.dumps({'service_roles': json.loads((ROOT / 'deploy/cloud/release-contract.json').read_text())['service_roles']}))
     watchdog_platform.point(stack.root, 'previous', older)
     armed = stack.host.state / 'release.json'
     previous = {**record(), 'root': str(stack.root), 'candidate_release': str(old),
@@ -169,7 +175,7 @@ def timeline_stack(tmp_path, monkeypatch, schema='paios.timeline-store.v2', fail
     contract.pop('task_watchdog', None)
     contract['store_backup']['schema'] = contract_schema
     declaration = candidate / 'deploy/cloud/release-contract.json'
-    declaration.parent.mkdir(parents=True)
+    declaration.parent.mkdir(parents=True, exist_ok=True)
     declaration.write_text(json.dumps(contract))
     owner = tmp_path / 'owner'; (owner / 'timeline').mkdir(parents=True)
     store = owner / 'timeline/timeline.sqlite'
@@ -225,7 +231,7 @@ def test_normal_upgrade_retires_watchdog_and_backs_up_wal_before_open(tmp_path, 
     writer.execute('PRAGMA journal_mode=WAL')
     writer.execute("INSERT INTO facts VALUES ('WAL fact')"); writer.commit()
     original = release.start
-    def start(host, selected, run, receipt):
+    def start(host, selected, run, receipt, **kwargs):
         assert not armed.exists()
         backup = Path(receipt['timeline_backup'])
         assert backup.stat().st_mode & 0o777 == 0o600
@@ -234,7 +240,7 @@ def test_normal_upgrade_retires_watchdog_and_backs_up_wal_before_open(tmp_path, 
             assert db.execute("SELECT value FROM meta WHERE key='schema'").fetchone()[0].endswith('.v2')
         with sqlite3.connect(store) as db:
             db.execute("UPDATE meta SET value='paios.timeline-store.v3'")
-        return original(host, selected, run, receipt)
+        return original(host, selected, run, receipt, **kwargs)
     monkeypatch.setattr(release, 'start', start)
     try:
         with stack.host.locked() as lock:
@@ -269,7 +275,7 @@ def test_upgrade_from_an_older_declared_target_backs_up_and_disables_rollback(tm
     contract = json.loads((candidate / 'deploy/cloud/release-contract.json').read_text())
     contract['store_backup'].update(schema='paios.timeline-store.v2', target_schema='paios.timeline-store.v2',
                                     migration_schemas=['paios.timeline-store.v1'])
-    declaration = old / 'deploy/cloud/release-contract.json'; declaration.parent.mkdir(parents=True)
+    declaration = old / 'deploy/cloud/release-contract.json'; declaration.parent.mkdir(parents=True, exist_ok=True)
     declaration.write_text(json.dumps(contract))
     with stack.host.locked() as lock:
         receipt = release.switch(stack.host, candidate, lock)
@@ -296,8 +302,10 @@ def test_v3_rejects_legacy_target_before_stopping_or_moving(tmp_path, monkeypatc
             (old / '.release/accepted.json').write_text((candidate / '.release/accepted.json').read_text())
             release.switch(stack.host, old, lock)
         elif operation == 'watchdog':
+            previous_compose = old / '.release/watchdog-drill-1.compose.json'
+            previous_compose.write_text(json.dumps({'services': stack.host.definition(old)['services']}))
             contract = {**record(), 'root': str(stack.root), 'candidate_release': str(candidate),
-                        'previous_release': str(old)}
+                        'previous_release': str(old), 'previous_compose': str(previous_compose)}
             (stack.host.state / 'release.json').write_text(json.dumps(contract))
             platform = watchdog_platform.Platform(stack.host.state); platform.lock = lock
             monkeypatch.setattr(release.release_compose, 'command', lambda *a, **k: ['compose-fixture'])
@@ -312,7 +320,7 @@ def test_v3_rejects_legacy_target_before_stopping_or_moving(tmp_path, monkeypatc
 def test_v3_to_v3_keeps_normal_switch_and_rollback(tmp_path, monkeypatch, fail_start):
     stack, old, candidate, store = timeline_stack(tmp_path, monkeypatch, 'paios.timeline-store.v3',
                                                   fail_start=fail_start, contract_schema='paios.timeline-store.v3')
-    declaration = old / 'deploy/cloud/release-contract.json'; declaration.parent.mkdir(parents=True)
+    declaration = old / 'deploy/cloud/release-contract.json'; declaration.parent.mkdir(parents=True, exist_ok=True)
     declaration.write_text((candidate / 'deploy/cloud/release-contract.json').read_text())
     with stack.host.locked() as lock:
         if fail_start:
@@ -330,7 +338,7 @@ def test_v3_to_v3_keeps_normal_switch_and_rollback(tmp_path, monkeypatch, fail_s
 def test_v3_to_v3_recovers_after_writer_stop_fails(tmp_path, monkeypatch, operation):
     stack, old, candidate, store = timeline_stack(tmp_path, monkeypatch, 'paios.timeline-store.v3',
                                                   contract_schema='paios.timeline-store.v3')
-    declaration = old / 'deploy/cloud/release-contract.json'; declaration.parent.mkdir(parents=True)
+    declaration = old / 'deploy/cloud/release-contract.json'; declaration.parent.mkdir(parents=True, exist_ok=True)
     declaration.write_text((candidate / 'deploy/cloud/release-contract.json').read_text())
     if operation == 'manual':
         watchdog_platform.point(stack.root, 'previous', candidate)
@@ -416,14 +424,16 @@ def test_backup_failure_recovers_only_a_compatible_current_writer(tmp_path, monk
     watchdog_platform.point(stack.root, 'previous', candidate)
     before = stack.pointers()
     if unopened_current:
-        declaration = old / 'deploy/cloud/release-contract.json'; declaration.parent.mkdir(parents=True)
+        declaration = old / 'deploy/cloud/release-contract.json'; declaration.parent.mkdir(parents=True, exist_ok=True)
         declaration.write_text((candidate / 'deploy/cloud/release-contract.json').read_text())
     armed = stack.host.state / 'release.json'
-    contract = {**record(), 'root': str(stack.root), 'candidate_release': str(old),
-                'previous_release': str(candidate)}
-    armed.write_text(json.dumps(contract))
     services = stack.host.definition(old)['services']
-    services.update({name: {} for name in ('hermes', 'workshop', 'workshop-link', 'release-watchdog')})
+    services.update({name: {'image': 'sha256:' + 'a' * 64} for name in ('hermes', 'workshop', 'workshop-link', 'release-watchdog')})
+    previous_compose = candidate / '.release/watchdog-drill-1.compose.json'
+    previous_compose.write_text(json.dumps({'services': services}))
+    contract = {**record(), 'root': str(stack.root), 'candidate_release': str(old),
+                'previous_release': str(candidate), 'previous_compose': str(previous_compose)}
+    armed.write_text(json.dumps(contract))
     active = {'gateway', 'hermes', 'workshop', 'workshop-link', 'release-watchdog'}
     def run(args, **options):
         if args[0] == 'ps':
@@ -473,7 +483,7 @@ def test_backup_failure_recovers_only_a_compatible_current_writer(tmp_path, monk
 
 def test_preflip_recovery_that_opens_v3_keeps_prior_watchdog_retired(tmp_path, monkeypatch):
     stack, old, candidate, store = timeline_stack(tmp_path, monkeypatch)
-    declaration = old / 'deploy/cloud/release-contract.json'; declaration.parent.mkdir(parents=True)
+    declaration = old / 'deploy/cloud/release-contract.json'; declaration.parent.mkdir(parents=True, exist_ok=True)
     declaration.write_text((candidate / 'deploy/cloud/release-contract.json').read_text())
     armed = stack.host.state / 'release.json'; armed.write_text(json.dumps(record()))
     stack.host.definition(old)['services']['release-watchdog'] = {}
@@ -562,3 +572,42 @@ def test_disabled_timeline_with_orphan_wal_is_data_loss_not_an_unused_store(tmp_
         release.switch(stack.host, candidate, lock)
     assert stack.pointers() == ('old', None) and stack.started == [] and 'stop' not in stack.events
     assert not store.exists() and wal.read_bytes() == b'synthetic orphan WAL evidence'
+
+
+def test_timeline_probe_reads_and_backs_up_checkpointed_wal_in_readonly_dir(tmp_path, monkeypatch):
+    import release_migrations
+    stack, old, candidate, store = timeline_stack(tmp_path, monkeypatch, 'paios.timeline-store.v3')
+    contract = release_migrations.timeline_contract(candidate)
+    with closing(sqlite3.connect(store)) as writer:
+        writer.execute('PRAGMA journal_mode=WAL')
+        writer.execute("INSERT INTO facts VALUES ('checkpointed WAL fact')")
+        writer.commit()
+    sidecars = [store.with_name(store.name + suffix) for suffix in ('-wal', '-shm', '-journal')]
+    assert store.read_bytes()[18:20] == b'\x02\x02' and not any(p.exists() for p in sidecars)
+    backup = tmp_path / 'backup/timeline.sqlite'; backup.parent.mkdir()
+    store.chmod(0o400); store.parent.chmod(0o500)
+    try:
+        assert release_migrations.timeline_observe(stack.host, old, contract) == 'paios.timeline-store.v3'
+        assert release_migrations.timeline_observe(
+            stack.host, old, contract, backup=backup, expected='paios.timeline-store.v3') == 'paios.timeline-store.v3'
+        assert not any(p.exists() for p in sidecars)
+    finally:
+        store.parent.chmod(0o700); store.chmod(0o600)
+    with closing(sqlite3.connect(backup)) as db:
+        assert db.execute("SELECT value FROM meta WHERE key='schema'").fetchone()[0] == 'paios.timeline-store.v3'
+        assert db.execute('SELECT value FROM facts').fetchall() == [('owner fact',), ('checkpointed WAL fact',)]
+    # With -wal present, the same store stays on mode=ro so committed WAL frames are never ignored.
+    writer = sqlite3.connect(store)
+    writer.execute('PRAGMA wal_autocheckpoint=0')
+    writer.execute("INSERT INTO facts VALUES ('active WAL fact')"); writer.commit()
+    wal_backup = tmp_path / 'backup/timeline-wal.sqlite'
+    try:
+        assert sidecars[0].exists()
+        store.parent.chmod(0o500)
+        assert release_migrations.timeline_observe(
+            stack.host, old, contract, backup=wal_backup, expected='paios.timeline-store.v3') == 'paios.timeline-store.v3'
+    finally:
+        store.parent.chmod(0o700); writer.close()
+    with closing(sqlite3.connect(wal_backup)) as db:
+        assert db.execute('SELECT value FROM facts').fetchall() == [
+            ('owner fact',), ('checkpointed WAL fact',), ('active WAL fact',)]

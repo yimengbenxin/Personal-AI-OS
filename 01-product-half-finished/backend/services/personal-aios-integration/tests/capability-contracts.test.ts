@@ -5,8 +5,10 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {spawnSync} from 'node:child_process';
 import Ajv2020Module from 'ajv/dist/2020.js';
+import {TOOL_EXPOSURE} from '../src/capability/scope.ts';
 import {admitReceipt} from '../src/capability/receipt.ts';
 import {bundledPackagePolicies} from '../src/capability/packages.ts';
+import {prepareWechatNameRecipient} from '../../../../../capability/contracts/send-recipient.ts';
 import * as sdk from '../../../../../capability/sdk/ts/receipt.ts';
 import {desktopReceipt} from '../../../../../capability/packages/desktop/server/receipt.ts';
 
@@ -22,8 +24,34 @@ const receiptExample = (name: string): sdk.Receipt => read(`examples/receipts/${
 const pluginExample = (name = 'mijia') => read(`examples/${name}/plugin.json`);
 const extension = (plugin: ReturnType<typeof pluginExample>) => plugin.extensions['ai.yimi.capability'];
 
+test('WeChat name consent preserves display spelling and uses the NFC name scope',()=>{
+  for(const raw of ['李四',' wechat: 李四 ','WEIXIN: name:李四','name: 李四'])
+    assert.deepEqual(prepareWechatNameRecipient(raw),{target:'wechat:name:李四',display_name:'李四'});
+  assert.deepEqual(prepareWechatNameRecipient('e\u0301'),{target:'wechat:name:é',display_name:'e\u0301'});
+  for(const raw of [null,'','  ','😀','搜索','id:wxid_1','wechat:id:wxid_1'])
+    assert.throws(()=>prepareWechatNameRecipient(raw),/SEND_RECIPIENT_UNRESOLVED/);
+});
+
 test('native tool impact classes cover every scoped tool and use the fixed catalogue', () => {
   const policy = read('native-tool-scope.v1.json');
+  const {bridge_tools, listing, scopes} = TOOL_EXPOSURE;
+  assert.equal(listing, 'off');
+  assert.deepEqual(bridge_tools, ['tool_search', 'tool_describe', 'tool_call']);
+  assert.deepEqual(bridge_tools.map(name => policy.tool_effects[name]), ['observe', 'observe', 'workspace']);
+  assert.deepEqual(Object.keys(scopes).sort(), ['build', 'care', 'guest', 'owner', 'owner_uncertain']);
+  for (const [scope, exposure] of Object.entries(scopes)) {
+    const allowed = scope === 'owner' ? policy.conversation_tools : policy.restricted_tools[scope];
+    const layered = scope === 'owner' || scope === 'build';
+    assert.equal(exposure.mode, layered ? 'two_layer' : 'direct');
+    for (const name of bridge_tools) assert.equal(allowed.includes(name), layered);
+    if (exposure.mode === 'two_layer') {
+      assert.deepEqual(exposure.direct_core_tools, [...(scope === 'owner' ? ['delegate_task', 'clarify'] : []), 'skills_list', 'skill_view']);
+      const all: string[] = [...exposure.direct_core_tools, ...bridge_tools, ...exposure.deferred_core_tools];
+      assert.equal(new Set(all).size, all.length);
+      for (const name of [...Object.values(policy.action_toolsets).flat(), 'execute_code', 'skill_manage'])
+        assert.ok(exposure.deferred_core_tools.includes(String(name)));
+    }
+  }
   const names = new Set<string>([...policy.conversation_tools,
     ...Object.keys(policy.conversation_tool_actions ?? {}),
     ...Object.values(policy.restricted_tools).flat() as string[],

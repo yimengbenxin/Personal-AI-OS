@@ -30,7 +30,7 @@ metadata:
 
 删除只用 `trash`，移到废纸篓，可以恢复；不使用 `rm -rf`，不清空废纸篓。主人直接要求或已设定的定时任务不另开确认卡。
 
-做表格/文档：在离线工坊里生成到 `$OUT`（先用 `terminal` 执行 `echo $OUT`），openpyxl/python-docx/pypdf 已装好。`terminal` 和 `file` 都在离线工坊执行，不在 Hermes 容器里。离线工坊不能上网，`/workshop` 只读。需要原文件时先 `upload_to_workshop`（在 `/owner/in/…`）；读文字优先在电脑完成。做好后以 `0644` 保存到 `$OUT`，再 `save_from_workshop` 存到「文稿/依米」。缺工具时用 build 任务在联网工坊里做好（不带主人资料），再回来离线用。输出按保留期自动清理。遇到 `WORKSHOP_FILE_UNREADABLE`，在离线工坊把待保存输出改为 `0644` 后再保存。
+做表格/文档：在隔离工坊里生成到 `$OUT`（先用 `terminal` 执行 `echo $OUT`），openpyxl/python-docx/pypdf 已装好。`terminal` 和 `file` 都在隔离工坊执行，不在 Hermes 容器里。工坊允许公网访问，iptables 阻断私网、宿主和控制面；`/workshop` 可写，主人原文件经 `upload_to_workshop` 后在 `/owner/in/…` 只读，不把主人资料写进工具目录或发往外部服务；读文字优先在电脑完成。做好后以 `0644` 保存到 `$OUT`，再 `save_from_workshop` 存到「文稿/依米」。输出按保留期自动清理。遇到 `WORKSHOP_FILE_UNREADABLE`，在工坊把待保存输出改为 `0644` 后再保存。
 
 按实际工具结果汇报文件位置、数量、合计和未确定的项。例如「放在电脑的 文稿/依米 里了，12 张发票，合计 ¥…」。只接收或部分完成不算办好。
 

@@ -88,20 +88,31 @@ test('composition prepares an immutable projection, retains busy effective, then
     assert.equal(f.current().revision,2);assert.equal(calls,2);
   }finally{await resources.close();f.close();}
 });
-test('an explicitly selected remote builder receives its authority profile rather than the co-resident workshop',async t=>{
-  const f=fixture(),resources=openModelSettingsResources(f.directory,{...f.config,build_profile:'builder',
-    build_activation_url:'https://builder.example'},'http://127.0.0.1:9999','fake-service-key-at-least24');
+test('build group activation uses the fixed workshop profile and requires both Hermes and builder acknowledgement over loopback HTTP',async t=>{
+  const f=fixture();
+  for(const invalid of ['https://127.0.0.1:18664','http://localhost:18664','http://192.0.2.10:18664','http://127.0.0.1','http://127.0.0.1:18664/extra','http://user@127.0.0.1:18664']){
+    assert.throws(()=>openModelSettingsResources(f.directory,{...f.config,build_activation_url:invalid},'http://127.0.0.1:9999','fake-service-key-at-least24'),/MODEL_SETTINGS_BUILD_TARGET_INVALID/);
+  }
+  const resources=openModelSettingsResources(f.directory,{...f.config,build_activation_url:'http://127.0.0.1:18664'},'http://127.0.0.1:9999','fake-service-key-at-least24');
+  let builderStatus=503;
+  const seen:string[]=[];
   try{
     t.mock.method(globalThis,'fetch',async(url:unknown,init:RequestInit)=>{
-      assert.equal(url,'https://builder.example/api/model-settings/activate');
-      const body=JSON.parse(String(init.body));assert.equal(body.projections[0].profile,'builder');
-      assert.equal(body.projections[0].config.model.default,'new-builder');
+      const target=String(url);seen.push(target);
+      const body=JSON.parse(String(init.body));assert.equal(body.projections[0].profile,'workshop');
+      assert.equal(body.projections[0].config.model.default,'new-workshop');
+      if(target==='http://127.0.0.1:18664/api/model-settings/activate'&&builderStatus!==200)
+        return Response.json({error:'busy'},{status:builderStatus});
       return Response.json({status:'effective',revision:2});
     });
-    const draft=resources.authority.draft(actor,{expected_revision:1,roles:[{...f.snapshot.roles[2]!,model_id:'new-builder'}]});
-    resources.authority.commitDraft(actor,draft.draft_id,'builder');
+    const draft=resources.authority.draft(actor,{expected_revision:1,roles:[{...f.snapshot.roles[1]!,model_id:'new-workshop'}]});
+    resources.authority.commitDraft(actor,draft.draft_id,'workshop');
+    assert.equal((await resources.authority.activateIdle('build',true)).status,'failed');
+    assert.equal(f.current('build').revision,1);
+    builderStatus=200;seen.length=0;
     assert.equal((await resources.authority.activateIdle('build',true)).effective,2);
-    assert.equal(f.current('build').profile,'builder');assert.equal(f.current('build').revision,2);
+    assert.deepEqual(seen,['http://127.0.0.1:9999/api/model-settings/activate','http://127.0.0.1:18664/api/model-settings/activate']);
+    assert.equal(f.current('build').profile,'workshop');assert.equal(f.current('build').revision,2);
     assert.equal(f.current().revision,1);
   }finally{await resources.close();f.close();}
 });

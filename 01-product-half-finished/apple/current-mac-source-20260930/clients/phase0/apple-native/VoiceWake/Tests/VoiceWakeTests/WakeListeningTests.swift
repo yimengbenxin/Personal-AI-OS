@@ -250,6 +250,63 @@ final class WakeListeningTests: XCTestCase {
         wait(for: [completed, wake], timeout: 0.15)
         XCTAssertEqual(controller.phase, .localReady)
     }
+
+    func testInitialModelSelectionSkipsDuplicateSelectModelAndFencesColdLoadRaces() throws {
+        let installed = try WakeWordDetector.installedModelID()
+        let loadCount = WakeCounter()
+        let firstEntered = expectation(description: "initial factory entered")
+        let firstGate = DispatchSemaphore(value: 0)
+        let secondLoaded = expectation(description: "replacement loaded")
+        secondLoaded.assertForOverFulfill = false
+        let controller = WakeListeningController(
+            factory: {
+                let n = loadCount.next()
+                if n == 1 { firstEntered.fulfill(); firstGate.wait() }
+                return FakeDetector()
+            },
+            onWake: { _ in },
+            onState: { phase, _ in if phase == .waitingForAudio { secondLoaded.fulfill() } },
+            initialModelSelection: installed
+        )
+        controller.setEnabled(true)
+        wait(for: [firstEntered], timeout: 2)
+        // Same modelID as initialModelSelection must not trigger a second load.
+        controller.selectModel(installed)
+        // Call opening during cold load + replacement fences stale initial load via modelVersion.
+        controller.setCallPhase(.opening)
+        controller.replaceDetector {
+            _ = loadCount.next()
+            return FakeDetector { true }
+        }
+        firstGate.signal()
+        controller.setCallPhase(.closed)
+        wait(for: [secondLoaded], timeout: 2)
+        XCTAssertEqual(controller.phase, .waitingForAudio)
+        let wake = expectation(description: "replacement detector wins over stale initial load")
+        let raced = WakeListeningController(
+            factory: {
+                firstGate.wait()
+                return FakeDetector { false }
+            },
+            onWake: { _ in wake.fulfill() },
+            onState: { _, _ in },
+            initialModelSelection: installed
+        )
+        raced.setEnabled(true)
+        raced.selectModel(installed) // no-op
+        let replaced = expectation(description: "replaced ready")
+        replaced.assertForOverFulfill = false
+        raced.replaceDetector { replaced.fulfill(); return FakeDetector { true } }
+        firstGate.signal()
+        wait(for: [replaced], timeout: 2)
+        // Submit samples to prove the replacement detector (returns true) won, not the stale initial one (returns false).
+        let deadline = Date().addingTimeInterval(2)
+        while raced.phase != .waitingForAudio && raced.phase != .localReady && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        raced.submit(samples: [0], sampleRate: 16000)
+        wait(for: [wake], timeout: 2)
+    }
 }
 
 private final class CaptureClock: @unchecked Sendable {

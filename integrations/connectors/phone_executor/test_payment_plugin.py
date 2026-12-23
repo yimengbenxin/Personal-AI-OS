@@ -57,7 +57,6 @@ class PaymentPlugin(unittest.TestCase):
                 mock.patch.object(skill_registry, "register", lambda _: None), \
                 mock.patch.object(spillover, "register", lambda *_: None), \
                 mock.patch.object(effects_module, "register", lambda *_: None), \
-                mock.patch.object(effects_module, "check_effect", lambda *_: None), \
                 mock.patch.object(effects_module, "register_execution_gate", lambda _ctx, gate: gates.append(gate)), \
                 mock.patch.dict("os.environ", {"PAIOS_WORKSHOP_HOST": ""}):
             plugin.register(ctx)
@@ -68,9 +67,6 @@ class PaymentPlugin(unittest.TestCase):
         self.assertLessEqual(len(content), reporting[0].kwargs['max_chars'])
         # This matrix tests payment/source directives; Hermes tests exercise the real dispatch middleware.
         self.hook = gates[0]
-        check_effect_patch = mock.patch.object(effects_module, "check_effect", lambda *_: None)
-        check_effect_patch.start()
-        self.addCleanup(check_effect_patch.stop)
 
     def call(self, name, args):
         return self.hook(name, args, session_id="session-host", run_id="forged-kwargs")

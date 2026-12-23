@@ -92,9 +92,14 @@ final class MoveSessionSensors: NSObject, CLLocationManagerDelegate {
     func estimatedCadence(speedKmh: Double) -> Double? {
         cadence.estimate(speedKmh: speedKmh, at: ProcessInfo.processInfo.systemUptime)
     }
+    nonisolated static func normalizedCourse(_ course: CLLocationDirection) -> Double? {
+        guard course.isFinite, course >= 0 else { return nil }
+        let remainder = course.truncatingRemainder(dividingBy: 360)
+        return remainder == 0 ? 0 : remainder
+    }
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         let fixes = locations.map { MoveFix(position: MovePosition(lat: $0.coordinate.latitude, lng: $0.coordinate.longitude,
-            accuracy_m: $0.horizontalAccuracy, course_deg: $0.course >= 0 ? $0.course : nil),
+            accuracy_m: $0.horizontalAccuracy, course_deg: Self.normalizedCourse($0.course)),
             at: $0.timestamp, speedKmh: $0.speed >= 0 ? $0.speed * 3.6 : nil) }
         Task { @MainActor [weak self] in
             guard let self else { return }

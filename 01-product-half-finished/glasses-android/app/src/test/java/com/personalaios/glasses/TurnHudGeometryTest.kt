@@ -90,4 +90,12 @@ class TurnHudGeometryTest {
         val end = TurnHudGeometry.calculate(origin, 270.0, route, 0.0, 25.0)!!
         assertEquals(270.0, end.routeBearingDegrees, 0.00001)
     }
+
+    @Test fun progressAtGuardsShortRoutesAndClampsOutOfBoundsIndicesAndFractions() {
+        assertEquals(0.0, TurnHudGeometry.progressAt(emptyList(), 0, 0.5), 0.0)
+        assertEquals(0.0, TurnHudGeometry.progressAt(listOf(origin), 0, 0.5), 0.0)
+        val full = NavMetric.distance(north[0], north[1])
+        assertEquals(0.0, TurnHudGeometry.progressAt(north, -3, -1.0), 0.0)
+        assertEquals(full, TurnHudGeometry.progressAt(north, 99, 2.5), 0.001)
+    }
 }

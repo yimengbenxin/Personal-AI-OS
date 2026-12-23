@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: core
+ * responsibility: Guide phone-authorized voice enrollment through prompted recordings.
+ * invariants: Recording requires a live grant and finishing requires enough accepted samples.
+ * forbidden: Do not count rejected samples or accept stale operation results.
+ * entry_usage: Drive VoiceEnrollment with request(worn, locked), grant(message, now), tap(now), accept(message, now) and finish(now).
+ */
 package com.personalaios.glasses
 
 import org.json.JSONArray

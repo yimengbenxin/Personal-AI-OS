@@ -208,4 +208,10 @@ class MoveHudLayoutTest {
         assertNull(movementRejectionHint(JSONObject().put("request_operation", "call_open").put("error_code", "PHONE_NOT_CONNECTED")))
         assertNull(movementRejectionHint(JSONObject().put("request_operation", "ride_control").put("error_code", "FORBIDDEN")))
     }
+
+    @Test fun unknownNavigationManeuverFallsBackToStraightWithoutCrashing() {
+        val unknown = JSONObject(nav.toString()).put("maneuver", "future_roundabout")
+        val layout = moveHudLayout(HudState(nav = unknown))
+        assertEquals("直行 · 水印巷", layout.texts.single { it.role == "navigation_road" }.text)
+    }
 }

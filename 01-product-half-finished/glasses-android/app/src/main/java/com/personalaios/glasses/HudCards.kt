@@ -25,12 +25,12 @@ data class HudState(val status: String = "配置连接", val cards: List<HudCard
     val localWake: LocalWakeState = LocalWakeState.Off, val localWakeEnabled: Boolean = false, val phoneAudio: Boolean = false,
     val callPcmPublished: Boolean = false, val callClosing: Boolean = false, val callPlayback: Boolean = false, val callEnded: Boolean = false,
     val foregroundCalls: Set<String> = emptySet(), val backgroundWorkCount: Int? = null,
-    val avatarPhase: String = "Off", val recording: Boolean = false,
+    val avatarPhase: String = "Off", val avatarQuote: AvatarQuote? = null, val recording: Boolean = false,
     val conversation: CallConversation? = null, val conversationPending: CallModeRequest? = null, val conversationError: String? = null,
     val avatar: AvatarPortrait? = null, val ambientConfirmation: Boolean = false,
     val activities: List<ActivityCard> = emptyList(), val legacyProgressCovered: Boolean = false,
     val microphoneApplied: Microphone? = null, val ambientRequestedAt: Long = 0L, val ambientError: String? = null,
-    val companionReply: CompanionReplyLine? = null)
+    val companionReply: CompanionReplyLine? = null, val paying: Boolean = false)
 
 class HudCards(private val deviceId: String, val replies: FormalReplies = FormalReplies(deviceId),
     private val monotonic: () -> Long = android.os.SystemClock::elapsedRealtime,
@@ -70,6 +70,13 @@ class HudCards(private val deviceId: String, val replies: FormalReplies = Formal
                 activityHandler.postDelayed(it, (until - now).coerceAtLeast(0))
             }
         }
+    }
+    /** The link dropped: forget the cards it delivered. The next attachment rebuilds them from the gateway's replay, so a card
+     *  whose terminal update was missed while offline does not stay on the HUD (owner 11-25: a stale 「等你确认」). */
+    fun linkLost() {
+        activities.clear()
+        activityExpiry?.let(activityHandler::removeCallbacks); activityExpiry = null
+        activityChanged()
     }
     fun activities(): List<ActivityCard> {
         reclaimActivities()
@@ -137,7 +144,7 @@ class HudCards(private val deviceId: String, val replies: FormalReplies = Formal
                 val delivery = message.optJSONObject("delivery")
                 val title = message.getString("title")
                 val caption = if (message.has("caption")) message.getJSONObject("caption").also {
-                    require(it.keys().asSequence().toSet() == setOf("role", "turn")) { "Unknown caption fields" }
+                    require(it.has("role") && it.has("turn")) { "Caption requires role and turn" }
                     require(it.get("role") in setOf("user", "assistant", "main_agent")) { "Unknown caption role" }
                     val turn = (it.get("turn") as? Number)?.toDouble()
                     require(turn != null && turn.isFinite() && turn in 0.0..9007199254740991.0 && turn % 1.0 == 0.0) { "Caption turn must be a safe nonnegative integer" }

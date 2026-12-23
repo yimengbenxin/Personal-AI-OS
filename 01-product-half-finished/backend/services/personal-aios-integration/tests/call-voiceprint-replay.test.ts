@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {promises as fs} from 'node:fs';
@@ -19,7 +20,7 @@ const owner=vector(1,0),guest=vector(0,0,0,1),tv=vector(.42,Math.sqrt(1-.42*.42)
 const trusted:TrustedContext={principal_id:'owner',device_id:'phone',device_type:'phone',channel:'livekit',consent_ref:'consent',submission:'observation'};
 const budget={max_chunk_bytes:8192,max_total_bytes:200000,max_chunks:100,max_revisions:100,max_seq:100};
 async function fixture(t:test.TestContext,skip=-1){
-  const root=await fs.mkdtemp(join(tmpdir(),'call-replay-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const root=await fs.mkdtemp(join(tmpdir(),'call-replay-'));scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));
   const storage=new PosixStorage(root),writer=new RawArchive(storage,200000,()=>at,budget);
   const key=join(root,'key');await fs.writeFile(key,Buffer.alloc(32,7).toString('base64'));
   const cipher=await loadRegistryCipher(key),registry=new VoiceprintRegistry(storage,model,{cipher});
@@ -46,7 +47,7 @@ async function fixture(t:test.TestContext,skip=-1){
   const candidate=new VoiceprintRegistry(memoryOverlay(original),model,{cipher,call_learning:true});
   for(let i=0;i<5;i++){const z=(i-2)*0.02,seed=vector(0.7,Math.sqrt(0.51-z*z),z);
     await candidate.identify(seed,{speech_ms:1200,observed_at:new Date(Date.parse(at)+(i-5)*1200).toISOString(),mode:'call'});}
-  t.after(async()=>{await baseline.close();await candidate.close();await writer.close();await storage.close();});
+  scope(t).defer(async()=>{await baseline.close();await candidate.close();await writer.close();await storage.close();});
   return {root,storage,archive,baseline,candidate,selection:{principal:'owner',raw_ref:saved!.event.raw_ref,track:'microphone',epoch:'epoch1',start_ms:0,end_ms:4352,
     revision:saved!.event.archive_revision}};
 }
@@ -131,7 +132,7 @@ test('listing verifies admitted metadata and wall clock without reading audio, t
   const orphan=JSON.parse(Buffer.from(await f.storage.read('stream-revisions',f.selection.revision)).toString());
   orphan.event.event_id='never-committed';orphan.raw_ref=`l5:${digest({principal_id:'owner',event_id:orphan.event.event_id})}`;
   await f.storage.publish('stream-revisions',digest(orphan),Buffer.from(JSON.stringify(orphan)));
-  const reader=new PosixStorage(f.root,{read_only:true});t.after(()=>reader.close());
+  const reader=new PosixStorage(f.root,{read_only:true});scope(t).defer(()=>reader.close());
   const before=await snapshot(f.root),rows:any[]=[];
   const storage={list:reader.list.bind(reader),read:async(n:string,k:string)=>{
     assert.notEqual(n,'objects','listing must not read audio or app-event payloads');assert.notEqual(n,'voiceprints');return reader.read(n,k);}};

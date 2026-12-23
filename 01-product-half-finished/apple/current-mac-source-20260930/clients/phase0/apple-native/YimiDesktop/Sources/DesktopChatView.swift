@@ -158,11 +158,25 @@ struct DesktopMessageRow: View {
     var replyFinal = false
     var retry: (() -> Void)? = nil
     var body: some View {
+        let content = item.replyContent
         HStack(alignment: .top) {
             if item.kind == .me { Spacer(minLength: 70) }
             VStack(alignment: .leading, spacing: 8) {
-                Text(item.text).font(.system(size: textSize)).textSelection(.enabled)
-                    .accessibilityIdentifier("yimi.message.\(item.kind.rawValue)#\(item.processedEventID ?? "unknown")#\(item.id)#\(replyFinal ? "final" : "partial")")
+                if !content.text.isEmpty {
+                    Text(content.text).font(.system(size: textSize)).textSelection(.enabled)
+                        .accessibilityIdentifier("yimi.message.\(item.kind.rawValue)#\(item.processedEventID ?? "unknown")#\(item.id)#\(replyFinal ? "final" : "partial")")
+                }
+                if let qr = content.qr {
+                    Image(decorative: qr, scale: 1)
+                        .interpolation(.none)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 220, height: 220)
+                        .padding(10)
+                        .background(.white, in: RoundedRectangle(cornerRadius: 10))
+                        .accessibilityLabel("依米发来的二维码")
+                        .accessibilityIdentifier("desktop.message.qr")
+                }
                 ForEach(Array((item.attachments ?? []).enumerated()), id: \.offset) { _, file in
                     Label(file.name, systemImage: "doc").font(.callout).padding(7)
                         .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))

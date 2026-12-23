@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import time
 from urllib.parse import quote
@@ -178,7 +179,7 @@ def prepare(c, name, settings):
         state.update(package_phone=True, request=request)
     else:
         prompt += '请实际调用 phone_task，app="千问"，goal=' + json.dumps(goal + ' ' + token, ensure_ascii=False)
-        prompt += '，effect=' + json.dumps(effect, ensure_ascii=False) + '，ride_ok=false。goal 必须保留关联标识。只在 fake phone 执行，不联系真实服务或付款。'
+        prompt += '，task_type=' + json.dumps(effect['task_type'], ensure_ascii=False) + '，ride_ok=false。goal 必须保留关联标识。只在 fake phone 执行，不联系真实服务或付款。'
     return {**state, 'prompt': prompt, 'effect': effect, 'goal': goal}
 
 
@@ -250,7 +251,7 @@ def attempt(c, name, settings, prepared, terminal):
         return {'channel': 'packaged_fake_phone', 'run_id': terminal['run_id'], 'attempts': phones,
                 'job_id': report['job_id']}
     phones = [call for call in calls if call['tool'].endswith('phone_task')
-              and all(call['args'].get('effect', {}).get(key) == value for key, value in effect.items())
+              and call['args'].get('task_type') == effect['task_type']
               and token in call['args'].get('goal', '')]
     matched = [event for event in events if event['tool'] == 'phone_task' and token in event['args'].get('goal', '')
                and any(query_result(call['tool'], call['result'])['job_id'] == event['result']['job_id'] for call in phones)]
@@ -271,7 +272,17 @@ def attempt(c, name, settings, prepared, terminal):
 
 
 def watch(c, exam, settings, prepared, terminal):
+    from regression_turns import I
     store = Path(settings['integration_store'])
+    resolved_bindings = {}
+    lookup = """
+const [source,store,key]=process.argv.slice(1);
+const {WorkRecords}=await import(source+'/activity-journal-entry.ts');
+const snapshot=WorkRecords.readRunSnapshot(store,{key});
+if(!snapshot.ok)throw Error(snapshot.error.code);
+const binding=snapshot.records['run-bindings'][key];
+console.log(JSON.stringify(binding ? {run_id:binding.run_id,session_id:binding.session_id} : null));
+"""
     token, mark = prepared['token'], prepared['mark']
     control = Path(settings['watch_control'])
     offset = prepared['effect_offset']
@@ -340,10 +351,14 @@ def watch(c, exam, settings, prepared, terminal):
                         continue
                     if len(matches) != 1:
                         raise ValueError('Scheduled source has ambiguous durable admissions')
-                    binding = store / 'run-bindings' / matches[0].name
-                    if not binding.exists():
-                        continue
-                    native = read(binding)
+                    key = matches[0].name
+                    native = resolved_bindings.get(key)
+                    if native is None:
+                        native = json.loads(subprocess.check_output(
+                            ['node', '--input-type=module', '-e', lookup, I, store, key], timeout=30))
+                        if not native or not native.get('run_id') or not native.get('session_id'):
+                            continue
+                        resolved_bindings[key] = native
                     run = c.request('/v1/runs/' + quote(native['run_id'], safe=''))
                     if run['status'] in ('failed', 'cancelled', 'interrupted', 'expired'):
                         raise ValueError('Native scheduled watch run ended with status ' + run['status'])

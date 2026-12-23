@@ -1,3 +1,9 @@
+# AI_NATIVE_SPEC
+# role: core
+# responsibility: Provide atomic host filesystem primitives, symlink repointing, Docker/Compose helpers, and owner-delivery protocol adapters for release/watchdog.
+# invariants: Persists files via 0600 temp files with fsync and directory fsync, and repoints current/previous symlinks atomically within the release root.
+# forbidden: Do not perform non-atomic pointer updates, weaken 0600 permissions on state files, or allow symlinks escaping the release root.
+# entry_usage: Imported by release_watchdog.py, release_build.py, and watchdog/front-transaction tests.
 """Docker/Compose and existing owner-delivery protocol adapter."""
 import base64
 import hashlib
@@ -124,7 +130,7 @@ def move_pair(root, after, *, context, generation=None):
         except OSError:
             # One forward compensation for the observed uncertain write, never an old-service restart.
             apply()
-        state = 'services' if context['operation'] in ('switch', 'stage') else 'done'
+        state = 'services' if context['operation'] in ('switch', 'stage', 'rollback', 'watchdog') else 'done'
         atomic_json(path, {**record, 'state': state})
     except OSError as error:
         raise PointerTransitionError('RELEASE_POINTER_PAIR_UNRESOLVED') from error
@@ -336,27 +342,52 @@ class Platform:
 
     engine = staticmethod(engine)
 
+    def current_release(self, record):
+        link = Path(record["root"]) / "current"
+        try:
+            return str(link.resolve(strict=True)) if link.is_symlink() else None
+        except OSError:
+            return None
+
+    def finish_rollback(self, record):
+        pending = pointer_intent(record["root"])
+        if pending and pending.get("context") == {"operation": "watchdog", "release_id": record["release_id"]}:
+            finish_pair(record["root"], pending["generation"])
+
     def observe(self, record):
         filters = urllib.parse.quote(json.dumps({"label": ["com.docker.compose.project=" + record["project"]]}))
         containers = self.engine("/containers/json?all=1&filters=" + filters)
-        snapshot, healthy = {}, True
+        snapshot, present_healthy, previous_healthy = {}, True, True
         for item in record["services"]:
             matches = [row for row in containers if row["Labels"].get("com.docker.compose.service") == item["service"]
                        and row["Labels"].get("com.docker.compose.oneoff", "False").lower() == "false"]
             if len(matches) > 1:
                 raise ValueError("release unit must have exactly one replica per service")
             if not matches:
-                healthy = False
+                present_healthy = False
+                if item["previous"] is not None:
+                    previous_healthy = False
                 continue
             row = self.engine("/containers/" + matches[0]["Id"] + "/json")
-            snapshot[item["service"]] = {"id": row["Id"], "image": row["Image"], "restarts": row["RestartCount"]}
-            healthy = healthy and row["State"]["Running"] and row["State"].get("Health", {"Status": "healthy"})["Status"] == "healthy"
-        try:
-            with self.http.open("http://127.0.0.1:" + os.environ.get("PAIOS_GATEWAY_PORT", "8787") + "/healthz",
-                                timeout=record["timing"]["probe_timeout_seconds"]) as response:
-                healthy = healthy and response.status == 200
-        except (OSError, urllib.error.URLError):
-            healthy = False
+            running = row["State"]["Running"]
+            ok = running and row["State"].get("Health", {"Status": "healthy"})["Status"] == "healthy"
+            snapshot[item["service"]] = {"id": row["Id"], "image": row["Image"], "restarts": row["RestartCount"], "running": running}
+            present_healthy = present_healthy and ok
+            if item["previous"] is not None:
+                previous_healthy = previous_healthy and ok and row["Image"] == item["previous"]
+            else:
+                previous_healthy = previous_healthy and not running
+        healthy = previous_healthy or present_healthy
+        for port_env, default_port, path in (("PAIOS_GATEWAY_PORT", "8787", "/healthz"),
+                                             ("PAIOS_INTEGRATION_PORT", "18661", "/health")):
+            if not healthy:
+                break
+            try:
+                with self.http.open("http://127.0.0.1:" + os.environ.get(port_env, default_port) + path,
+                                    timeout=record["timing"]["probe_timeout_seconds"]) as response:
+                    healthy = healthy and response.status == 200
+            except (OSError, urllib.error.URLError):
+                healthy = False
         return snapshot, healthy
 
     def save(self, record, state):
@@ -387,61 +418,87 @@ class Platform:
             raise ValueError('WATCHDOG_NOT_ARMED')
         if json.loads(armed.read_text()) != record:
             raise ValueError('WATCHDOG_CONTRACT_SUPERSEDED')
-        if (Path(record['root']) / 'current').resolve(strict=True) != Path(record['candidate_release']).resolve(strict=True):
+        expected_context = {'operation': 'watchdog', 'release_id': record['release_id']}
+        pending = pointer_intent(record['root'])
+        if pending is not None and pending.get('context') != expected_context:
+            raise PointerTransitionError('RELEASE_POINTER_PAIR_PENDING')
+        current = (Path(record['root']) / 'current').resolve(strict=True)
+        candidate = Path(record['candidate_release']).resolve(strict=True)
+        previous_target = Path(record['previous_release']).resolve(strict=True)
+        if current not in (candidate, previous_target):
             raise ValueError('WATCHDOG_CANDIDATE_NOT_CURRENT')
-        from release_migrations import accepted_commit, boundary_transition
+        from types import SimpleNamespace
+        from release_migrations import (accepted_commit, boundary_transition, projection, project_rollback,
+                                        timeline_contract, timeline_transition, backup_timeline, unit_roles)
+        import release_compose
+        from release_watchdog import release_files
         boundary_transition(record['candidate_release'], record['previous_release'],
                             accepted_commit(record['candidate_release']))
-        from release_watchdog import release_files
-        from release_migrations import projection, project_rollback, timeline_contract, timeline_transition, backup_timeline
-        if timeline_contract(record['candidate_release']) or timeline_contract(record['previous_release']) or projection(record['candidate_release']):
-            from types import SimpleNamespace
-            import release_compose
-            profiles = record.get('profiles', [record['profile']])
-            environment = {key: value for key, value in os.environ.items() if not key.startswith('PAIOS_')}
-            def runner(selected):
-                prefix = release_compose.command(selected, record['project'], profiles, executable=('docker-compose',))
-                return lambda args, **options: subprocess.run(prefix + args, check=True, env=environment, **options)
-            host = SimpleNamespace(config={'profiles': profiles}, suffix='-staging' if record['profile'] == 'staging' else '',
-                                   release=lambda name: (Path(record['root']) / name).resolve(strict=True),
-                                   runner=runner, definition=lambda selected: json.loads(runner(selected)(
-                                       ['config', '--format', 'json'], capture_output=True, text=True).stdout))
-            timeline = timeline_transition(host, record['candidate_release'], record['previous_release'])
-            receipt = {}
-            stopped = False
-            try:
-                from release_model_settings import check_rollback
-                check_rollback(host, record['candidate_release'], record['previous_release'], receipt)
-                stopped = True
-                release_compose.stop_writers(host, runner(record['candidate_release']), stop_transport=False)
-                backup_timeline(host, record['candidate_release'], record['previous_release'], timeline, receipt)
-                project_rollback(host, record['candidate_release'], record['previous_release'], receipt)
-            except BaseException:
-                if stopped and not (timeline and timeline['source_upgrades'] and not receipt.get('timeline_backup')):
-                    runner(record['candidate_release'])(['up', '-d', '--no-deps', '--no-build', '--pull', 'never',
-                        *[name + host.suffix for name in ('gateway', 'hermes', 'workshop', 'workshop-link')]], capture_output=True)
-                raise
-            finally:
-                atomic_json(Path(record['candidate_release']) / '.release/watchdog-memory-projection.json', receipt)
+        previous_services = json.loads(Path(record['previous_compose']).read_text())['services']
+        release_compose.check_rollback_images(record['previous_release'], previous_services)
+        previous_units = list(unit_roles(record['previous_release'], previous_services))
+        profiles = record['profiles']
+        environment = {key: value for key, value in os.environ.items() if not key.startswith('PAIOS_')}
+        def runner(selected):
+            prefix = release_compose.command(selected, record['project'], profiles, executable=('docker-compose',))
+            return lambda args, **options: subprocess.run(prefix + args, check=True, env=environment, **options)
+        host = SimpleNamespace(config={'profiles': profiles}, suffix='-staging' if record['profile'] == 'staging' else '',
+                               release=lambda name: (Path(record['root']) / name).resolve(strict=True),
+                               runner=runner, definition=lambda selected: json.loads(runner(selected)(
+                                   ['config', '--format', 'json'], capture_output=True, text=True).stdout))
+        candidate_run = runner(record['candidate_release'])
+        candidate_services = {item['service']: {} for item in record['services']}
+        if current == candidate:
+            if timeline_contract(record['candidate_release']) or timeline_contract(record['previous_release']) or projection(record['candidate_release']):
+                timeline = timeline_transition(host, record['candidate_release'], record['previous_release'])
+                receipt = {}
+                stopped = False
+                try:
+                    from release_model_settings import check_rollback
+                    check_rollback(host, record['candidate_release'], record['previous_release'], receipt)
+                    stopped = True
+                    release_compose.stop_writers(host, candidate_run, stop_transport=False, release=record['candidate_release'])
+                    backup_timeline(host, record['candidate_release'], record['previous_release'], timeline, receipt)
+                    project_rollback(host, record['candidate_release'], record['previous_release'], receipt)
+                except BaseException:
+                    if stopped and not (timeline and timeline['source_upgrades'] and not receipt.get('timeline_backup')):
+                        candidate_units = list(unit_roles(record['candidate_release'],
+                                                          host.definition(record['candidate_release'])['services'], suffix=host.suffix))
+                        candidate_run(['up', '-d', '--no-deps', '--no-build', '--pull', 'never', *candidate_units], capture_output=True)
+                    raise
+                finally:
+                    atomic_json(Path(record['candidate_release']) / '.release/watchdog-memory-projection.json', receipt)
+            else:
+                release_compose.stop_writers(host, candidate_run, stop_transport=False,
+                                             release=record['candidate_release'], services=candidate_services)
         restore_front(record["candidate_release"], record['release_id'])
-        move_pair(record['root'], [record['previous_release'], record['candidate_release']],
-                  context={'operation': 'watchdog', 'release_id': record['release_id']})
+        if current == candidate or pending is not None or pointer_pair(record['root']) != [str(previous_target), str(candidate)]:
+            move_pair(record['root'], [record['previous_release'], record['candidate_release']],
+                      context=expected_context, generation=pending['generation'] if pending else None)
+        release_compose.retire_removed_units(
+            host,
+            Path(record['candidate_release']),
+            Path(record['previous_release']),
+            candidate_run,
+            source_services=candidate_services,
+            target_services=previous_services,
+        )
         files = release_files(record["previous_release"])
         compose = ["docker-compose", "-p", record["project"], "--project-directory", str(Path(files["compose"]).parent),
                    "--env-file", files["env_file"], "--env-file", files["public_env_file"], "-f", record["previous_compose"],
-                   "--profile", record["profile"]]
-        environment = {key: value for key, value in os.environ.items() if not key.startswith("PAIOS_")}
+                   *[arg for profile in profiles for arg in ("--profile", profile)]]
         retire_newer_transport(lambda args, **options: subprocess.run(compose + args, check=True, env=environment, **options),
-                               record["previous_release"], record["candidate_release"],
-                               [item["service"] for item in record["services"]])
-        command = compose + ["up", "-d", "--no-deps", "--no-build", "--pull", "never",
-                             *[item["service"] for item in record["services"]]]
+                               record["previous_release"], record["candidate_release"], previous_units)
+        command = compose + ["up", "-d", "--no-deps", "--no-build", "--pull", "never", *previous_units]
         # Replace Python and invoke Compose directly, so only Compose remains resident for the image switch.
         # The platform restart policy resumes verification after Compose exits, even on failure.
         os.set_inheritable(self.lock.fileno(), True)
         os.execvpe(command[0], command, environment)
 
     def notify(self, record, state):
+        if not record.get("owner"):
+            self.event(record, "rollback_healthy")
+            return
         release = record["release_id"]
         text = "系统消息：版本 " + release + " 持续异常，已自动回退到上一健康版本，并通过健康检查。"
         projection = Path(record["candidate_release"]) / ".release/watchdog-memory-projection.json"
@@ -450,10 +507,14 @@ class Platform:
         if differences:
             from release_model_settings import owner_text
             text += "\n" + owner_text(differences).removeprefix("系统消息：")
+        images = {}
+        for item in record["services"]:
+            if item.get("previous"):
+                images.setdefault(item["variable"], item)
         body = {**record["owner"], "id": "release-rollback:" + release, "text": text,
                 "captured_at": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(state["attempted_at"])),
                 "system_event": {"type": "release_rollback", "release_id": release, "reason": state["reason"],
-                                 "images": record["services"], **({"model_differences": differences} if differences else {})}}
+                                 "images": list(images.values()), **({"model_differences": differences} if differences else {})}}
         token = Path("/run/secrets/hermes-internal.key").read_text().strip()
         request = urllib.request.Request("http://127.0.0.1:" + os.environ.get("PAIOS_INTEGRATION_PORT", "18661") +
                                          "/internal/hermes/scheduled-delivery", data=json.dumps(body).encode(),

@@ -492,6 +492,176 @@ final class MoveRecoveryTests: XCTestCase {
         let values = await recorder.values
         XCTAssertEqual(values, [snapshot(9, seconds: 10)])
     }
+
+    func testPoisonedCheckpointEmitsSchemaValidMoveFrameAndEndedRideState() throws {
+        var payload = try XCTUnwrap(JSONSerialization.jsonObject(with: running().checkpoint()) as? [String: Any])
+        var ride = try XCTUnwrap(payload["ride"] as? [String: Any])
+        ride["maximum"] = 9275.235632359565
+        ride["speedKmh"] = 9275.235632359565
+        ride["distance"] = 2_000_000_000.0
+        ride["moving"] = 40_000_000.0
+        ride["movingDistance"] = 1_000_000_000_000.0
+        ride["elevationGain"] = 2_000_000.0
+        ride["heartMax"] = 350.0
+        ride["heartIntegral"] = 1500.0
+        ride["heartDuration"] = 100.0
+        var lastHeart = try XCTUnwrap(ride["lastHeart"] as? [String: Any])
+        lastHeart["value"] = 15.0
+        ride["lastHeart"] = lastHeart
+        payload["ride"] = ride
+
+        var restored = try MoveSession(checkpoint: JSONSerialization.data(withJSONObject: payload))
+        let at = start.addingTimeInterval(40_000_000)
+        let active = WatchCyclingMetricEnvelope(sequence: 4, observedAt: at, workoutID: "workout",
+            heartRateBPM: nil, activeEnergyKcal: 2_000_000, distanceM: nil, elapsedS: 40_000_000,
+            cadenceSPM: nil, cyclingSpeedMPS: nil, workoutState: .started, workoutOrigin: .watch)
+        _ = restored.reconcileWatchWorkout(.init(startedAt: start, metric: active, scope: scope), at: at)
+
+        let frameEvent = try XCTUnwrap(restored.frame(at: at, cadence: nil))
+        let frameWire = try XCTUnwrap(JSONSerialization.jsonObject(with: AssistantCentralTextWire.move(frameEvent)) as? [String: Any])
+        let frameRide = try XCTUnwrap(frameWire["ride"] as? [String: Any])
+        XCTAssertEqual(frameRide["max_kmh"] as? Double, 300)
+        XCTAssertEqual(frameRide["speed_kmh"] as? Double, 300)
+        XCTAssertEqual(frameRide["avg_kmh"] as? Double, 300)
+        XCTAssertEqual(frameRide["distance_m"] as? Double, 1_000_000_000)
+        XCTAssertEqual(frameRide["moving_s"] as? Double, 31_536_000)
+        XCTAssertEqual(frameRide["elapsed_s"] as? Double, 31_536_000)
+        XCTAssertEqual(frameRide["elev_gain_m"] as? Double, 1_000_000)
+        XCTAssertEqual(frameRide["kcal"] as? Double, 1_000_000)
+        XCTAssertNil(frameRide["hr_bpm"])
+        XCTAssertNil(frameRide["hr_sample_at"])
+
+        let ended = restored.endRide(at: at)
+        let endWire = try XCTUnwrap(JSONSerialization.jsonObject(with: AssistantCentralTextWire.move(XCTUnwrap(ended.first))) as? [String: Any])
+        let summary = try XCTUnwrap(endWire["summary"] as? [String: Any])
+        XCTAssertEqual(summary["max_kmh"] as? Double, 300)
+        XCTAssertEqual(summary["avg_kmh"] as? Double, 300)
+        XCTAssertEqual(summary["distance_m"] as? Double, 1_000_000_000)
+        XCTAssertEqual(summary["moving_s"] as? Double, 31_536_000)
+        XCTAssertEqual(summary["elapsed_s"] as? Double, 31_536_000)
+        XCTAssertEqual(summary["elev_gain_m"] as? Double, 1_000_000)
+        XCTAssertEqual(summary["kcal"] as? Double, 1_000_000)
+        XCTAssertNil(summary["hr_avg"])
+        XCTAssertNil(summary["hr_max"])
+    }
+
+    func testWatchInitiatedStartEndsDormantAndOrphanedRidesWithoutBreakingGuards() throws {
+        // 1. Dormant recovered ride (awaitingWatchSnapshot == true): new watch start ends old ride at lastSampleAt.
+        let previous = running()
+        var restored = try MoveSession(checkpoint: previous.checkpoint())
+        XCTAssertTrue(restored.awaitingWatchSnapshot)
+        XCTAssertTrue(restored.watchMetric(metric(3, seconds: 2, state: .started, id: "new-watch", origin: .watch),
+            at: start.addingTimeInterval(2)).isEmpty)
+        XCTAssertTrue(restored.watchMetric(metric(4, seconds: 90_000, state: .started, id: "delayed-phone", origin: .phone),
+            at: start.addingTimeInterval(90_000)).isEmpty)
+        XCTAssertTrue(restored.watchMetric(metric(5, seconds: 90_000, state: .started, id: "workout", origin: .watch),
+            at: start.addingTimeInterval(90_000)).isEmpty)
+        XCTAssertTrue(restored.awaitingWatchSnapshot)
+
+        let recoveredEvents = restored.watchMetric(metric(6, seconds: 90_000, state: .started, id: "new-watch", origin: .watch),
+            at: start.addingTimeInterval(90_000))
+        guard recoveredEvents.count == 2, case .rideState(let endedDormant) = recoveredEvents[0],
+              case .rideState(let startedNew) = recoveredEvents[1] else {
+            return XCTFail("Expected dormant ride ended and new watch ride started")
+        }
+        _ = try AssistantCentralTextWire.move(recoveredEvents[0])
+        _ = try AssistantCentralTextWire.move(recoveredEvents[1])
+        XCTAssertEqual(endedDormant.ride_id, previous.rideID)
+        XCTAssertEqual(endedDormant.state, "ended")
+        XCTAssertEqual(endedDormant.summary?.ended_at, start.addingTimeInterval(3))
+        XCTAssertEqual(startedNew.state, "started")
+        XCTAssertEqual(startedNew.started_by, "watch")
+        XCTAssertEqual(startedNew.ride_id, restored.rideID)
+        XCTAssertNotEqual(startedNew.ride_id, previous.rideID)
+        XCTAssertEqual(restored.watchWorkoutID, "new-watch")
+        XCTAssertTrue(restored.isRiding)
+
+        // 2. Live orphaned ride (watchWorkoutID != metric.workoutID): new watch start ends orphaned ride at lastSampleAt.
+        let secondRideID = restored.rideID
+        _ = restored.watchMetric(metric(7, seconds: 90_010, state: nil, id: "new-watch", origin: .watch),
+            at: start.addingTimeInterval(90_010))
+        XCTAssertTrue(restored.watchMetric(metric(8, seconds: 90_020, state: .started, id: "phone-delay", origin: .phone),
+            at: start.addingTimeInterval(90_020)).isEmpty)
+        XCTAssertTrue(restored.watchMetric(metric(9, seconds: 90_005, state: .started, id: "stale-watch", origin: .watch),
+            at: start.addingTimeInterval(90_020)).isEmpty)
+        XCTAssertEqual(restored.watchWorkoutID, "new-watch")
+
+        let orphanEvents = restored.watchMetric(metric(10, seconds: 90_020, state: .started, id: "third-watch", origin: .watch),
+            at: start.addingTimeInterval(90_020))
+        guard orphanEvents.count == 2, case .rideState(let endedOrphan) = orphanEvents[0],
+              case .rideState(let startedThird) = orphanEvents[1] else {
+            return XCTFail("Expected orphaned ride ended and third watch ride started")
+        }
+        _ = try AssistantCentralTextWire.move(orphanEvents[0])
+        _ = try AssistantCentralTextWire.move(orphanEvents[1])
+        XCTAssertEqual(endedOrphan.ride_id, secondRideID)
+        XCTAssertEqual(endedOrphan.state, "ended")
+        XCTAssertEqual(endedOrphan.summary?.ended_at, start.addingTimeInterval(90_010))
+        XCTAssertEqual(startedThird.state, "started")
+        XCTAssertEqual(startedThird.started_by, "watch")
+        XCTAssertEqual(startedThird.ride_id, restored.rideID)
+        XCTAssertEqual(restored.watchWorkoutID, "third-watch")
+        XCTAssertTrue(restored.isRiding)
+    }
+
+    func testWatchHeartRateBoundsInvalidCoordinatesNavSegmentClampAndCourseNormalization() throws {
+        // 1. recordWatch drops <20 and >260 HR before mutating heartIntegral/heartMax/lastHeart.
+        var session = MoveSession()
+        _ = session.watchMetric(WatchCyclingMetricEnvelope(sequence: 1, observedAt: start, workoutID: "hr-w",
+            heartRateBPM: 140, activeEnergyKcal: 10, distanceM: 0, elapsedS: 0,
+            cadenceSPM: nil, cyclingSpeedMPS: nil, workoutState: .started, workoutOrigin: .watch), at: start)
+        _ = session.watchMetric(WatchCyclingMetricEnvelope(sequence: 2, observedAt: start.addingTimeInterval(2), workoutID: "hr-w",
+            heartRateBPM: 310, activeEnergyKcal: 11, distanceM: 10, elapsedS: 2,
+            cadenceSPM: nil, cyclingSpeedMPS: nil), at: start.addingTimeInterval(2))
+        _ = session.watchMetric(WatchCyclingMetricEnvelope(sequence: 3, observedAt: start.addingTimeInterval(4), workoutID: "hr-w",
+            heartRateBPM: 10, activeEnergyKcal: 12, distanceM: 20, elapsedS: 4,
+            cadenceSPM: nil, cyclingSpeedMPS: nil), at: start.addingTimeInterval(4))
+        _ = session.watchMetric(WatchCyclingMetricEnvelope(sequence: 4, observedAt: start.addingTimeInterval(6), workoutID: "hr-w",
+            heartRateBPM: 150, activeEnergyKcal: 13, distanceM: 30, elapsedS: 6,
+            cadenceSPM: nil, cyclingSpeedMPS: nil), at: start.addingTimeInterval(6))
+        let summary = try XCTUnwrap(session.ride?.summary(at: start.addingTimeInterval(6)))
+        XCTAssertEqual(summary.hr_max, 150, "Out-of-range spikes must not poison heartMax")
+        XCTAssertEqual(summary.hr_avg ?? 0, 140, accuracy: 0.01)
+
+        // 2. observe rejects invalid / NaN coordinates cleanly without integrating distance.
+        _ = session.observe(MoveFix(position: .init(lat: 1, lng: 2, accuracy_m: 5), at: start.addingTimeInterval(7), speedKmh: 20))
+        let distanceBefore = try XCTUnwrap(session.ride?.distance)
+        XCTAssertTrue(session.observe(MoveFix(position: .init(lat: .nan, lng: 2, accuracy_m: 5), at: start.addingTimeInterval(8), speedKmh: 20)).isEmpty)
+        XCTAssertTrue(session.observe(MoveFix(position: .init(lat: 95, lng: 2, accuracy_m: 5), at: start.addingTimeInterval(9), speedKmh: 20)).isEmpty)
+        XCTAssertEqual(session.ride?.distance, distanceBefore)
+
+        // 3. NavigationFollower clamps route_segment_index <= max(0, totalPoints - 2) even on empty/single-point steps.
+        let navID = UUID().uuidString.lowercased()
+        let sparseRoute = NavRoute(nav_id: navID, revision: 1, mode: "bicycling",
+            destination: .init(name: "end", lat: 1, lng: 2.02), total_m: 1000, total_s: 200,
+            steps: [
+                .init(index: 0, maneuver: "straight", instruction: "go", distance_m: 500, duration_s: 100,
+                      polyline: [.init(lat: 1, lng: 2), .init(lat: 1, lng: 2.005)]),
+                .init(index: 1, maneuver: "arrive", instruction: "arrive", distance_m: 500, duration_s: 100,
+                      polyline: [])
+            ])
+        var follower = NavigationFollower(route: sparseRoute)
+        _ = follower.update(MoveFix(position: .init(lat: 1, lng: 2.005, accuracy_m: 5), at: start.addingTimeInterval(10), speedKmh: 18))
+        let progress = try XCTUnwrap(follower.progress)
+        XCTAssertLessThanOrEqual(progress.route_segment_index, 0)
+
+        let singlePointRoute = NavRoute(nav_id: navID, revision: 1, mode: "walking",
+            destination: .init(name: "end", lat: 1, lng: 2.02), total_m: 100, total_s: 50,
+            steps: [.init(index: 0, maneuver: "arrive", instruction: "arrive", distance_m: 100, duration_s: 50,
+                          polyline: [.init(lat: 1, lng: 2)])])
+        var singleFollower = NavigationFollower(route: singlePointRoute)
+        _ = singleFollower.update(MoveFix(position: .init(lat: 1, lng: 2, accuracy_m: 5), at: start.addingTimeInterval(11), speedKmh: 5))
+        XCTAssertEqual(singleFollower.progress?.route_segment_index, 0)
+
+        // 4. MoveSessionSensors.normalizedCourse maps 360 -> 0 and rejects negative/non-finite.
+        XCTAssertEqual(MoveSessionSensors.normalizedCourse(360.0), 0.0)
+        XCTAssertEqual(MoveSessionSensors.normalizedCourse(720.0), 0.0)
+        XCTAssertEqual(MoveSessionSensors.normalizedCourse(0.0), 0.0)
+        XCTAssertEqual(MoveSessionSensors.normalizedCourse(359.5), 359.5)
+        XCTAssertNil(MoveSessionSensors.normalizedCourse(-1.0))
+        XCTAssertNil(MoveSessionSensors.normalizedCourse(.nan))
+        XCTAssertNil(MoveSessionSensors.normalizedCourse(.infinity))
+    }
 }
 
 private actor RecoverySnapshotRecorder {

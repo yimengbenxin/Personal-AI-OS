@@ -248,9 +248,10 @@ final class AssistantComposition: ObservableObject {
         let pairedBody = resolvedCanonicalBodyProvider as? PairedRealtimeRequestBodyProvider
         let production = bootstrap as? ProductionRealtimePublicControlProvider
         let lifecycle = production.map { provider in
-            WatchCredentialLifecycle(provider: provider, deliver: { [weak self] authority, value in
+            WatchCredentialLifecycle(provider: provider, deliver: { [weak self, weak vm] authority, value in
                 try await MainActor.run {
                     try self?.watchRelay?.projectBinding(authority, credential: value)
+                    vm?.setWatchPaired(authority?.scope != nil)
                     if value != nil, self?.degradedReason == "watch_credential_unavailable" { self?.degradedReason = nil }
                 }
             }, onFailure: { [weak self] error in

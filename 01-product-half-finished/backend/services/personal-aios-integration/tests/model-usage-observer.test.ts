@@ -1,3 +1,4 @@
+import {scope, TEST_HANG_TIMEOUT_MS} from './support/harness.ts';
 import {waitForCondition} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -24,7 +25,7 @@ import {EVENT_SCHEMA,canonical,digest,sha256} from '../src/contracts.ts';
 import {PHONE_CAPABILITIES} from '../src/source-authority.ts';
 import {sourceClient} from './native-source-fixture.ts';
 
-test('recorded raw provider usage reaches runtime pricing without lost or double-counted cache',{timeout:60000},async t=>{
+test('recorded raw provider usage reaches runtime pricing without lost or double-counted cache',{timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
   const repository=fileURLToPath(new URL('../../../../../',import.meta.url));
   const fixture=JSON.parse(await readFile(join(repository,'tests/hermes/fixtures/model-usage-responses.json'),'utf8')) as
     {cases:{id:string;response:unknown;expected_usage:Record<string,number>;contract?:{provider:string;cost:number|null}}[]};
@@ -50,7 +51,7 @@ test('recorded raw provider usage reaches runtime pricing without lost or double
     payment:PaymentAuthority.open(join(root,'payments')),payment_devices:async()=>[]});
   const usage=new ModelUsage(authority.db,{notify:async()=>{}});runtime.installModelSettings(authority);runtime.installModelUsage(usage,'test');
   const token='fake-recorded-usage-service-token',server=createServer(async(req,res)=>{await handleModelSettingsHttp(req,res,runtime,token,16384);});
-  t.after(async()=>{await new Promise<void>(done=>server.close(()=>done()));await runtime.close();authority.close();await rm(root,{recursive:true,force:true});});
+  scope(t).defer(()=>rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{await new Promise<void>(done=>server.close(()=>done()));await runtime.close();authority.close();});
   await new Promise<void>(done=>server.listen(0,'127.0.0.1',done));
   usage.setPrices(Object.keys(routes).map(provider_id=>({environment:'test',provider_id,model_id:routes[provider_id as keyof typeof routes].model,
     currency:'CNY',price_version:'recorded-shape-fixture',source:'Configured fixture rates, not bills',updated_at:'2026-10-25T00:00:00.000Z',
@@ -88,7 +89,7 @@ test('recorded raw provider usage reaches runtime pricing without lost or double
   }
 });
 
-test('brotli SDK attempts cross the real usage HTTP budget path exactly once',{timeout:60000},async t=>{
+test('brotli SDK attempts cross the real usage HTTP budget path exactly once',{timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
   const root=await mkdtemp(join(tmpdir(),'usage-observer-'));
   const authority=ModelSettingsAuthority.open(join(root,'models'),{environment_id:'test',master_key:Buffer.alloc(32,7),allow_private_hosts:['127.0.0.1']});
   const token='fake-service-token-abcdefghijklmnop',notices:BudgetNotice[]=[];
@@ -103,8 +104,8 @@ test('brotli SDK attempts cross the real usage HTTP budget path exactly once',{t
     res.end(brotliCompressSync(Buffer.from(`data: ${JSON.stringify({id:'fake',choices:[],usage:providerUsage})}\n\ndata: [DONE]\n\n`)));
   });
   const server=createServer(async(req,res)=>{await handleModelSettingsHttp(req,res,runtime,token,16384);});
-  t.after(async()=>{await Promise.all([new Promise<void>(done=>server.close(()=>done())),new Promise<void>(done=>provider.close(()=>done()))]);
-    await runtime?.close();authority.close();await rm(root,{recursive:true,force:true});});
+  scope(t).defer(()=>rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{await Promise.all([new Promise<void>(done=>server.close(()=>done())),new Promise<void>(done=>provider.close(()=>done()))]);
+    await runtime?.close();authority.close();});
   await new Promise<void>(done=>provider.listen(0,'127.0.0.1',done));
   await new Promise<void>(done=>server.listen(0,'127.0.0.1',done));
   const serviceUrl=`http://127.0.0.1:${(server.address() as {port:number}).port}`,
@@ -126,7 +127,7 @@ test('brotli SDK attempts cross the real usage HTTP budget path exactly once',{t
   runtime.installModelSettings(authority);runtime.installModelUsage(usage,'test');
   await runtime.configureTimeline({directory:join(root,'timeline')});
   const delivered:string[]=[];
-  t.after(await runtime.watchCare(await runtime.authenticate('fake-phone-token'),async(id,text)=>{delivered.push(id);return true;}));
+  scope(t).defer(await runtime.watchCare(await runtime.authenticate('fake-phone-token'),async(id,text)=>{delivered.push(id);return true;}));
   usage.setPrices([{environment:'test',provider_id:'fake-provider',model_id:'fake-model',currency:'CNY',price_version:'fixture-standard',
     source:'Synthetic budget proof',updated_at:'2026-10-25T00:00:00.000Z',input_per_million:2,output_per_million:8,
     cache_read_per_million:0.04,cache_write_per_million:0,input_tokens_include_cache:true,cache_write_billing:'input'}]);

@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {ModelSettingsAuthority} from '../src/model-settings.ts';
 import type {ModelRole,ModelSnapshot} from '../src/model-settings-contract.ts';
-import {resolveCallModel} from '../src/voice/model-selection.ts';
+import {resolveCallFront} from '../src/voice/model-selection.ts';
 import {createFormalWireAjv} from '../../../phase0/gateway/src/personal-aios-formal-text.ts';
 import {modelSettingsWire} from '../../../phase0/gateway/src/personal-aios-model-settings-wire.ts';
 
@@ -38,8 +38,8 @@ test('one settings revision preserves Live voice, executor tiers, OCR and client
     JSON.stringify(validate.errors));
   const keys=Object.fromEntries(snapshot.providers.filter(provider=>provider.credential_ref).map(provider=>[provider.credential_ref!,'fixture-'+provider.id]));
   authority.bootstrap(snapshot,keys);
-  const initial=authority.executorModels('fast'),live=resolveCallModel(authority)!;
-  assert.equal(live.voice,'cedar');assert.equal(live.egress_proxy,'https://proxy.example/');assert.equal(live.apiKey,keys['live-key']);
+  const initial=authority.executorModels('fast'),live=resolveCallFront(authority,{instructions:'Fixture.'});
+  const front=live.create({instructions:'Fixture.',onEvent:()=>{}});assert.equal(front.soundVoice?.voice,'cedar');front.close();
   assert.equal(initial.roles.manager!.model_id,'fast-v1');assert.equal('api_key' in initial.roles.manager!,false);
   assert.equal(authority.credential({environment_id:initial.environment_id,profile:initial.profile,revision:initial.revision,
     handle:initial.roles.manager!.credential_handle}),keys['text-key']);
@@ -50,11 +50,11 @@ test('one settings revision preserves Live voice, executor tiers, OCR and client
       {...value,model_id:value.id==='executor.ocr.rec'?'next-rec.onnx':value.id==='brain'?'text-v2':'wake-v2'});
   const draft=authority.draft({principal_id:'owner',device_id:'phone'},{expected_revision:1,roles:changes});
   authority.commitDraft({principal_id:'owner',device_id:'phone'},draft.draft_id,'combined-switch');
-  assert.deepEqual(resolveCallModel(authority),live);
+  assert.equal(resolveCallFront(authority,{instructions:'Fixture.'}).revision,live.revision);
   assert.equal(authority.executorModels('fast').ocr.rec!.model_id,'rec.onnx');
   await authority.activateIdle('brain',true);
   const revision=authority.read().groups.brain.effective;
-  assert.equal(revision,2);assert.equal(resolveCallModel(authority)!.voice,'marin');
+  assert.equal(revision,2);const next=resolveCallFront(authority,{instructions:'Fixture.'}).create({instructions:'Fixture.',onEvent:()=>{}});assert.equal(next.soundVoice?.voice,'marin');next.close();
   assert.equal(authority.resolve(authority.environment_id,'owner','brain',revision).model_id,'text-v2');
   assert.deepEqual(authority.resolve(authority.environment_id,'owner','brain',revision).parameters.extra_body,{thinking_budget:1024});
   assert.equal(authority.resolve(authority.environment_id,'owner','visual.embedding',revision).parameters.dimensions,1024);

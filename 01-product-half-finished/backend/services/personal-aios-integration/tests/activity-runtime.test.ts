@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import {waitForCondition as until,waitForCondition as settled} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -25,7 +26,7 @@ import type {ErrandResult} from '../src/runtime.ts';
 import {policy} from './sealed-replay-check.ts';
 import {sourceClient} from './native-source-fixture.ts';
 import {StaticFixtureDeviceAuthority} from '../src/source-authority.ts';
-import {receipt} from '../../../../../capability/sdk/ts/receipt.ts';
+import {receipt,to_mcp_result} from '../../../../../capability/sdk/ts/receipt.ts';
 import {createErrandSpool} from '../../../phase0/gateway/src/errand-spool.ts';
 
 const legacyPacket=(packet:ActivityUpdate)=>{const {ledger_seq:_,...legacy}=packet;return legacy;};
@@ -657,8 +658,9 @@ test('restart keeps an unanswered confirmation waiting when its admission is mis
   const id='b'.repeat(64),now=Date.now();
   await f.storage.publish('voice-confirmations',id,Buffer.from(canonical({schema:'paios.voice-confirmation.v1',confirmation_id:id,
     principal_id:'owner',session_id:'session',processed_event_id:processed,source_device_id:'phone',created_at_ms:now,
-    expires_at_ms:now+3600000,kind:'effect_consent',effect_consent:{effect:{kind:'send'}}})));
+    expires_at_ms:now+3600000,kind:'capability_call',capability_call:{consent:{effect:'send'}}})));
   const next=await f.make(),read=next.admission.readOnly.bind(next.admission);
+  await next.runtime.wireCapabilities({enabled:[],gateway:[]});
   t.mock.method(next.admission,'readOnly',(principal:string,session:string,event:string)=>event===processed?Promise.resolve(undefined):read(principal,session,event));
   await next.runtime.reconcileActivities();const replay:ActivityUpdate[]=[];
   await next.runtime.replayActivity(next.source,async packet=>{replay.push(packet);});
@@ -738,7 +740,7 @@ async function fixture(t:test.TestContext,includeForeignPrincipal=false){
       ...(automatic?{automatic_output:{onError:(error:unknown)=>errors.push(error)}}:{})});
     instances.push(runtime);archives.push(archive);return {runtime,admission,archive,source:await runtime.authenticate('fixture')};
   };
-  t.after(async()=>{await Promise.all(instances.map(runtime=>runtime.close()));await Promise.all(archives.map(archive=>archive.close()));await storage.close();await rm(root,{recursive:true,force:true});});
+  scope(t).defer(()=>rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{await Promise.all(instances.map(runtime=>runtime.close()));await Promise.all(archives.map(archive=>archive.close()));await storage.close();});
   const raw=(id:string,voice=false)=>({schema_version:EVENT_SCHEMA,event_id:id,device_id:device.device_id,device_type:device.device_type,
     captured_at:new Date().toISOString(),source:{channel:device.channel},media_type:voice?'app_event' as const:'text' as const,
     mime:voice?'application/json':'text/plain;charset=utf-8',representation:'uploaded_original' as const,
@@ -841,6 +843,35 @@ for(const voice of [false,true])test(`owner ${voice?'voice':'text'} admission ow
   close();assert.deepEqual(f.errors,[]);
 });
 
+test('phone stop attempts persist on the work record and restart checks status without another cancel',async t=>{
+  const f=await fixture(t),first=await f.make(),calls:string[]=[];let jobId='';
+  t.mock.method(f.native,'cancel',async(runId:string)=>{const run=f.runs.get(runId)!;run.status='cancelled';return {...run};});
+  t.mock.method(f.native,'capability',async(operation:string,body:any)=>{
+    if(operation==='package-list')return {tools:[],managed_packages:[]};
+    if(operation==='finalize')return {released:true};
+    assert.equal(operation,'execute');calls.push(body.tool_name);
+    return to_mcp_result(body.tool_name.endsWith('__phone_cancel')?
+      receipt('running',{job:{id:jobId,revision:1},status:{reason_code:'stopping'}}):
+      receipt('cancelled',{job:{id:jobId,revision:2},status:{reason_code:'cancelled_by_user',ended_at:new Date().toISOString()}}));
+  });
+  await first.runtime.wireCapabilities({enabled:['phone'],gateway:['phone']});
+  const accepted=await first.runtime.submit(f.raw('stop-phone'),first.source,'session',true);
+  await until(()=>f.streams.has('run-1'));
+  const job=await first.runtime.phoneTaskContext({run_id:'run-1',session_id:'session',tool_call_id:'stop-phone'},null);jobId=job.job_id;
+  await first.runtime.capabilityGateway.ledger.observe({principal_id:'owner',run_id:'run-1'},`admitted-job:${jobId}`,true);
+  await first.runtime.cancelRun(first.source,'session',accepted.processed_event.processed_event_id);
+  assert.deepEqual(calls,['mcp__phone__phone_cancel']);
+  const attempted=(await first.runtime.workRecords()).get('owner',jobId)!.stop_attempted_at;
+  assert.ok(attempted);assert.equal(new Date(attempted).toISOString(),attempted);
+  assert.deepEqual(await f.storage.list('run-phone-stop-attempts'),[]);
+  await first.runtime.close();
+  const next=await f.make();await next.runtime.wireCapabilities({enabled:['phone'],gateway:['phone']});await next.admission.recover();
+  assert.equal((await next.runtime.workRecords()).get('owner',jobId)!.stop_attempted_at,attempted);
+  await next.runtime.cancelRun(next.source,'session',accepted.processed_event.processed_event_id);
+  assert.deepEqual(calls,['mcp__phone__phone_cancel','mcp__phone__phone_status']);
+  assert.equal((await next.runtime.workRecords()).get('owner',jobId)!.stop_attempted_at,attempted);
+});
+
 test('phone task origin binds only its owner input; real errand completion owns activity beyond run final',async t=>{
   const f=await fixture(t),{runtime,admission,source}=await f.make(),packets:ActivityUpdate[]=[];
   const stop=await runtime.watchActivity(source,async packet=>{packets.push(packet);},error=>f.errors.push(error));
@@ -848,8 +879,8 @@ test('phone task origin binds only its owner input; real errand completion owns 
   await until(()=>f.streams.has('run-1'));f.send('run-1',{event:'tool.started'});await until(()=>packets.length>0);
   const binding=await runtime.phoneTaskContext({run_id:'run-1',session_id:'session',tool_call_id:'phone-call'});
   assert.equal(binding.origin_processed_event_id,processed);
-  const persisted=JSON.parse(Buffer.from(await f.storage.read('errand-origins',digest({principal_id:'owner',job_id:binding.job_id}))).toString());
-  assert.deepEqual(persisted,binding);
+  assert.deepEqual((await runtime.workRecords()).get('owner',binding.job_id),{...binding,kind:'phone'});
+  assert.deepEqual(await f.storage.list('errand-origins'),[]);
   const job={job_id:binding.job_id,title:'打开云手机',app:'phone',state:'running' as const,started_at:new Date().toISOString(),step:1,max_steps:10};
   const jobs=[job];for(let n=1;n<9;n++){
     const extra=await runtime.phoneTaskContext({run_id:'run-1',session_id:'session',tool_call_id:`phone-call-${n}`});
@@ -879,26 +910,26 @@ test('terminal activity reconciles while errand publication is pending',async t=
   const f=await fixture(t);t.mock.method(console,'error',(error:unknown)=>f.errors.push(error));
   const {runtime,admission,source}=await f.make(),packets:ActivityUpdate[]=[],states:string[]=[];
   const stop=await runtime.watchActivity(source,async packet=>{packets.push(packet);},error=>f.errors.push(error));
-  t.after(stop);
+  scope(t).defer(stop);
   const accepted=await runtime.submitCallTurn(f.raw('pending-call-progress',true),source,'session'),processed=accepted.processed_event.processed_event_id;
   await until(()=>f.streams.has('run-1'));f.send('run-1',{event:'tool.started'});await until(()=>packets.length>0);
   const binding=await runtime.phoneTaskContext({run_id:'run-1',session_id:'session',tool_call_id:'phone-pending'});
-  const dir=await mkdtemp(join(tmpdir(),'call-errand-publication-'));t.after(()=>rm(dir,{recursive:true,force:true}));
+  const dir=await mkdtemp(join(tmpdir(),'call-errand-publication-'));scope(t).defer(()=>rm(dir,{recursive:true,force:true}));
   let pending=false;
   const unavailable=Error('ERRAND_PUBLICATION_UNAVAILABLE');
   const spool=createErrandSpool(dir,error=>f.errors.push(error),{progress:async(principal,jobs)=>{
     if(pending)throw unavailable;await runtime.errandProgress(principal,jobs,error=>f.errors.push(error));
-  }});t.after(()=>spool.close());runtime.setErrandRefresh(spool.refresh);
+  }});scope(t).defer(()=>spool.close());runtime.setErrandRefresh(spool.refresh);
   const marker=join(dir,`${binding.job_id}.running.json`);
   await writeFile(marker,canonical({...binding,title:'检查资料',app:'phone',state:'running',started_at:new Date().toISOString(),step:1,max_steps:2}));
   await spool.refresh();
   await runtime.deliverErrand({...binding,task:'检查资料',answer:'已核验',success:true,finished_at:new Date().toISOString(),capability_receipt:receipt('succeeded',{status:{ended_at:new Date().toISOString()}})},error=>f.errors.push(error));
   await rm(marker);pending=true;await assert.rejects(spool.refresh(),/ERRAND_PROGRESS_PUBLICATION_PENDING/);
   const unsubscribe=await runtime.subscribeResult(source,'session',processed,async()=>{},error=>f.errors.push(error),{
-    on_admission:async value=>{states.push(value.admission.state);}});t.after(unsubscribe);
+    on_admission:async value=>{states.push(value.admission.state);}});scope(t).defer(unsubscribe);
   const internal=(runtime as unknown as {activityLifecycle:{activityFor:(entry:AdmissionEntry)=>Promise<unknown>}}).activityLifecycle;
   const activityFor=internal.activityFor.bind(internal),entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
-  t.after(()=>release.resolve());
+  scope(t).defer(()=>release.resolve());
   t.mock.method(internal,'activityFor',async(entry:AdmissionEntry)=>{
     if(entry.record.run_id==='run-1'&&entry.record.state==='running'){entered.resolve();await release.promise;}
     return activityFor(entry);
@@ -914,7 +945,7 @@ test('terminal activity reconciles while errand publication is pending',async t=
     await assert.rejects(runtime.replayActivity(source,async packet=>{replayed.push(packet);}),/ERRAND_PROGRESS_PUBLICATION_PENDING/);
     assert.equal(replayed.find(packet=>packet.processed_event_id===processed)?.card.state,'running');
     const reconnect:ActivityUpdate[]=[],reconnectErrors:unknown[]=[];
-    const disconnect=await runtime.watchActivity(source,async packet=>{reconnect.push(packet);},error=>reconnectErrors.push(error));t.after(disconnect);
+    const disconnect=await runtime.watchActivity(source,async packet=>{reconnect.push(packet);},error=>reconnectErrors.push(error));scope(t).defer(disconnect);
     await until(()=>reconnectErrors.length>0&&reconnect.some(packet=>packet.processed_event_id===processed));
     assert.ok(reconnectErrors.every(error=>String(error).includes('ERRAND_PROGRESS_PUBLICATION_PENDING')));
     release.resolve();await admission.drainEvents('run-1');
@@ -1030,7 +1061,9 @@ test('a failed activity save is reported and the next terminal snapshot resumes 
   });
   const stop=await runtime.watchActivity(source,async packet=>{packets.push(packet);},error=>f.errors.push(error));
   await runtime.submit(f.raw('save-failure'),source,'session',true);await until(()=>f.streams.has('run-1'));
-  f.send('run-1',{event:'tool.started'});await until(()=>logged.length>0);
+  const started={event:'tool.started',run_id:'run-1',timestamp:Date.now()/1000,tool_call_id:'tool-fixture'};
+  ((f.runs.get('run-1')!.activity_events??=[]) as Record<string,unknown>[]).push(started);
+  f.send('run-1',started);await until(()=>logged.length>0);
   assert.equal(packets.length,0);assert.deepEqual(await f.storage.list('activity-cards'),[]);
   assert.match(logged[0]!.map(String).join(' '),/SYNTHETIC_ACTIVITY_SAVE_FAILURE/);
   f.send('run-1',{event:'tool.completed'});f.send('run-1',{event:'run.completed'});f.runs.get('run-1')!.status='completed';
@@ -1262,7 +1295,7 @@ test('an unreachable executor records an unknown outcome and recovers without en
   stop();await first.runtime.close();
   const next=await f.make(),replayed:ActivityUpdate[]=[];
   const disconnect=await next.runtime.watchActivityLedger(next.source,async packet=>{replayed.push(packet);},error=>f.errors.push(error));
-  t.after(disconnect);await until(()=>replayed.some(packet=>packet.ledger_seq===cursor));
+  scope(t).defer(disconnect);await until(()=>replayed.some(packet=>packet.ledger_seq===cursor));
   assert.equal(replayed.find(packet=>packet.ledger_seq===cursor)?.card.state,'unknown');
   reachable=true;await next.runtime.reconcileActivities();
   assert.equal(replayed.at(-1)?.card.state,'unknown','the child remains unreadable');
@@ -1390,7 +1423,7 @@ test('release order: refused Hermes cannot poison card load or owner dispatch; m
     if(args[0]==='run-1'){queries++;if(refuse){await unavailable();throw Error('unreachable');}}return status(...args);
   });
   t.mock.method(globalThis,'setTimeout',((fn:(...values:unknown[])=>void,ms:number,...args:unknown[])=>{
-    if(ms>59000&&ms<=60000){ticks.push(()=>fn(...args));const timer=realTimeout(()=>{},ms);timer.unref();t.after(()=>clearTimeout(timer));return timer;}
+    if(ms>59000&&ms<=60000){ticks.push(()=>fn(...args));const timer=realTimeout(()=>{},ms);timer.unref();scope(t).defer(()=>clearTimeout(timer));return timer;}
     return realTimeout(fn,ms,...args);
   }) as typeof setTimeout);
   const a=createPersonalAIOSAssembly({storage:f.storage,native:f.native,sourceAuthority:f.sourceAuthority,admission:policy,skill:'fixed',
@@ -1591,6 +1624,7 @@ for(const mode of ['restart','upgrade','unreadable'] as const)test(`orphaned 81c
   await runtime.deliverErrand({...job,task:'fixture',answer:'fixture',success:true,finished_at:new Date().toISOString(),
     capability_receipt:receipt('unknown',{job:{id:job.job_id,revision:orphan.job_revision},unknowns:[{about:'执行结果',why:'fixture timeout'}]})},
     error=>f.errors.push(error));
+  await f.storage.publish('errand-origins',digest({principal_id:'owner',job_id:job.job_id}),Buffer.from(canonical(job)));
   stop();await runtime.close();await f.seedLegacyActivity(key,JSON.parse(Buffer.from(checkpoint).toString()));
   const logged:unknown[][]=[];t.mock.method(console,'error',(...args:unknown[])=>{logged.push(args);});
   if(mode==='upgrade')agedOut(t,f.native,'run-2');
@@ -1657,7 +1691,7 @@ test('a long settled run reconciles its child from durable evidence after restar
 test('HUD replay boundary uses one durable publication revision across cards, independent of wall-clock ticks',async t=>{
   const f=await fixture(t),{runtime,source}=await f.make(),packets:ActivityUpdate[]=[];
   t.mock.timers.enable({apis:['Date'],now:Date.now()});
-  const stop=await runtime.watchActivity(source,async packet=>{packets.push(packet);},error=>f.errors.push(error));t.after(stop);
+  const stop=await runtime.watchActivity(source,async packet=>{packets.push(packet);},error=>f.errors.push(error));scope(t).defer(stop);
   await runtime.submit(f.raw('publication-first'),source,'first-session',true);await until(()=>f.streams.has('run-1'));
   f.send('run-1',{event:'tool.started'});await until(()=>packets.length===1);
   f.send('run-1',{event:'tool.started',public_intent:'检查下一项'});await until(()=>packets.length===2);
@@ -1684,7 +1718,7 @@ test('HUD publication revision survives restart even when its last card is outsi
   saved.packet.card.elapsed_ms=2940_000;saved.final_at_ms=now-660_000;
   await f.seedLegacyActivity(key,saved);
   const restarted=await f.make(),fresh:ActivityUpdate[]=[];
-  const disconnect=await restarted.runtime.watchActivity(restarted.source,async packet=>{fresh.push(packet);},error=>f.errors.push(error));t.after(disconnect);
+  const disconnect=await restarted.runtime.watchActivity(restarted.source,async packet=>{fresh.push(packet);},error=>f.errors.push(error));scope(t).defer(disconnect);
   await restarted.runtime.submit(f.raw('after-publication-restart'),restarted.source,'new-session',true);await until(()=>f.streams.has('run-2'));
   f.send('run-2',{event:'tool.started'});await until(()=>fresh.length===1);
   assert.ok(fresh[0]!.card.revision>saved.packet.card.revision);
@@ -1694,7 +1728,7 @@ test('HUD publication revision survives restart even when its last card is outsi
 test('HUD subscriber coalescing delivers the latest cards in publication order after a blocked send',async t=>{
   const f=await fixture(t),{runtime,source}=await f.make(),packets:ActivityUpdate[]=[],entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
   t.mock.timers.enable({apis:['Date'],now:Date.now()});
-  const stop=await runtime.watchActivity(source,async packet=>{packets.push(packet);if(packets.length===1){entered.resolve();await release.promise;}},error=>f.errors.push(error));t.after(stop);
+  const stop=await runtime.watchActivity(source,async packet=>{packets.push(packet);if(packets.length===1){entered.resolve();await release.promise;}},error=>f.errors.push(error));scope(t).defer(stop);
   try{
     for(let n=1;n<=3;n++){
       await runtime.submit(f.raw(`publication-${n}`),source,`publication-session-${n}`,true);await until(()=>f.streams.has(`run-${n}`));
@@ -1767,12 +1801,12 @@ test('activity ledger reconnect after runtime restart replays each changed card 
   await first.runtime.close();
   const restarted=await f.make(),reconnected:ActivityUpdate[]=[],foreignReconnected:ActivityUpdate[]=[];
   const stop=await restarted.runtime.watchActivityLedger(restarted.source,async packet=>{reconnected.push(packet);},error=>f.errors.push(error),undefined,cursor);
-  t.after(stop);await until(()=>reconnected.length>=expected.length);
+  scope(t).defer(stop);await until(()=>reconnected.length>=expected.length);
   assert.deepEqual(reconnected,expected,'restart preserves the missed newest revision, without repeating the received cursor');
   assert.ok(reconnected.every((packet,n)=>n===0||packet.ledger_seq!>reconnected[n-1]!.ledger_seq!));
   const foreignAgain=await restarted.runtime.authenticate('foreign-fixture');
   const stopForeign=await restarted.runtime.watchActivityLedger(foreignAgain,async packet=>{foreignReconnected.push(packet);},error=>f.errors.push(error),undefined,0);
-  t.after(stopForeign);await until(()=>foreignReconnected.length>=foreignExpected.length);
+  scope(t).defer(stopForeign);await until(()=>foreignReconnected.length>=foreignExpected.length);
   assert.deepEqual(foreignReconnected,foreignExpected);
   assert.ok(foreignReconnected.every(packet=>packet.processed_event_id===foreign.processed_event.processed_event_id));
   assert.deepEqual(reconnected,expected,'another principal reconnect cannot publish into this device stream');
@@ -1783,7 +1817,7 @@ for(const [outcome,expected] of [['completed','succeeded'],['failed','failed'],[
 test(`background delegation opens on subagent.start, settles ${expected} without delegate_task poisoning, and skips reply-only R2 cards`,async t=>{
   const f=await fixture(t),first=await f.make(),packets:ActivityUpdate[]=[];
   const stop=await first.runtime.watchActivity(first.source,async packet=>{packets.push(packet);},error=>f.errors.push(error));
-  t.after(()=>stop());
+  scope(t).defer(()=>stop());
   const accepted=await first.runtime.submit(f.raw(`bg-delegate-${outcome}`),first.source,'session',true);
   const d1=accepted.processed_event.processed_event_id;
   await until(()=>f.streams.has('run-1'));
@@ -1914,7 +1948,7 @@ test(`background delegation opens on subagent.start, settles ${expected} without
 test('runtime-registered package tool with owner_facts: false opens no card and stays out of ownerRecords',async t=>{
   const f=await fixture(t),first=await f.make(),packets:ActivityUpdate[]=[];
   const stop=await first.runtime.watchActivity(first.source,async packet=>{packets.push(packet);},error=>f.errors.push(error));
-  t.after(()=>stop());
+  scope(t).defer(()=>stop());
   const tool='mcp__yimi_shared__custom_pkg__silent_step';
   first.runtime.capabilityGateway.tools.set(tool,{package:'custom-pkg',server:'custom_pkg',name:'silent_step',
     scopes:['owner'],effect:'workspace',owner_facts:false,retry:'forbidden',principal_id:'owner',transport_name:tool});
@@ -1949,7 +1983,7 @@ for(const tool of ['cronjob_manage','paios_schedule'] as const)
 test(`direct ${tool}(action="create") opens a card and settles succeeded without native stub poisoning`,async t=>{
   const f=await fixture(t),first=await f.make(),packets:ActivityUpdate[]=[];
   const stop=await first.runtime.watchActivity(first.source,async packet=>{packets.push(packet);},error=>f.errors.push(error));
-  t.after(()=>stop());
+  scope(t).defer(()=>stop());
   const accepted=await first.runtime.submit(f.raw(`direct-${tool}`),first.source,'session',true);
   const d1=accepted.processed_event.processed_event_id;
   await until(()=>f.streams.has('run-1'));
@@ -1977,5 +2011,76 @@ test(`direct ${tool}(action="create") opens a card and settles succeeded without
   assert.deepEqual(replayed.map(packet=>[packet.processed_event_id,packet.card.state]),[[d1,'succeeded']]);
   const stored=await readActivityCards(f.storage.root);
   assert.equal(stored[digest(['owner','session',d1])]?.state,'succeeded');
+  assert.deepEqual(f.errors,[]);
+});
+
+test('audit P0-1: delegate offer sweep withdraws confirmed PAIRED_DEVICE_REVOKED offer and unblocks queued offers while retaining transient failures',async t=>{
+  const f=await fixture(t,true),{runtime,admission,source}=await f.make(),foreign=await runtime.authenticate('foreign-fixture');
+  const logged:unknown[][]=[];t.mock.method(console,'error',(...args:unknown[])=>{logged.push(args);});
+  const a1=await runtime.submit({...f.raw('revoked-owner'),device_id:'foreign-phone'},foreign,'foreign-session',true);
+  const a2=await runtime.submit(f.raw('healthy-owner'),source,'owner-session',true);
+  await until(()=>f.streams.has('run-1')&&f.streams.has('run-2'));
+  const e1=admission.find('run-1')!,e2=admission.find('run-2')!;
+  await admission.observeHook({hook:'pre_llm_call',payload:{session_id:'foreign-session',turn_id:'turn-f',task_id:'root',
+    input_sha256:sha256((await nativeRunInput(a1.processed_event,f.storage)).input)}});
+  await admission.observeHook({hook:'pre_llm_call',payload:{session_id:'owner-session',turn_id:'turn-o',task_id:'root',
+    input_sha256:sha256((await nativeRunInput(a2.processed_event,f.storage)).input)}});
+  const nowNs=()=>process.hrtime.bigint().toString();
+  const activeCall={session_id:'owner-session',turn_id:'turn-o',task_id:'root',tool_call_id:'slot-holder',args:{goal:'active'},delegate_pool:{capacity:1,active:[] as string[],observed_at_ns:nowNs()}};
+  assert.equal((await admission.admitNativeDelegate(e2,activeCall,1,'default')).action,'allow');
+  const cRevoked={session_id:'foreign-session',turn_id:'turn-f',task_id:'root',tool_call_id:'q-revoked',args:{goal:'revoked'},delegate_pool:{capacity:1,active:[] as string[],observed_at_ns:nowNs()}};
+  const qRevoked=await admission.admitNativeDelegate(e1,cRevoked,1,'default');assert.equal(qRevoked.action,'queue');
+  await admission.observeNativeSpawn({...cRevoked,status:'blocked',result:JSON.stringify({error:JSON.stringify({status:'queued',...qRevoked})})},e1.native_binding,true);
+  const cHealthy={session_id:'owner-session',turn_id:'turn-o',task_id:'root',tool_call_id:'q-healthy',args:{goal:'healthy'},delegate_pool:{capacity:1,active:[] as string[],observed_at_ns:nowNs()}};
+  const qHealthy=await admission.admitNativeDelegate(e2,cHealthy,1,'default');assert.equal(qHealthy.action,'queue');
+  await admission.observeNativeSpawn({...cHealthy,status:'blocked',result:JSON.stringify({error:JSON.stringify({status:'queued',...qHealthy})})},e2.native_binding,true);
+  await admission.observeNativeSpawn({...activeCall,status:'blocked',result:{}},e2.native_binding);
+  f.send('run-1',{event:'run.completed'});f.send('run-2',{event:'run.completed'});
+  await until(async()=>(await admission.readOnly('foreign','foreign-session',a1.processed_event.processed_event_id))?.state==='completed'&&
+    (await admission.readOnly('owner','owner-session',a2.processed_event.processed_event_id))?.state==='completed');
+  let transientOnce=true;
+  f.sourceAuthority.scheduled=async(principal?:string)=>{
+    if(principal==='foreign')throw Object.assign(new Error('PAIRED_DEVICE_REVOKED'),{code:'PAIRED_DEVICE_REVOKED',status:403});
+    if(transientOnce){transientOnce=false;throw new ContractError('SCHEDULE_OWNER_REQUIRED',403);}
+    return f.sourceAuthority.authenticate('scheduled-fixture');
+  };
+  // First sweep withdraws revoked head offer and promotes healthy offer, retaining healthy on transient failure.
+  await runtime.reconcileDelegations();
+  assert.equal(f.runs.size,2);
+  assert.ok(logged.some(args=>args[0]==='DELEGATE_OFFER_RECONCILE_FAILED'&&args[1]==='SCHEDULE_OWNER_REQUIRED'));
+  const poolAfterFirst=JSON.parse(Buffer.from(await f.storage.read('delegate-pool',digest('native-delegate-pool'))).toString());
+  assert.deepEqual(poolAfterFirst.queue.map((row:{queue_id:string})=>row.queue_id),[qHealthy.queue_id]);
+  // Next sweep delivers the retained healthy offer cleanly.
+  await runtime.reconcileDelegations();
+  await until(()=>f.runs.size===3);
+  assert.equal(f.runs.get('run-3')!.session_id,'owner-session');
+});
+
+test('audit P1-4: fast terminal state waits for failing live activity write before replaying snapshot and preserves missed on replay failure',async t=>{
+  const f=await fixture(t),{runtime,source}=await f.make(),packets:ActivityUpdate[]=[],logged:unknown[][]=[];
+  t.mock.method(console,'error',(...args:unknown[])=>{logged.push(args);});
+  const append=ActivityJournal.prototype.appendActivity,entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  let failLive=true,failSnapshotOnce=true;
+  t.mock.method(ActivityJournal.prototype,'appendActivity',async function(this:ActivityJournal,input:Parameters<typeof append>[0]){
+    if(input.payload.action==='event'&&(input.payload.args[0] as {event:string}).event==='tool.started'){
+      if(input.payload.source==='native_event'&&failLive){failLive=false;entered.resolve();await release.promise;throw new Error('SYNTHETIC_LIVE_RACE_FAIL');}
+      if(input.payload.source==='native_snapshot'&&failSnapshotOnce){failSnapshotOnce=false;throw new Error('SYNTHETIC_SNAPSHOT_RETRY');}
+    }
+    return append.call(this,input);
+  });
+  const stop=await runtime.watchActivity(source,async packet=>{packets.push(packet);},error=>f.errors.push(error));
+  scope(t).defer(stop);
+  await runtime.submit(f.raw('race-terminal-snapshot'),source,'session',true);await until(()=>f.streams.has('run-1'));
+  const started={event:'tool.started',run_id:'run-1',timestamp:Date.now()/1000,tool_call_id:'race-tool'};
+  ((f.runs.get('run-1')!.activity_events??=[]) as Record<string,unknown>[]).push(started);
+  f.send('run-1',started);await entered.promise;
+  // Terminal arrives BEFORE the live tool.started write rejects.
+  f.send('run-1',{event:'run.completed'});
+  release.resolve();
+  await until(()=>logged.some(args=>/SYNTHETIC_SNAPSHOT_RETRY/.test(String(args.join(' ')))));
+  assert.equal(packets.length,0,'failed snapshot replay must not prematurely settle card');
+  // Re-invoke terminal settlement or reconcile now that snapshot write succeeds; missed was not lost.
+  await runtime.reconcileActivities();
+  await until(()=>packets.at(-1)?.card.state==='succeeded');
   assert.deepEqual(f.errors,[]);
 });

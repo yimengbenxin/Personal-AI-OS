@@ -210,4 +210,20 @@ final class WatchYimiStoreTests: XCTestCase {
         store.receiveReceipt(try ack.encodedStrict(), scope: a)
         XCTAssertNil(store.lastReceipt)
     }
+
+    func testExpiredWatchCredentialIsSilentlyDiscardedWithoutPollutingYimiStateAndTriggersRefresh() throws {
+        let vault = MemoryWatchCredentialVault()
+        let store = WatchYimiStore(defaults: nil, credentials: vault)
+        var refreshRequests = 0
+        store.sendAction = { action, _ in
+            if action == .credentialRefresh { refreshRequests += 1 }
+            return UUID().uuidString
+        }
+        let expired = credential(a, token: "stale-tok", expiry: "2020-01-01T00:00:00Z")
+        store.receiveContext(try context(a, 25, credential: expired))
+        XCTAssertEqual(store.state?.rev, 25)
+        XCTAssertNil(store.lastError, "Expired credential for current scope must not report a sync error")
+        XCTAssertNil(store.credential)
+        XCTAssertEqual(refreshRequests, 1)
+    }
 }

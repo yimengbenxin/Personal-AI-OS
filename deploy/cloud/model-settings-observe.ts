@@ -67,7 +67,7 @@ async function observe(){
       if(!config.tts.endpoint){endpoint.pathname='/api-ws/v1/inference';endpoint.search='';}
       config.tts={...config.tts,endpoint:endpoint.href,key_file:config.tts.key_file??config.voice_frontend.key_file};
     }
-    const result={schema:'paios.running-model-settings.v1',environment_id:authority.environment_id,expected_revision,
+    const result={schema:'paios.running-model-settings.v1',consumers:legacy?'legacy':'authority',environment_id:authority.environment_id,expected_revision,
       projections,legacy_projections,snapshot:saved.snapshot,versions:saved.versions,local_states:authority.localStates(),
       ...(adoption?{adoption_revision:Number(adoption.revision)}:{}),
       config:Object.fromEntries((legacy?['voice_frontend','tts','visual','model_settings']:['model_settings'])

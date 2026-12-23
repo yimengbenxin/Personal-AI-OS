@@ -32,7 +32,7 @@ class GatewayClient internal constructor(private val enrollment: Enrollment,
     private val openConnection: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection },
     private val now: () -> Long = ::monotonicMillis,
     private val openKey: (JSONObject, JSONObject, ByteArray) -> ByteArray = { request, response, secret -> E2ee.open(request, response, secret) },
-    private val clock: ServerClock = ServerClock.shared) {
+    private val clock: ServerClock = ServerClock.shared, private val buildCommit: String = BuildConfig.PAIOS_BUILD_COMMIT) {
     data class Connection(val url: String, val token: String, val contentKey: ByteArray, val sessionId: String,
         val deviceId: String, val gatewayIdentity: String, val callRejoinWindowS: Long? = null)
     private var pairing: JSONObject? = null
@@ -214,6 +214,8 @@ class GatewayClient internal constructor(private val enrollment: Enrollment,
             connection.instanceFollowRedirects = false; connection.doOutput = true
             connection.setRequestProperty("Authorization", "Bearer " + credentials.getString("token"))
             connection.setRequestProperty("Content-Type", "application/json")
+            if (connection.url.path == "/v1/realtime/bootstrap" && buildCommit.matches(Regex("[0-9a-f]{40}")))
+                connection.setRequestProperty("X-Client-Commit", buildCommit)
             connection.outputStream.use { it.write(bytes) }
             val status = connection.responseCode
             val timeLearned = clock.learn(connection)

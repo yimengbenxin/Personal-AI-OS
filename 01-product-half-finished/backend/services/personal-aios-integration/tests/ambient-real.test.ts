@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 // Real sherpa-onnx models on a macOS-synthesized multi-voice conversation through the interval_v2 ambient lane: Silero
 // VAD candidates, SenseVoice text, the engine's keyword spotter, ERes2NetV2 embeddings against an enrolled owner, the
 // journal, and wake turns (request audio analysed as one speaker turn) admitted to a fake Hermes. The owner speaks the way
@@ -27,11 +28,11 @@ test('real models: a multi-voice day lands in the journal; the owner\'s 依米 t
   {skip:!realModelsPresent||!present?'sherpa models or macOS say voices absent':false,timeout:600000},async t=>{
   const started=performance.now(),directory=await mkdtemp(join(tmpdir(),'paios-ambient-real-'));
   const engine=await LocalSpeechEngine.open(realSpeechConfig);
-  t.after(async()=>{await engine.close();await rm(directory,{recursive:true,force:true});});
+  scope(t).defer(()=>rm(directory,{recursive:true,force:true}));scope(t).defer(async()=>{await engine.close();});
   const say=(voice:string,text:string)=>synthesize(directory,voice,text);
   // Owner enrollment from three of the owner's own sentences (production enrollment uses five).
   const registry=new VoiceprintRegistry(new PosixStorage(join(directory,'voiceprints')),engine.speaker_model,{policy:{min_enroll_samples:3}});
-  t.after(()=>registry.close());
+  scope(t).defer(()=>registry.close());
   const enroll=await Promise.all(['今天下午三点提醒我去开会','帮我查一下明天北京的天气','我想点一杯少糖的珍珠奶茶'].map(text=>say(OWNER,text)));
   const samples=[];for(const pcm of enroll)samples.push({embedding:await engine.embed(floats(pcm)),speech_ms:pcm.length/32});
   const enrolled=await registry.enrollOwner({speaker_model:engine.speaker_model,channel:'file',mode:'replace',samples});assert.equal(enrolled.enrolled,true);

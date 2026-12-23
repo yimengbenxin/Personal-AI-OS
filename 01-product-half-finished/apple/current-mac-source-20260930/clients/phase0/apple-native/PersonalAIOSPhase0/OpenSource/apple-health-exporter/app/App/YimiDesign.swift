@@ -365,7 +365,7 @@ struct YimiCallSectionBody<LineContent: View>: View {
             if let end = section.end {
                 Divider().overlay(Yimi.hair)
                 HStack(alignment: .firstTextBaseline) {
-                    Text("通话结束 · " + YimiCallSection.durationLabel(end.callDuration!))
+                    Text(end.callDuration.map { "通话结束 · " + YimiCallSection.durationLabel($0) } ?? "通话结束")
                     Spacer(minLength: 4)
                     Text(end.date, format: .dateTime.hour().minute())
                 }.font(.system(size: 12)).foregroundStyle(Yimi.ink2)

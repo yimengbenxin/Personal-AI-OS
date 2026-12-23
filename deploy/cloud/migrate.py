@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
+# AI_NATIVE_SPEC
+# role: infra
+# responsibility: Provide explicit cloud snapshot, restore, and bounded workshop storage preparation utilities.
+# invariants: Never stops live producers or replaces existing volumes; validates Compose project identity and bind-mount options before preparing storage.
+# forbidden: Do not silently overwrite existing volumes, leak staging-private credentials, or run prepare-workshop without root on Linux.
+# entry_usage: Executed as a CLI script or imported by staging_snapshot_restore.py and staging_snapshot_stack.py.
 """Explicit snapshot/restore; never stops producers or replaces existing volumes."""
 import argparse
 import glob
-from contextlib import contextmanager, ExitStack
+from contextlib import closing, contextmanager, ExitStack
 import json
 import os
 import posixpath
@@ -16,6 +22,7 @@ import sqlite3
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from readonly_sqlite import SQLITE_SIDECARS, backup_readonly_sqlite
 from release_watchdog import compose_files
 from staging_snapshot_data import staging_private_path
 from staging_model_settings import load_projections, staging_environment
@@ -180,7 +187,7 @@ CLOUD_ARCHIVES = ["hermes-home", "owner-data", "secrets", "models"]
 HERMES_IMAGE_PATHS = ["SOUL.md", "plugins/personal_aios", "workshop/plugins/personal_aios", "cache/vision", "temp_vision_images", ".paios-vision.lock"]
 ONLINE_ARCHIVES = ["hermes-home", "owner-data", "secrets"]
 # Separate owners/mounts: never discover these by walking owner-data's parent.
-OWNER_VOLUMES = ("desktop-in", "desktop-out", "workshop-data")
+OWNER_VOLUMES = ("desktop-in", "desktop-out", "workshop-data", "core-profile")
 PRODUCTION_ONLY_KEYS = {"voiceprint.key", "payment-executor.key",
                         "owner-mac", "owner-mac-relay.json", "owner-mac-frps.toml"}
 
@@ -209,6 +216,8 @@ def owner_paths(source, exclusions=(), hermes=False, staging=False):
         relative = path.relative_to(source)
         link = path.is_symlink()
         if excluded_owner_path(relative, os.readlink(path) if link else None, exclusions, hermes, staging):
+            return
+        if hermes and not link and path.is_socket():
             return
         yield path
         if not link and path.is_dir():
@@ -285,7 +294,9 @@ def compose_cloud(args, profile="production"):
     command += compose_files(args.compose, args.env_file)
     if getattr(args, "archive_compose", None):
         command += ["-f", args.archive_compose]
-    return command + ["--profile", profile]
+    profiles = getattr(args, "profile", None)
+    profiles = [profiles] if isinstance(profiles, str) else (profiles or [profile])
+    return command + [part for name in profiles for part in ("--profile", name)]
 
 
 def snapshot_sqlite(source, destination, exclusions, hermes=False):
@@ -300,12 +311,9 @@ def snapshot_sqlite(source, destination, exclusions, hermes=False):
                 continue
         target = destination / relative
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        origin = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
-        origin.execute("PRAGMA query_only=ON")
-        copied = sqlite3.connect(target)
-        try:
-            origin.backup(copied)
-            if relative == Path("central-storage/visual-memory/visual.sqlite"):
+        backup_readonly_sqlite(path, target, live=True)
+        if relative == Path("central-storage/visual-memory/visual.sqlite"):
+            with closing(sqlite3.connect(target)) as copied:
                 if copied.execute("SELECT value FROM meta WHERE key='schema'").fetchone() != ("paios.visual-memory.v2",):
                     raise ValueError("online visual checkpoint requires the current schema")
                 legacy = "raw_ref IS NULL AND " if "raw_ref" in {row[1] for row in copied.execute("PRAGMA table_info(frames)")} else ""
@@ -313,8 +321,6 @@ def snapshot_sqlite(source, destination, exclusions, hermes=False):
                        "ready_without_confirmed_cold": copied.execute(f"SELECT COUNT(*) FROM frames WHERE state='ready' AND {legacy}(cold_ref IS NULL OR cold_confirmed!=1)").fetchone()[0],
                        "indexing": copied.execute("SELECT COUNT(*) FROM frames WHERE state='indexing'").fetchone()[0]}
                 (destination / "visual-rpo.json").write_text(json.dumps(rpo))
-        finally:
-            origin.close(); copied.close()
         target.chmod(0o600)
 
 
@@ -325,7 +331,7 @@ def archive_online(source, output, exclusions, snapshots=None, archive_snapshot=
         rows = []
         for path in owner_paths(source, exclusions, hermes):
             info = path.lstat()
-            sidecar = next((tail for tail in ('-wal', '-shm', '-journal') if path.name.endswith(tail)), None)
+            sidecar = next((tail for tail in SQLITE_SIDECARS if path.name.endswith(tail)), None)
             sqlite_sidecar = False
             database_path = path.with_name(path.name[:-len(sidecar)]) if sidecar else None
             if database_path is not None and not database_path.is_symlink() and database_path.is_file():
@@ -365,7 +371,7 @@ def archive_online(source, output, exclusions, snapshots=None, archive_snapshot=
                     relative = path.relative_to(source)
                     if any(relative.is_relative_to(item) for item in exclusions):
                         continue
-                    sidecar = next((tail for tail in ('-wal', '-shm', '-journal') if path.name.endswith(tail)), None)
+                    sidecar = next((tail for tail in SQLITE_SIDECARS if path.name.endswith(tail)), None)
                     if (sidecar and (not owner_volume or (snapshots / str(relative)[:-len(sidecar)]).is_file()) or
                             not owner_volume and path.name.startswith('.pending-')):
                         continue
@@ -619,6 +625,15 @@ def snapshot_cloud(args):
             response.read()
 
 
+def consumer_volumes(gateway: dict, staging: bool) -> dict[str, str]:
+    root = gateway.get('environment', {}).get('PAIOS_DATA_ROOT', '').rstrip('/')
+    paths = ['/state/errands']
+    if not staging:
+        paths.append('/central-storage/model-settings')
+    return {path: mount['source'] for path in paths for mount in gateway['volumes']
+            if mount['target'] == root + path}
+
+
 def _snapshot_cloud(args, archive_snapshot=None):
     if args.consistency == "online" and args.exclude_owner_path:
         raise ValueError("complete online snapshots cannot exclude owner originals")
@@ -634,9 +649,8 @@ def _snapshot_cloud(args, archive_snapshot=None):
     services = definition["services"]
     owner_volumes = [name for name in OWNER_VOLUMES if name in names]
     gateway = services['gateway']
-    errands = next((m['source'] for m in gateway['volumes']
-                   if m['target'] == gateway.get('environment', {}).get('PAIOS_DATA_ROOT', '') + '/state/errands'), None)
-    consumer_mounts = ['-v', f'{names[errands]}:/source/state/errands:ro'] if errands else []
+    consumers = consumer_volumes(gateway, args.consistency == 'staging')
+    consumer_mounts = [part for path, key in consumers.items() for part in ('-v', f'{names[key]}:/source{path}:ro')]
     pg = services["postgres"]
     reset_marker = None
     if getattr(args, 'reset_marker', None):
@@ -665,10 +679,8 @@ def _snapshot_cloud(args, archive_snapshot=None):
     selected_secrets = staging_secret_files(secrets) if args.consistency == "staging" else None
     selected_models = sorted(cloud_file_names("${PAIOS_MODEL_ROOT}/")) if args.consistency == "staging" else None
     # Inspect first: docker run must never silently create an absent source volume.
-    for key in ("hermes-home", "owner-data", *owner_volumes) + (() if args.consistency == "online" else ("models",)):
+    for key in ("hermes-home", "owner-data", *owner_volumes, *consumers.values()) + (() if args.consistency == "online" else ("models",)):
         run(["docker", "volume", "inspect", names[key]], stdout=subprocess.DEVNULL)
-    if errands:
-        run(['docker', 'volume', 'inspect', names[errands]], stdout=subprocess.DEVNULL)
     output.mkdir(mode=0o700, parents=False, exist_ok=False)
     if args.consistency == "online":
         os.chown(output, 10000, 10000)
@@ -701,6 +713,8 @@ def _snapshot_cloud(args, archive_snapshot=None):
                        "--dbname", pg["environment"]["POSTGRES_DB"]], stdout=dump)
     if args.consistency == "online":
         import inspect
+        import readonly_sqlite
+        snapshot_script = owner_contract_script() + inspect.getsource(readonly_sqlite) + inspect.getsource(snapshot_sqlite)
         for name in ("hermes-home", "owner-data", "secrets"):
             if name == "owner-data" and archive_snapshot is not None:
                 continue  # The authority already checkpointed the consumer tree.
@@ -708,7 +722,7 @@ def _snapshot_cloud(args, archive_snapshot=None):
             if name == "secrets":
                 omitted = sorted(PRODUCTION_ONLY_KEYS)
             source = str(secrets) if name == "secrets" else names[name]
-            script = owner_contract_script() + inspect.getsource(snapshot_sqlite) + \
+            script = snapshot_script + \
                      "\nsnapshot_sqlite('/source','/work/sqlite/" + name + "'," + repr(omitted) + ",hermes=" + repr(name == "hermes-home") + ")"
             # Owner backups and private secrets need the same root reader as their archives.
             run(["docker", "run", "--rm", "--network", "none", "--read-only", "--user", "10000:10000" if name == "owner-data" else "0:0",
@@ -738,8 +752,7 @@ def _snapshot_cloud(args, archive_snapshot=None):
             command += ["--dereference"]
         with (output / f"{name}.tar.gz").open("wb") as archive:
             if args.consistency == "online":
-                import inspect
-                script = owner_contract_script() + inspect.getsource(snapshot_sqlite) + inspect.getsource(archive_online) + \
+                script = snapshot_script + inspect.getsource(archive_online) + \
                          "\narchive_online('/source',sys.stdout.buffer," + repr(omitted) + "," + repr(None if name in owner_volumes else '/work/sqlite/' + name) + "," + repr(snapshot_path if name == "owner-data" else None) + ",hermes=" + repr(name == "hermes-home") + ",owner_volume=" + repr(name in owner_volumes) + ")"
                 run(["docker", "run", "--rm", "--network", "none", "--read-only", "--user", "0:0",
                      "-e", "PAIOS_SNAPSHOT_WORK=/work", "-v", f"{source}:/source:ro", *(consumer_mounts if name == 'owner-data' else []), "-v", f"{output}:/work",
@@ -819,8 +832,22 @@ def verify_snapshot_closure(path, snapshot):
             return sqlite3.connect(f'file:{target}?mode=ro', uri=True)
         if 'central-storage/cold.sqlite' in members:
             with database('central-storage/cold.sqlite') as db:
-                versions = dict(db.execute('SELECT DISTINCT packs.key,packs.size FROM locations JOIN packs ON packs.key=locations.pack'))
-                missing = db.execute('SELECT 1 FROM locations LEFT JOIN packs ON packs.key=locations.pack WHERE packs.key IS NULL LIMIT 1').fetchone()
+                tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if {'cold_jobs', 'cold_parts'} <= tables:
+                    versions = dict(db.execute(
+                        'SELECT p.key,p.size FROM packs p WHERE '
+                        'EXISTS (SELECT 1 FROM locations l WHERE l.pack=p.key) '
+                        'OR EXISTS (SELECT 1 FROM cold_parts c WHERE c.pack=p.key) '
+                        'OR EXISTS (SELECT 1 FROM cold_jobs j WHERE j.anchor=p.key)'))
+                    missing = db.execute(
+                        'SELECT 1 FROM ('
+                        'SELECT pack AS key FROM locations '
+                        'UNION ALL SELECT pack AS key FROM cold_parts '
+                        'UNION ALL SELECT anchor AS key FROM cold_jobs WHERE anchor IS NOT NULL'
+                        ') ref LEFT JOIN packs p ON p.key=ref.key WHERE p.key IS NULL LIMIT 1').fetchone()
+                else:
+                    versions = dict(db.execute('SELECT DISTINCT packs.key,packs.size FROM locations JOIN packs ON packs.key=locations.pack'))
+                    missing = db.execute('SELECT 1 FROM locations LEFT JOIN packs ON packs.key=locations.pack WHERE packs.key IS NULL LIMIT 1').fetchone()
                 if missing or versions != dependencies:
                     raise ValueError('snapshot remote dependency set is incomplete')
                 if {'namespace', 'key'} <= {row[1] for row in db.execute('PRAGMA table_info(locations)')}:
@@ -991,10 +1018,9 @@ def restore_with_authorities(args, authorities):
     gateway = definition['services']['gateway' + suffix]
     if manifest['format'] == 4:
         authorities.enter_context(current_archive_deletions(gateway['image'], deletion_root, bundle))
-    errands = next((m['source'] for m in gateway['volumes']
-                   if m['target'] == gateway.get('environment', {}).get('PAIOS_DATA_ROOT', '') + '/state/errands'), None)
-    if errands:
-        volumes.append(errands)
+    consumers = consumer_volumes(gateway, args.staging)
+    volumes.extend(consumers.values())
+    consumer_mounts = [part for path, key in consumers.items() for part in ('-v', f'{names[key]}:/restore{path}')]
     for name in owner_volumes:
         options = definition['volumes'][name + suffix].get('driver_opts', {})
         if options:
@@ -1047,7 +1073,7 @@ def restore_with_authorities(args, authorities):
                 commands.append(f"mkdir -p {dest}; tar {flags} /bundle/{name}.tar.gz -C {dest}{numeric}{omitted}")
             run(["docker", "run", "--rm", "--network", "none", "--user", "0:0",
                  "-v", f"{names[key + suffix if key != 'models' else key]}:/restore",
-                 *(['-v', f'{names[errands]}:/restore/state/errands'] if key == 'owner-data' and errands else []),
+                 *(consumer_mounts if key == 'owner-data' else []),
                  "-v", f"{bundle}:/bundle:ro", args.utility_image,
                  "sh", "-ec", "; ".join(commands + ([] if key in owner_volumes else ["chown -R 10000:10000 /restore"]))])
         if not args.staging:
@@ -1148,6 +1174,9 @@ def main():
     target.add_argument('--model-settings-projection', help='target authority projection inside --secrets-dir')
     target.add_argument('--model-settings-build-projection', help='target workshop authority projection inside --secrets-dir')
     target.add_argument("--utility-image", default="alpine:3.22")
+    for command in (workshop, cloud, backup, target):
+        command.add_argument("--profile", action="append", default=[],
+                             help="Compose profile to select (repeatable; defaults to the stage name)")
     args = parser.parse_args()
     {"snapshot": snapshot, "snapshot-cloud": snapshot_cloud, "restore": restore,
      "backup-cloud": backup_cloud, "prepare-workshop": prepare_workshop}[args.command](args)

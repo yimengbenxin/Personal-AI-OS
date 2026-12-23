@@ -1,3 +1,4 @@
+import {scope as cleanupScope,TEST_HANG_TIMEOUT_MS} from './support/harness.ts';
 import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import {succeeded} from '../../../../../capability/sdk/ts/receipt.ts';
 import test from 'node:test';
@@ -14,16 +15,20 @@ import {PosixStorage} from '../src/storage.ts';
 import {UnifiedIngress} from '../src/ingress.ts';
 import {RawArchive} from '../src/archive.ts';
 import {OutputAuthority} from '../src/output.ts';
-import {EVENT_SCHEMA,sha256,runScope,principalAttribution,ownerActionGrant,type RawEvent} from '../src/contracts.ts';
+import {EVENT_SCHEMA,canonical,digest,sha256,runScope,principalAttribution,ownerActionGrant,type RawEvent} from '../src/contracts.ts';
 import {PHONE_CAPABILITIES,MAC_CAPABILITIES,GLASSES_CAPABILITIES,StaticFixtureDeviceAuthority,type RegisteredDevice} from '../src/source-authority.ts';
 import {nativeApprovalId} from '../src/voiceprint/confirmation.ts';
+import {decideSend} from '../src/capability/send-consent.ts';
+import {SEND_CONSENTS} from '../src/capability/send-identity.ts';
 import {parseErrandResult} from '../../../phase0/gateway/src/errand-spool.ts';
 import {buildTimelineContext} from '../src/timeline.ts';
+import {handoffWorkId} from '../src/work-record.ts';
 
 async function fixture(t:test.TestContext,notifications?:{title:string;body:string}[]|((notice:{title:string;body:string})=>Promise<void>),voice?:{calls:number},stagingOutreach?:ConstructorParameters<typeof PersonalAIOSRuntime>[0]['staging_outreach'],historyWait?:{aborted:number}){
   const root=await mkdtemp(join(tmpdir(),'paios-timeline-runtime-')),storage=new PosixStorage(join(root,'storage'));
   const runs=new Map<string,NativeRun>(),inputs=new Map<string,{input:string;session_id:string}>(),decisions:unknown[]=[],mirrors=new Map<string,{session:string;input:string;captured_at:string}>(),bodies:{input:string;instructions:string;session_id:string;turn_budget?:string}[]=[];let sequence=0;
   const histories=new Map<string,{role:string;content:string;timestamp:number;tool_calls?:unknown}[]>();
+  const interims=new Set<string>();
   // Exercise HermesClient's actual wire decoder and approval response validation.
   const native=new HermesClient('http://127.0.0.1:1','fixture-token-abcdefghijklmnop',1000000,1048576,'/fixture',async(input,init)=>{
     const url=new URL(String(input)),prefix=url.pathname.match(/^\/p\/([^/]+)/u),path=prefix?url.pathname.slice(prefix[0].length):url.pathname,
@@ -63,7 +68,10 @@ async function fixture(t:test.TestContext,notifications?:{title:string;body:stri
           if(current!==previous){
             emit({event:previous?'run.updated':'run.snapshot',seq:++seq,activity_events:[],
               run:{schema:'hermes.run.v2',shape_sha256:NATIVE_RUN_SHAPE_SHA256,profile_home:profileHome,...run}});
-            if(!previous)emit({event:'message.interim',seq:++seq,text:'正在核对日程'});
+            if(!previous&&interims.delete(run.conversation_session_id!)){
+              const interim={event:'message.interim',seq:++seq,text:'正在核对日程'};
+              emit(interim);emit(interim);
+            }
             previous=current;
           }
           if(['completed','failed','cancelled','canceled','interrupted','expired'].includes(run.status)){close();return;}
@@ -94,7 +102,7 @@ async function fixture(t:test.TestContext,notifications?:{title:string;body:stri
     ...(stagingOutreach?{staging_outreach:stagingOutreach}:{}),
     ...(notifications?{notify:async(notice:{title:string;body:string})=>{if(typeof notifications==='function')await notifications(notice);else notifications.push(notice);}}:{})});
   await runtime.configureTimeline({directory:join(root,'timeline')});
-  t.after(async()=>{await runtime.close();await rm(root,{recursive:true,force:true});});
+  cleanupScope(t).defer(()=>rm(root,{recursive:true,force:true}));cleanupScope(t).defer(async()=>{await runtime.close();});
   const [phone,mac,glasses,foreign]=await Promise.all(['phone','mac','glasses','foreign'].map(id=>runtime.authenticate(id)));
   const raw=(source:RegisteredDevice,event_id:string,payload:string|object):RawEvent=>({schema_version:EVENT_SCHEMA,event_id,device_id:source.device_id,device_type:source.device_type,
     captured_at:new Date().toISOString(),source:{channel:'fixture'},media_type:typeof payload==='string'?'text':'app_event',mime:typeof payload==='string'?'text/plain;charset=utf-8':'application/json',representation:'uploaded_original',payload:Buffer.from(typeof payload==='string'?payload:JSON.stringify(payload))});
@@ -109,7 +117,7 @@ async function fixture(t:test.TestContext,notifications?:{title:string;body:stri
     assert.equal(raw.profile_home,binding.profile_home);
     return run;
   };
-  return {admittedRun,runtime,output,archive,storage,native,admission,health,authority,root,phone:phone!,mac:mac!,glasses:glasses!,foreign:foreign!,raw,runs,inputs,decisions,errors,mirrors,bodies,histories};
+  return {admittedRun,runtime,output,archive,storage,native,admission,health,authority,root,phone:phone!,mac:mac!,glasses:glasses!,foreign:foreign!,raw,runs,inputs,decisions,errors,mirrors,bodies,histories,interims};
 }
 const ownerConfirmation=(run_id:string,request_id='')=>({confirmation_id:nativeApprovalId('owner',run_id,request_id),
   confirmed_by:'owner',surface:{device_id:'phone',device_type:'phone'},confirmed_at:'2026-10-22T00:00:00.000Z'});
@@ -203,12 +211,12 @@ test('package confirmation uses the existing owner surface and starts exactly on
 
 test('rollback status persists offline as an operational event without owner outreach',async t=>{
   const events:unknown[]=[],bus=channel('paios.runtime.events'),listener=(event:unknown)=>events.push(event);
-  bus.subscribe(listener);t.after(()=>bus.unsubscribe(listener));
+  bus.subscribe(listener);cleanupScope(t).defer(()=>bus.unsubscribe(listener));
   const f=await fixture(t),value={principal_id:'owner',device_id:'phone',id:'release-rollback:drill-1',text:'系统消息：已回退。',captured_at:new Date().toISOString(),
     system_event:{type:'release_rollback' as const,release_id:'drill-1',reason:'unhealthy_window' as const,
       images:[{service:'gateway',variable:'PAIOS_GATEWAY_IMAGE',candidate:`sha256:${'a'.repeat(64)}`,previous:`sha256:${'b'.repeat(64)}`}]}};
   const store=new RuntimeEventStore({directory:join(f.root,'runtime-events')}),detach=installRuntimeEventStore(store);
-  t.after(async()=>{detach();await store.close();});
+  cleanupScope(t).defer(async()=>{detach();await store.close();});
   await f.runtime.scheduledDelivery(value);
   const first=await store.read();
   assert.equal(first.length,1);
@@ -217,7 +225,7 @@ test('rollback status persists offline as an operational event without owner out
   assert.deepEqual(f.runtime.timeline!.page('owner').items,[]);
   let delivered=0;
   const stopCare=await f.runtime.watchCare(f.phone,async()=>{delivered++;return true;});
-  t.after(stopCare);
+  cleanupScope(t).defer(stopCare);
   await f.runtime.scheduledDelivery(value);
   await f.runtime.scheduledDelivery(value);
   assert.equal(delivered,0);
@@ -240,7 +248,7 @@ test('parallel rollback records remain silent and malformed system evidence is r
     system_event:{type:'release_rollback' as const,release_id:'drill-2',reason:'restart_storm' as const,
       images:[{service:'gateway',variable:'PAIOS_GATEWAY_IMAGE',candidate:`sha256:${'a'.repeat(64)}`,previous:`sha256:${'b'.repeat(64)}`}]}};
   let delivered=0;
-  t.after(await f.runtime.watchCare(f.phone,async()=>{delivered++;return true;}));
+  cleanupScope(t).defer(await f.runtime.watchCare(f.phone,async()=>{delivered++;return true;}));
   await Promise.all([f.runtime.scheduledDelivery(value),f.runtime.scheduledDelivery(value)]);
   assert.equal(delivered,0);assert.equal((await f.storage.list('system-events')).length,1);
   await assert.rejects(f.runtime.scheduledDelivery({...value,system_event:null as never}),/SYSTEM_EVENT_REQUIRED/);
@@ -248,9 +256,9 @@ test('parallel rollback records remain silent and malformed system evidence is r
 
 test('release status records stay out of owner conversation and reject malformed evidence',async t=>{
   const events:unknown[]=[],bus=channel('paios.runtime.events'),listener=(event:unknown)=>events.push(event);
-  bus.subscribe(listener);t.after(()=>bus.unsubscribe(listener));
+  bus.subscribe(listener);cleanupScope(t).defer(()=>bus.unsubscribe(listener));
   const f=await fixture(t),delivered:string[]=[];
-  t.after(await f.runtime.watchCare(f.phone,async(id)=>{delivered.push(id);return true;}));
+  cleanupScope(t).defer(await f.runtime.watchCare(f.phone,async(id)=>{delivered.push(id);return true;}));
   const shipped={principal_id:'owner',device_id:'phone',id:'release-shipped:0123abcd-20261020T010000Z',text:'系统消息：依米修好了「x」。',captured_at:new Date().toISOString(),
     system_event:{type:'release_shipped' as const,release_id:'0123abcd-20261020T010000Z',request_id:'a1b2c3d4e5f6',commit:'c'.repeat(40)}};
   const reverted={...shipped,id:'release-reverted:0123abcd-20261020T010000Z',text:'系统消息：已按你的要求换回上一个版本。',
@@ -292,7 +300,7 @@ test('RQ-102 reset notice queued by release.py uses the ordinary owner scheduled
   assert.equal(queued.id,`reset-backup-failed:${releaseId}`);
   assert.equal('system_event' in queued,false);
   const delivered:string[]=[];
-  t.after(await f.runtime.watchCare(f.phone,async(id,text)=>{delivered.push(id);assert.equal(text,queued.text);return true;}));
+  cleanupScope(t).defer(await f.runtime.watchCare(f.phone,async(id,text)=>{delivered.push(id);assert.equal(text,queued.text);return true;}));
   await f.runtime.scheduledDelivery(queued as never);
   await f.runtime.scheduledDelivery(queued as never);
   const requeued=produce('requeue');
@@ -354,6 +362,14 @@ test('call observations reach the main turn with archived audio and only verifie
       const text=`${speaker==='owner_uncertain'?'声音待确认':'未确认说话人'}：${(d.content.app_event as {user:string}).user}`;
       assert.ok(f.runtime.timeline!.observations('owner').some(line=>line.text===text));
       assert.ok(!f.runtime.timeline!.page('owner').items.some(item=>item.text===text));
+      if(speaker==='owner_uncertain'){
+        await until(()=>f.runtime.event(f.phone,session,d.processed_event_id),value=>value.admission.state==='running');
+        const live=f.runs.get(run!)!;
+        live.output='我听见了。';live.status='completed';
+        const {result}=await f.runtime.result(f.phone,session,d.processed_event_id);
+        assert.ok(result.warnings.includes('OPEN_REQUIRED'));
+        assert.equal(result.say,'');
+      }
     }
   }
   await assert.rejects(f.runtime.submitCallTurn(f.raw(f.phone,'foreign-audio',{kind:'voice_turn',call_id:'call',turn:1,speaker:'owner',user:'x',
@@ -371,10 +387,11 @@ test('typed phone and Mac finals enter the conversation when sealed, before any 
     const session=`session-${source.device_id}`,event=`typed-${source.device_id}`,raw=f.raw(source,event,`来自${source.device_id}`);
     const accepted=await f.runtime.submit(raw,source,session,true),d=accepted.processed_event;
     const run=await until(()=>[...f.runs.values()].find(value=>value.conversation_session_id===session),value=>!!value);
-    await until(()=>f.runtime.tool('paios_open_reply',{context:{run_id:run!.run_id,session_id:session,tool_call_id:'open'},args:{reply_mode:'text'}}),value=>(value as {status?:string}).status==='opened');
+    await until(()=>f.runtime.event(source,session,d.processed_event_id),value=>value.admission.state==='running');
     run!.output=`答复${source.device_id}`;run!.status='completed';
     const final=await until(()=>f.runtime.result(source,session,d.processed_event_id),value=>value.result.reply_phase==='sealed');
     assert.equal(final.result.reply_text,run!.output);
+    assert.equal(final.result.say,'');
     // Zero ACKs: the owner left the app before her reply finished. What she said is history; delivery stays per device.
     assert.equal(final.result.delivery_status,'unknown');
     assert.equal(f.runtime.timeline!.page('owner').items.filter(item=>item.item_id===`her-${d.processed_event_id}`).length,1);
@@ -400,7 +417,7 @@ test('typed phone and Mac finals enter the conversation when sealed, before any 
 
 test('platform outreach during a call uses notification instead of sending text to the front',async t=>{
   const notices:{title:string;body:string}[]=[],f=await fixture(t,notices);let shown=0,spoken=0;
-  t.after(await f.runtime.watchCare(f.phone,async()=>{shown++;return true;},async()=>{spoken++;return true;},undefined,()=>true,
+  cleanupScope(t).defer(await f.runtime.watchCare(f.phone,async()=>{shown++;return true;},async()=>{spoken++;return true;},undefined,()=>true,
     undefined,undefined,{session:'call',inCall:()=>true}));
   await f.runtime.scheduledDelivery({principal_id:'owner',device_id:'phone',id:'reminder',text:'该喝水了',captured_at:new Date().toISOString()});
   assert.equal(spoken,0);assert.equal(shown,0);assert.deepEqual(notices.map(value=>value.body),['该喝水了']);
@@ -408,6 +425,8 @@ test('platform outreach during a call uses notification instead of sending text 
 
 test('only explicit call handoffs start a native run; other voice turns remain observations',async t=>{
   const f=await fixture(t);
+  const delivered=t.mock.fn(async()=>true);
+  cleanupScope(t).defer(await f.runtime.watchCare(f.phone,delivered,delivered));
   const turn={kind:'voice_turn',call_id:'front-call',turn:0,user:'你好',assistant:'你好呀',route:'front_only',speaker:'owner'};
   const raw=f.raw(f.phone,'front-turn',turn);
   const accepted=await f.runtime.submitCallTurn(raw,f.phone,'front-session');
@@ -435,6 +454,14 @@ test('only explicit call handoffs start a native run; other voice turns remain o
   const minimal=await f.runtime.submitCallTurn(f.raw(f.phone,'legacy-minimal-turn',{kind:'voice_turn',speaker:'owner',user:'旧协议只有原话',assistant:'收到',route:'front_only'}),f.phone,'legacy-minimal-session');
   assert.equal(minimal.admission,null);
   assert.ok(f.runtime.timeline!.page('owner').items.some(item=>item.text==='旧协议只有原话'));
+  const run=[...f.runs.values()][0]!,d=handoff.processed_event;
+  await until(()=>f.runtime.tool('paios_open_reply',{context:{run_id:run.run_id,session_id:'handoff-session',tool_call_id:'silent'},args:{reply_mode:'none'}}),
+    value=>(value as {status?:string}).status==='silent');
+  run.output='这句不能播。';run.status='completed';
+  const final=await f.runtime.result(f.phone,'handoff-session',d.processed_event_id);
+  assert.equal(final.result.reply_mode,'none');
+  await f.runtime.persistCallResult(f.phone,'handoff-session',d.processed_event_id);
+  assert.equal(delivered.mock.callCount(),0);
   assert.deepEqual(f.errors,[]);
 });
 
@@ -491,7 +518,7 @@ test('detached native task publishes its initial acknowledgement once while the 
   assert.equal(f.runtime.timeline!.page('owner').items.filter(item=>item.item_id===ackId).length,1);
   await f.runtime.tool('paios_open_reply',{context:{run_id:run!.run_id,session_id:session,tool_call_id:'final-open'},args:{reply_mode:'text'}});
   run!.output='资料已整理，日期也已核对。';run!.turn_exit_reason='completed';run!.status='completed';
-  await until(()=>f.runtime.result(f.mac,session,original.processed_event.processed_event_id),value=>value.result.reply_phase==='sealed');
+  await until(()=>f.runtime.result(f.mac,session,original.processed_event.processed_event_id),value=>value.result.reply_phase==='sealed'&&value.admission.state==='completed');
   const items=f.runtime.timeline!.page('owner').items;
   assert.equal(items.filter(item=>item.item_id===ackId).length,1);
   assert.equal(items.find(item=>item.item_id===`her-${original.processed_event.processed_event_id}`)?.text,run!.output);
@@ -529,10 +556,10 @@ test('repeated delegation waits retain each opened reply across owner turns and 
 
 test('detached task link, progress, choice and first-send approval reach the owner during a newer turn; cancel keeps that turn',async t=>{
   const f=await fixture(t),session='interleaved-interim',cards:unknown[]=[],approvals:PendingVoiceConfirmation[][]=[];
-  t.after(await f.runtime.watchCare(f.phone,async()=>true,undefined,undefined,undefined,undefined,undefined,
+  cleanupScope(t).defer(await f.runtime.watchCare(f.phone,async()=>true,undefined,undefined,undefined,undefined,undefined,
     {session,deliver:async card=>{cards.push(card);}}));
   await f.runtime.ownerInput(f.phone);
-  t.after(await f.runtime.watchVoiceConfirmations(f.phone,async rows=>{approvals.push(rows);},error=>f.errors.push(error)));
+  cleanupScope(t).defer(await f.runtime.watchVoiceConfirmations(f.phone,async rows=>{approvals.push(rows);},error=>f.errors.push(error)));
   const original=await f.runtime.submit(f.raw(f.phone,'child-origin','发消息前先让我确认'),f.phone,session,true);
   const run=await until(()=>[...f.runs.values()][0],value=>!!value);assert.ok(run);
   const context={run_id:run.run_id,session_id:session,tool_call_id:'link'};
@@ -618,12 +645,12 @@ for(const outbound of [true,false])test(`shared tool cap reports incomplete work
 
 test('paired Mac confirms native approvals with Touch ID within its principal',async t=>{
   const f=await fixture(t),phoneViews:PendingVoiceConfirmation[][]=[],macViews:PendingVoiceConfirmation[][]=[],macActionViews:PendingVoiceConfirmation[][]=[],foreignViews:PendingVoiceConfirmation[][]=[];
-  t.after(await f.runtime.watchCare(f.phone,async()=>true));t.after(await f.runtime.watchCare(f.mac,async()=>true));await f.runtime.ownerInput(f.phone);
+  cleanupScope(t).defer(await f.runtime.watchCare(f.phone,async()=>true));cleanupScope(t).defer(await f.runtime.watchCare(f.mac,async()=>true));await f.runtime.ownerInput(f.phone);
   const fail=(error:unknown)=>assert.fail(String(error));
-  t.after(await f.runtime.watchVoiceConfirmations(f.phone,async rows=>{phoneViews.push(rows);},fail));
-  t.after(await f.runtime.watchVoiceConfirmations(f.mac,async rows=>{macViews.push(rows);},fail,true));
-  t.after(await f.runtime.watchVoiceConfirmations(f.foreign,async rows=>{foreignViews.push(rows);},fail,true));
-  t.after(await f.runtime.watchVoiceConfirmations(f.mac,async rows=>{macActionViews.push(rows);},fail));
+  cleanupScope(t).defer(await f.runtime.watchVoiceConfirmations(f.phone,async rows=>{phoneViews.push(rows);},fail));
+  cleanupScope(t).defer(await f.runtime.watchVoiceConfirmations(f.mac,async rows=>{macViews.push(rows);},fail,true));
+  cleanupScope(t).defer(await f.runtime.watchVoiceConfirmations(f.foreign,async rows=>{foreignViews.push(rows);},fail,true));
+  cleanupScope(t).defer(await f.runtime.watchVoiceConfirmations(f.mac,async rows=>{macActionViews.push(rows);},fail));
   await assert.rejects(f.runtime.watchVoiceConfirmations(f.glasses,async()=>{},fail,true),/VOICE_CONFIRMATION_DEVICE_REQUIRED/);
   await f.runtime.submit(f.raw(f.phone,'approval-event','请执行这次操作'),f.phone,'approval-session',true);
   const run=await until(()=>[...f.runs.values()][0],value=>!!value);assert.ok(run);
@@ -716,7 +743,7 @@ test(`phone ${terminal_reason} enters the main session once as source evidence`,
 
 test('C8.2 errand and proactive finals dedupe outreach; C6.4 queued runs cannot open phone consent',async t=>{
   const f=await fixture(t),outreach:{id:string;text:string}[]=[];
-  t.after(await f.runtime.watchCare(f.phone,async(id,text)=>{outreach.push({id,text});return true;}));
+  cleanupScope(t).defer(await f.runtime.watchCare(f.phone,async(id,text)=>{outreach.push({id,text});return true;}));
   for(const kind of ['errand_result','scheduled_task','desktop_queue_task','build_task']){
     let build_input_ref:string|undefined;
     if(kind==='build_task'){
@@ -758,7 +785,7 @@ for(const phoneOnline of [false,true])test(`reminder reaches latest Mac and shar
   const f=await fixture(t),shown:string[]=[],spoken:string[]=[],warnings:string[]=[];
   t.mock.method(console,'warn',(message:string)=>{warnings.push(message);});
   const attach=async(source:RegisteredDevice)=>{
-    t.after(await f.runtime.watchCare(source,async()=>{shown.push(source.device_id);return 'pending';},async()=>{spoken.push(source.device_id);return true;},
+    cleanupScope(t).defer(await f.runtime.watchCare(source,async()=>{shown.push(source.device_id);return 'pending';},async()=>{spoken.push(source.device_id);return true;},
       undefined,undefined,undefined,undefined,source===f.glasses?{session:'reminder',deliver:async()=>{}}:undefined));
   };
   await attach(f.glasses);await f.runtime.wearState(f.glasses,false);
@@ -779,16 +806,16 @@ for(const phoneOnline of [false,true])test(`reminder reaches latest Mac and shar
 
 test('online phone retains confirmed reminder delivery with unworn glasses',async t=>{
   const f=await fixture(t),shown:string[]=[];
-  t.after(await f.runtime.watchCare(f.glasses,async()=>{shown.push('glasses');return true;},undefined,undefined,undefined,undefined,undefined,{session:'reminder',deliver:async()=>{}}));
-  t.after(await f.runtime.watchCare(f.phone,async()=>{shown.push('phone');return true;}));await f.runtime.ownerInput(f.phone);
+  cleanupScope(t).defer(await f.runtime.watchCare(f.glasses,async()=>{shown.push('glasses');return true;},undefined,undefined,undefined,undefined,undefined,{session:'reminder',deliver:async()=>{}}));
+  cleanupScope(t).defer(await f.runtime.watchCare(f.phone,async()=>{shown.push('phone');return true;}));await f.runtime.ownerInput(f.phone);
   await f.runtime.scheduledDelivery({principal_id:'owner',device_id:'phone',id:'online-phone',text:'起来走两步',captured_at:new Date().toISOString()});
   assert.deepEqual(shown,['phone']);assert.deepEqual(f.runtime.timeline!.page('owner').items.map(item=>item.text),['起来走两步']);
 });
 
 for(const inCall of [false,true])test(`worn glasses ${inCall?'in a call leave reminders for the Mac':'outside a call speak reminders before the Mac'}`,async t=>{
   const f=await fixture(t),spoken:string[]=[],shown:string[]=[];
-  t.after(await f.runtime.watchCare(f.mac,async()=>{shown.push('mac');return true;},async()=>{spoken.push('mac');return true;}));
-  t.after(await f.runtime.watchCare(f.glasses,async()=>{shown.push('glasses');return true;},async()=>{spoken.push('glasses');return true;},undefined,()=>inCall,undefined,undefined,{session:'reminder',inCall:()=>inCall,deliver:async()=>{}}));
+  cleanupScope(t).defer(await f.runtime.watchCare(f.mac,async()=>{shown.push('mac');return true;},async()=>{spoken.push('mac');return true;}));
+  cleanupScope(t).defer(await f.runtime.watchCare(f.glasses,async()=>{shown.push('glasses');return true;},async()=>{spoken.push('glasses');return true;},undefined,()=>inCall,undefined,undefined,{session:'reminder',inCall:()=>inCall,deliver:async()=>{}}));
   await f.runtime.wearState(f.glasses,true);await f.runtime.ownerInput(f.mac);
   await f.runtime.scheduledDelivery({principal_id:'owner',device_id:'mac',id:'worn-glasses',reminder_id:'walk',text:'起来走两步',captured_at:new Date().toISOString()});
   assert.deepEqual(spoken,inCall?[]:['glasses']);assert.deepEqual(shown,inCall?['mac']:[]);
@@ -839,7 +866,7 @@ test('failed ordinary reminder notification surfaces the error and remains retry
 test('offline reminder survives unavailable live delivery and is visible on the next chat sync',async t=>{
   const f=await fixture(t),reminder={principal_id:'owner',device_id:'mac',id:'offline-reminder',text:'离线提醒',captured_at:new Date().toISOString()};
   await assert.rejects(f.runtime.scheduledDelivery(reminder),/CARE_OUTREACH_UNAVAILABLE/);
-  t.after(await f.runtime.watchCare(f.mac,async()=>true));
+  cleanupScope(t).defer(await f.runtime.watchCare(f.mac,async()=>true));
   assert.deepEqual(f.runtime.timeline!.page(f.mac.principal_id).items.map(item=>item.text),[reminder.text]);
   assert.deepEqual(f.runtime.timeline!.page(f.phone.principal_id).items.map(item=>item.text),[reminder.text]);
 });
@@ -848,7 +875,7 @@ test('full errand snapshot reaches inactive phone and Mac while glasses retain t
   const f=await fixture(t),views=new Map<string,ErrandProgress[][]>();
   for(const source of [f.phone,f.mac,f.glasses]){
     const rows:ErrandProgress[][]=[];views.set(source.device_id,rows);
-    t.after(await f.runtime.watchCare(source,async()=>true,undefined,undefined,undefined,{deliver:async()=>false,reply:async()=>false,progress:async running=>{rows.push(running);return true;}}));
+    cleanupScope(t).defer(await f.runtime.watchCare(source,async()=>true,undefined,undefined,undefined,{deliver:async()=>false,reply:async()=>false,progress:async running=>{rows.push(running);return true;}}));
   }
   const running:ErrandProgress[]=[{job_id:'job-123456abcdef',title:'整理发票',app:'电脑',state:'running',started_at:new Date().toISOString(),step:1,max_steps:4}];
   await f.runtime.ownerInput(f.phone);assert.equal(f.runtime.activeTerminal(f.mac),false);
@@ -863,7 +890,7 @@ test('full errand snapshot reaches inactive phone and Mac while glasses retain t
 
 test('desktop queue rejects unconfirmed guest gestures and proactive-care runs before any entry is stored',async t=>{
   const f=await fixture(t),session='guest-gesture-session';
-  t.after(await f.runtime.watchCare(f.glasses,async()=>true,undefined,undefined,undefined,undefined,undefined,{session,deliver:async()=>{}}));
+  cleanupScope(t).defer(await f.runtime.watchCare(f.glasses,async()=>true,undefined,undefined,undefined,undefined,undefined,{session,deliver:async()=>{}}));
   await f.runtime.wearState(f.glasses,true);await f.runtime.ownerInput(f.glasses);
   await f.runtime.submit(f.raw(f.phone,'owner-question','请给眼镜发一个选项'),f.phone,session,true);
   const owner=await until(()=>[...f.runs.values()].find(value=>value.conversation_session_id===session),value=>!!value);
@@ -887,7 +914,7 @@ test('desktop queue rejects unconfirmed guest gestures and proactive-care runs b
 
 test('Amendment3 owner scope excludes a real guest reply from the shared timeline',async t=>{
   const f=await fixture(t),session='guest-private-session';
-  t.after(await f.runtime.watchCare(f.glasses,async()=>true,undefined,undefined,undefined,undefined,undefined,{session,deliver:async()=>{}}));
+  cleanupScope(t).defer(await f.runtime.watchCare(f.glasses,async()=>true,undefined,undefined,undefined,undefined,undefined,{session,deliver:async()=>{}}));
   await f.runtime.wearState(f.glasses,true);await f.runtime.ownerInput(f.glasses);
   await f.runtime.submit(f.raw(f.phone,'private-question','请给眼镜发一个选项'),f.phone,session,true);
   const owner=await until(()=>[...f.runs.values()].find(run=>run.conversation_session_id===session),Boolean);
@@ -907,7 +934,7 @@ test('principal progress is isolated and a blocked recipient cannot block anothe
   const f=await fixture(t),blocked=Promise.withResolvers<void>(),seen=new Map<string,ErrandProgress[][]>();
   for(const source of [f.phone,f.mac,f.foreign]){
     seen.set(source.device_id,[]);
-    t.after(await f.runtime.watchCare(source,async()=>true,undefined,undefined,undefined,{deliver:async()=>false,reply:async()=>false,progress:async rows=>{
+    cleanupScope(t).defer(await f.runtime.watchCare(source,async()=>true,undefined,undefined,undefined,{deliver:async()=>false,reply:async()=>false,progress:async rows=>{
       seen.get(source.device_id)!.push(rows);if(source.device_id==='phone')await blocked.promise;return true;
     }}));
   }
@@ -918,7 +945,7 @@ test('principal progress is isolated and a blocked recipient cannot block anothe
   assert.equal(seen.get('phone')!.length,1);assert.equal(seen.get('mac')!.at(-1)![0]!.job_id,'latest-399');
   await f.runtime.errandProgress('other',[job('foreign-private')],error=>assert.fail(String(error)));
   await until(()=>seen.get('foreign')!.at(-1),Boolean);assert.equal(seen.get('mac')!.at(-1)![0]!.job_id,'latest-399');
-  const closed=await Promise.race([f.runtime.close().then(()=>true),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),500))]);assert.equal(closed,true);blocked.resolve();
+  const closed=await Promise.race([f.runtime.close().then(()=>true),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),TEST_HANG_TIMEOUT_MS).unref())]);assert.equal(closed,true);blocked.resolve();
 });
 
 test('400 confirmation changes retain one latest snapshot and a stalled confirmation cannot block close',async t=>{
@@ -928,7 +955,7 @@ test('400 confirmation changes retain one latest snapshot and a stalled confirma
   assert.equal(delivered,1);blocked.resolve();await until(()=>delivered,n=>n===2);stop();
   const stuck=Promise.withResolvers<void>();let entered=false;
   await f.runtime.watchVoiceConfirmations(f.mac,async()=>{entered=true;await stuck.promise;},error=>assert.fail(String(error)),true);await until(()=>entered,Boolean);
-  const closed=await Promise.race([f.runtime.close().then(()=>true),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),500))]);assert.equal(closed,true);stuck.resolve();
+  const closed=await Promise.race([f.runtime.close().then(()=>true),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),TEST_HANG_TIMEOUT_MS).unref())]);assert.equal(closed,true);stuck.resolve();
 });
 
 test('owner forget uses the same durable removal authority and Mac cannot forget',async t=>{
@@ -1084,10 +1111,14 @@ for(const stage of ['link','publication'] as const)test(`deleting call audio whi
     audio:{raw_ref:audio.raw_ref,archive_revision:audio.archive_revision,start_ms:start,end_ms:end}}))});
   await until(()=>f.runtime.timeline!.page('owner').items.length,count=>count===1);
   const finalRaw=f.raw(f.phone,'race-complete',{...turn,assistant:'已记下',phase:'complete',handoff_event_id:'race-handoff'});
-  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>(),publish=f.storage.publish.bind(f.storage);
-  t.after(()=>release.resolve());
+  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>(),publish=f.storage.publish.bind(f.storage),read=f.storage.read.bind(f.storage);
+  cleanupScope(t).defer(()=>{release.resolve();f.storage.publish=publish;f.storage.read=read;});
+  const handoffKey=digest({principal_id:'owner',event_id:'race-handoff'});let armed=true;
+  f.storage.read=async(namespace,key)=>{
+    if(stage==='link'&&armed&&namespace==='call-handoff-completions'&&key===handoffKey){armed=false;entered.resolve();await release.promise;}
+    return read(namespace,key);
+  };
   f.storage.publish=async(namespace,key,bytes)=>{
-    if(stage==='link'&&namespace==='call-handoff-completions'){entered.resolve();await release.promise;}
     const saved=await publish(namespace,key,bytes);
     if(stage==='publication'&&namespace==='processed-events'){entered.resolve();await release.promise;}
     return saved;
@@ -1101,6 +1132,8 @@ for(const stage of ['link','publication'] as const)test(`deleting call audio whi
   if(stage==='link')assert.match(String((result as PromiseRejectedResult).reason),/RAW_DELETED/);
   else if(result!.status==='rejected')assert.match(String(result!.reason),/RAW_DELETED/);
   assert.deepEqual(f.runtime.timeline!.page('owner').items,[]);
+  assert.deepEqual(await f.storage.list('call-handoff-completions'),[]);
+  assert.ok((await f.runtime.workRecords()).get('owner',handoffWorkId('owner','race-handoff'))?.handoff);
   await assert.rejects(call.turn(finalRaw),/RAW_DELETED/);
 });
 
@@ -1145,9 +1178,9 @@ test('a failed confirmation or progress publication is reported, keeps the termi
   // A failed confirmations send must not kill that publisher for the connection (later prompts never arrived) and a
   // failed progress send disconnected the terminal. Liveness belongs to the SDK's room events, not to one publication.
   const f=await fixture(t),errors:unknown[]=[],progress:ErrandProgress[][]=[];let confirmations=0,disconnects=0;
-  t.after(await f.runtime.watchVoiceConfirmations(f.mac,async()=>{if(++confirmations===1)throw new Error('SDK_PUBLISH_FAILED');},error=>errors.push(error),true));
+  cleanupScope(t).defer(await f.runtime.watchVoiceConfirmations(f.mac,async()=>{if(++confirmations===1)throw new Error('SDK_PUBLISH_FAILED');},error=>errors.push(error),true));
   await until(()=>confirmations,n=>n===2);
-  t.after(await f.runtime.watchCare(f.phone,async()=>true,undefined,undefined,undefined,{deliver:async()=>false,reply:async()=>false,progress:async rows=>{
+  cleanupScope(t).defer(await f.runtime.watchCare(f.phone,async()=>true,undefined,undefined,undefined,{deliver:async()=>false,reply:async()=>false,progress:async rows=>{
     progress.push(rows);if(progress.length===1)throw new Error('SDK_PUBLISH_FAILED');return true;}},async()=>{disconnects++;}));
   await f.runtime.errandProgress('owner',[{job_id:'job-a',title:'a',app:'desktop',state:'running',started_at:new Date().toISOString(),step:1,max_steps:4}],error=>errors.push(error));
   await until(()=>progress.length,n=>n===2);
@@ -1160,12 +1193,12 @@ test(`voice-origin queue completion stays bound to its original call and reaches
   const notices:{title:string;body:string}[]=[],f=await fixture(t,async notice=>{notices.push(notice);});
   const spoken:{text:string;origin:unknown}[]=[],shown:string[]=[],session='voice-queue-origin';
   let otherDeviceSpeech=0;
-  t.after(await f.runtime.watchCare(f.phone,async(_id,text)=>{shown.push(text);return true;},async(text,origin)=>{
+  cleanupScope(t).defer(await f.runtime.watchCare(f.phone,async(_id,text)=>{shown.push(text);return true;},async(text,origin)=>{
     spoken.push({text,origin});
     // The transport alone knows the currently live call. Only its exact original call may accept speech.
     return state==='non-voice'||state==='same-call'&&origin?.call_id==='original-call';
   },undefined,()=>state==='non-voice'));
-  t.after(await f.runtime.watchCare(f.mac,async()=>true,async()=>{otherDeviceSpeech++;return true;}));
+  cleanupScope(t).defer(await f.runtime.watchCare(f.mac,async()=>true,async()=>{otherDeviceSpeech++;return true;}));
   const accepted=state==='non-voice'?
     await f.runtime.submit(f.raw(f.phone,'queue-origin','整理发票'),f.phone,session,true):
     await f.runtime.submitCallTurn(f.raw(f.phone,'queue-origin',{kind:'voice_turn',call_id:'original-call',turn:0,speaker:'owner',route:'handoff',user:'整理发票',assistant:'我来处理'}),f.phone,session);
@@ -1310,7 +1343,7 @@ for(const failFirst of [false,true])
 test(`closed call completion with no displayed text reuses sealed OUT and notifies once; retry=${failFirst}`,async t=>{
   const notices:{title:string;body:string}[]=[];let attempts=0;
   const f=await fixture(t,async notice=>{if(++attempts===1&&failFirst)throw new Error('PUSH_UNAVAILABLE');notices.push(notice);}),session='closed-result';
-  t.after(await f.runtime.watchCare(f.phone,async()=>false));
+  cleanupScope(t).defer(await f.runtime.watchCare(f.phone,async()=>false));
   const {processed_event:d}=await f.runtime.submitCallTurn(f.raw(f.phone,'closed-work',{kind:'voice_turn',call_id:'ended',turn:0,speaker:'owner',route:'handoff',user:'整理发票',assistant:'我来做'}),f.phone,session);
   const run=await until(()=>[...f.runs.values()][0],value=>!!value);assert.ok(run);assert.ok(run);
   await until(()=>f.runtime.tool('paios_open_reply',{context:{run_id:run.run_id,session_id:session,tool_call_id:'open'},args:{reply_mode:'text',say:'发票整理完成'}}),value=>(value as {status?:string}).status==='opened');
@@ -1383,7 +1416,7 @@ test('explicit senses use fresh phone fixes and timestamped health samples witho
   let requests=0;
   const stop=await f.runtime.watchCare(f.phone,async()=>true,undefined,undefined,undefined,undefined,undefined,{session,locate:async()=>{requests++;await f.runtime.locate(f.phone,
     {latitude:25.03,longitude:121.56,accuracy_m:10,datum:'wgs84',observed_at:new Date().toISOString()});}});
-  t.after(stop);
+  cleanupScope(t).defer(stop);
   const position=await invoke('phone_location') as {status:string;location:{latitude:number}};
   assert.equal(position.status,'observed');assert.equal(position.location.latitude,25.03);assert.equal(requests,1);
   assert.deepEqual(await invoke('glasses_photo'),{status:'unavailable',error_code:'GLASSES_NOT_CONNECTED'});
@@ -1393,40 +1426,33 @@ test('explicit senses use fresh phone fixes and timestamped health samples witho
 
 test('effect consent persists exact person and task type and rejects observation authority',async t=>{
   const f=await fixture(t),session='effect-session';
+  const ports={admission:f.admission,storage:f.storage,ownerOrigin:(d:any)=>(f.runtime as any).ownerOrigin(d)};
   await f.runtime.submit(f.raw(f.phone,'effect-request','给小李发消息'),f.phone,session,true);
   const run=await until(()=>[...f.runs.values()].find(value=>value.conversation_session_id===session),value=>!!value);
-  const context={run_id:run!.run_id,session_id:session,tool_call_id:'effect-one'},effect={kind:'send',recipient:'contact:li',task_type:'wechat_message',requested:true};
-  await until(()=>f.runtime.effectConsent(context,effect).catch(()=>undefined),value=>!!value);
-  assert.equal((await f.runtime.effectConsent(context,effect)).status,'confirmation_required');
-  assert.equal((await f.runtime.effectConsent(context,effect,true,false,'',ownerConfirmation(context.run_id))).status,'allowed');
-  assert.equal((await f.runtime.effectConsent({...context,tool_call_id:'effect-two'},effect)).status,'allowed');
-  const unsolicited={...effect,requested:false};
-  // 主人 11-03：只有付款和首次发送确认。
-  assert.equal((await f.runtime.effectConsent(context,unsolicited)).status,'allowed');
-  assert.equal((await f.runtime.effectConsent({...context,tool_call_id:'effect-unsolicited'},unsolicited)).status,'allowed');
-  assert.equal((await f.runtime.effectConsent(context,{...effect,recipient:'contact:wang'})).status,'confirmation_required');
-  assert.equal((await f.runtime.effectConsent(context,{...effect,task_type:'public_post'})).status,'confirmation_required');
-  assert.equal((await f.runtime.effectConsent(context,{kind:'file_edit',task_type:'organize_files',requested:true})).status,'allowed');
-  for(const kind of ['login','delete']){
-    assert.equal((await f.runtime.effectConsent(context,{kind,task_type:kind,requested:true})).status,'allowed');
-    assert.equal((await f.runtime.effectConsent(context,{kind,task_type:kind,requested:false})).status,'allowed');
-  }
-  await assert.rejects(f.runtime.effectConsent(context,{kind:'send',task_type:'wechat_message',requested:true}),/EFFECT_CLASSIFICATION_REQUIRED/u);
+  const context={run_id:run!.run_id,session_id:session,tool_call_id:'effect-one'},call={recipient:'contact:li',task_type:'wechat_message'};
+  await until(()=>decideSend(ports,undefined,context,call).catch(()=>undefined),value=>!!value);
+  assert.equal((await decideSend(ports,undefined,context,call)).status,'confirmation_required');
+  assert.equal((await decideSend(ports,undefined,context,call,true,'',ownerConfirmation(context.run_id))).status,'allowed');
+  assert.equal((await decideSend(ports,undefined,{...context,tool_call_id:'effect-two'},call)).status,'allowed');
+  assert.equal((await decideSend(ports,undefined,context,{...call,recipient:'contact:wang'})).status,'confirmation_required');
+  assert.equal((await decideSend(ports,undefined,context,{...call,task_type:'public_post'})).status,'confirmation_required');
+  await assert.rejects(decideSend(ports,undefined,context,{recipient:'',task_type:'wechat_message'}),/EFFECT_CLASSIFICATION_REQUIRED/u);
   await f.runtime.submit(f.raw(f.phone,'no-owner-effect',{kind:'health_update'}),f.phone,'effect-observation',false);
   const other=await until(()=>[...f.runs.values()].find(value=>value.conversation_session_id==='effect-observation'),value=>!!value);
-  const denied=await until(()=>f.runtime.effectConsent({run_id:other!.run_id,session_id:'effect-observation',tool_call_id:'observe-send'},effect,true).catch(error=>error.code),value=>value!=='RUN_BINDING_REQUIRED');
+  const denied=await until(()=>decideSend(ports,undefined,{run_id:other!.run_id,session_id:'effect-observation',tool_call_id:'observe-send'},call,true).catch(error=>error.code),value=>value!=='RUN_BINDING_REQUIRED');
   assert.equal(denied,'OWNER_REQUEST_REQUIRED');
 });
 
 
 test('an approved effect returns the durable id of the owner card that approved it',async t=>{
   const f=await fixture(t),session='effect-card-session',views:PendingVoiceConfirmation[][]=[];
-  t.after(await f.runtime.watchCare(f.phone,async()=>true));await f.runtime.ownerInput(f.phone);
-  t.after(await f.runtime.watchVoiceConfirmations(f.phone,async rows=>{views.push(rows);},error=>assert.fail(String(error))));
+  const ports={admission:f.admission,storage:f.storage,ownerOrigin:(d:any)=>(f.runtime as any).ownerOrigin(d)};
+  cleanupScope(t).defer(await f.runtime.watchCare(f.phone,async()=>true));await f.runtime.ownerInput(f.phone);
+  cleanupScope(t).defer(await f.runtime.watchVoiceConfirmations(f.phone,async rows=>{views.push(rows);},error=>assert.fail(String(error))));
   await f.runtime.submit(f.raw(f.phone,'effect-card-request','把结果发给小李'),f.phone,session,true);
   const run=await until(()=>[...f.runs.values()].find(value=>value.conversation_session_id===session),value=>!!value);
-  const context={run_id:run!.run_id,session_id:session,tool_call_id:'send-file'},effect={kind:'send',recipient:'wechat:li',task_type:'send_file',requested:true};
-  await until(()=>f.runtime.effectConsent(context,effect).catch(()=>undefined),value=>value?.status==='confirmation_required');
+  const context={run_id:run!.run_id,session_id:session,tool_call_id:'send-file'},call={recipient:'wechat:li',task_type:'send_file'};
+  await until(()=>decideSend(ports,undefined,context,call).catch(()=>undefined),value=>value?.status==='confirmation_required');
   // The effect gate names its card with this request id; the phone answers that card.
   t.mock.timers.enable({apis:['Date'],now:Date.now()});
   run!.approval={request_id:'effect-card-1',question:'请确认：发送内容',expires_at_ms:Date.now()+60000};run!.status='waiting_for_approval';
@@ -1435,9 +1461,9 @@ test('an approved effect returns the durable id of the owner card that approved 
   assert.deepEqual(response,{approval:{...ownerConfirmation(context.run_id,'effect-card-1'),choice:'approve'}});
   assert.deepEqual(f.decisions.at(-1),{request_id:'effect-card-1',choice:'once',
     confirmation:{confirmation_id:card!.confirmation_id,confirmed_by:'owner',surface:{device_id:'phone',device_type:'phone'}}});
-  await assert.rejects(f.runtime.effectConsent(context,effect,true,false,'effect-card-1'),/EFFECT_CONFIRMATION_RECEIPT_REQUIRED/);
+  await assert.rejects(decideSend(ports,undefined,context,call,true,'effect-card-1'),/EFFECT_CONFIRMATION_RECEIPT_REQUIRED/);
   const confirmation=run!.approval_results![0]!.confirmation!;
-  const approved=await f.runtime.effectConsent(context,effect,true,false,'effect-card-1',confirmation);
+  const approved=await decideSend(ports,undefined,context,call,true,'effect-card-1',confirmation);
   assert.ok(approved.approval&&'decided_at' in approved.approval);
   assert.deepEqual(approved,{status:'allowed',approval:{...confirmation,choice:'once',decision_status:'resolved',decision:'approved',
     decision_source:'effect_consent_record',confirmation_evidence:{actor_type:'authenticated_owner_principal',
@@ -1446,20 +1472,20 @@ test('an approved effect returns the durable id of the owner card that approved 
   assert.ok(Date.parse(approved.approval.decided_at as string)>0);
   const decision=await until(()=>f.storage.read('voice-confirmation-decisions',card!.confirmation_id).catch(()=>undefined),Boolean);
   assert.equal(JSON.parse(Buffer.from(decision!).toString()).choice,'once');
-  const reused=await f.runtime.effectConsent({...context,tool_call_id:'send-again'},{...effect,summary:'第二次'});
+  const reused=await decideSend(ports,undefined,{...context,tool_call_id:'send-again'},{...call,summary:'第二次'});
   assert.deepEqual(reused,{status:'allowed',approval:{...approved.approval,reused:true}});
-  const [consentKey]=await f.storage.list('effect-consents');
-  const legacy=JSON.parse(Buffer.from(await f.storage.read('effect-consents',consentKey!)).toString());
+  const [consentKey]=await f.storage.list(SEND_CONSENTS);
+  const legacy=JSON.parse(Buffer.from(await f.storage.read(SEND_CONSENTS,consentKey!)).toString());
   delete legacy.confirmed_by;delete legacy.surface;
-  await f.storage.replace('effect-consents',consentKey!,Buffer.from(JSON.stringify(legacy)));
-  const historical=await f.runtime.effectConsent(context,effect);
+  await f.storage.replace(SEND_CONSENTS,consentKey!,Buffer.from(JSON.stringify(legacy)));
+  const historical=await decideSend(ports,undefined,context,call);
   assert.deepEqual(historical.approval,{...approved.approval,confirmed_by:'owner',surface:null,reused:true});
-  assert.deepEqual(await f.runtime.effectConsent(context,{kind:'read',task_type:'lookup',requested:true}),{status:'allowed'});
   assert.deepEqual(f.errors,[]);
 });
 
 test('effect summary is display only across fresh sessions and never persisted in consent',async t=>{
-  const f=await fixture(t),effect={kind:'send',recipient:'email:li@example.com',task_type:'send_message:email:send',requested:true,summary:'这是确认界面的短预览'};
+  const f=await fixture(t),call={recipient:'email:li@example.com',task_type:'send_message:email:send',summary:'这是确认界面的短预览'};
+  const ports={admission:f.admission,storage:f.storage,ownerOrigin:(d:any)=>(f.runtime as any).ownerOrigin(d)};
   const context=async(session:string)=>{
     await f.runtime.submit(f.raw(f.phone,session,'给小李发邮件'),f.phone,session,true);
     const run=await until(()=>[...f.runs.values()].find(value=>value.conversation_session_id===session),Boolean);
@@ -1467,21 +1493,22 @@ test('effect summary is display only across fresh sessions and never persisted i
     return {run_id:run!.run_id,session_id:session,tool_call_id:'send-email'};
   };
   const first=await context('summary-first');
-  const decision=await f.runtime.effectConsent(first,effect);
+  const decision=await decideSend(ports,undefined,first,call);
   assert.equal(decision.status,'confirmation_required');
   assert.equal('summary' in (decision.scope??{}),false);
-  assert.equal((await f.runtime.effectConsent(first,effect,true,false,'',ownerConfirmation(first.run_id))).status,'allowed');
+  assert.equal((await decideSend(ports,undefined,first,call,true,'',ownerConfirmation(first.run_id))).status,'allowed');
   const fresh=await context('summary-fresh');
-  assert.equal((await f.runtime.effectConsent(fresh,{...effect,summary:'换了内容，同人同类不再问'})).status,'allowed');
-  const keys=await f.storage.list('effect-consents');assert.equal(keys.length,1);
-  const stored=JSON.parse(Buffer.from(await f.storage.read('effect-consents',keys[0]!)).toString());
-  assert.equal('summary' in stored,false);assert.equal(JSON.stringify(stored).includes(effect.summary),false);
-  assert.equal((await f.runtime.effectConsent(fresh,{...effect,recipient:'email:wang@example.com'})).status,'confirmation_required');
-  for(const summary of ['字'.repeat(241),42,null])await assert.rejects(f.runtime.effectConsent(fresh,{...effect,summary}),/EFFECT_CLASSIFICATION_REQUIRED/u);
+  assert.equal((await decideSend(ports,undefined,fresh,{...call,summary:'换了内容，同人同类不再问'})).status,'allowed');
+  const keys=await f.storage.list(SEND_CONSENTS);assert.equal(keys.length,1);
+  const stored=JSON.parse(Buffer.from(await f.storage.read(SEND_CONSENTS,keys[0]!)).toString());
+  assert.equal('summary' in stored,false);assert.equal(JSON.stringify(stored).includes(call.summary),false);
+  assert.equal((await decideSend(ports,undefined,fresh,{...call,recipient:'email:wang@example.com'})).status,'confirmation_required');
+  for(const summary of ['字'.repeat(241),42,null])await assert.rejects(decideSend(ports,undefined,fresh,{...call,summary:summary as any}),/EFFECT_CLASSIFICATION_REQUIRED/u);
 });
 
 test('effect gate preserves only the existing affirmative ride-card authority',async t=>{
-  const f=await fixture(t),ingress=new UnifiedIngress(f.archive),effect={kind:'external',task_type:'ride_request',requested:true};
+  const f=await fixture(t),ingress=new UnifiedIngress(f.archive);
+  const ports={admission:f.admission,storage:f.storage,ownerOrigin:(d:any)=>(f.runtime as any).ownerOrigin(d)};
   for(const answer of ['yes','no']){
     const session=`ride-effect-${answer}`,d=await ingress.accept(f.raw(f.glasses,`ride-card-${answer}`,{kind:'glasses_gesture',intent:'ride',answer}),{...f.glasses,submission:'owner_gesture'});
     await f.admission.admit(d,session,'controlled');
@@ -1489,10 +1516,7 @@ test('effect gate preserves only the existing affirmative ride-card authority',a
     const context={run_id:run!.run_id,session_id:session,tool_call_id:'ride-effect'};
     await until(()=>f.admission.find(run!.run_id,session),Boolean);
     assert.equal(f.runtime.paymentSource(run!.run_id).ride_allowed,answer==='yes');
-    if(answer==='yes')assert.equal((await f.runtime.effectConsent(context,effect,false,true)).status,'allowed');
-    else await assert.rejects(f.runtime.effectConsent(context,effect,false,true),/OWNER_REQUEST_REQUIRED/u);
-    await assert.rejects(f.runtime.effectConsent(context,effect,false,false),/OWNER_REQUEST_REQUIRED/u);
-    for(const kind of ['send','login','delete'])await assert.rejects(f.runtime.effectConsent(context,{...effect,kind,recipient:'contact:li'},false,true),/OWNER_REQUEST_REQUIRED/u);
+    await assert.rejects(decideSend(ports,undefined,context,{recipient:'contact:li',task_type:'message.text'}),/OWNER_REQUEST_REQUIRED/u);
   }
 });
 
@@ -1522,7 +1546,7 @@ test('call backend replies select text at OUT while ordinary voice replies retai
 
 test('a stale missing-delivery read cannot send a second push after the automatic sender releases its flight',async t=>{
   const notices:{title:string;body:string}[]=[],f=await fixture(t,notices),session='stale-notification-read';
-  t.after(await f.runtime.watchCare(f.phone,async()=>false));
+  cleanupScope(t).defer(await f.runtime.watchCare(f.phone,async()=>false));
   const {processed_event:d}=await f.runtime.submitCallTurn(f.raw(f.phone,'stale-result',{kind:'voice_turn',call_id:'ended',turn:0,
     speaker:'owner',route:'handoff',user:'整理发票',assistant:'我来做'}),f.phone,session);
   const run=await until(()=>[...f.runs.values()][0],Boolean);assert.ok(run);
@@ -1544,26 +1568,27 @@ test('a stale missing-delivery read cannot send a second push after the automati
 for(const state of ['offline','original-call','different-call','authoritative-text'] as const)
 test(`accepted call result delivery follows original D and OUT after native completion: ${state}`,async t=>{
   const notices:{title:string;body:string}[]=[],voice={calls:0},f=await fixture(t,state==='original-call'?undefined:notices,voice),session=`accepted-${state}`;
-  const attempts:unknown[]=[],spoken:string[]=[];let shown=0;
-  if(state!=='offline')t.after(await f.runtime.watchCare(f.phone,async()=>{shown++;return true;},async(text,origin)=>{
-    attempts.push(origin);if(state==='authoritative-text')return 'text';if(state!=='original-call')return false;spoken.push(text);return true;
+  const say='发票整理完成',attempts:unknown[]=[],spoken:string[]=[];let shown=0;
+  if(state!=='offline')cleanupScope(t).defer(await f.runtime.watchCare(f.phone,async()=>{shown++;return true;},async(text,origin)=>{
+    attempts.push({text,origin});if(state==='authoritative-text')return 'text';if(state!=='original-call')return false;spoken.push(text);return true;
   }));
   const {processed_event:d}=await f.runtime.submitCallTurn(f.raw(f.phone,'accepted-call',{kind:'voice_turn',call_id:'original',turn:3,
-    speaker:'owner',route:'handoff',user:'整理发票',assistant:'我来处理'}),f.phone,session);
+    speaker:'owner',...(state==='original-call'?{phase:'handoff'}:{route:'handoff'}),user:'整理发票',assistant:'我来处理'}),f.phone,session);
   const run=await until(()=>[...f.runs.values()][0],Boolean);assert.ok(run);
-  await until(()=>f.runtime.tool('paios_open_reply',{context:{run_id:run.run_id,session_id:session,tool_call_id:'open'},args:{reply_mode:'voice',say:'发票整理完成'}}),
+  if(state!=='original-call')await until(()=>f.runtime.tool('paios_open_reply',{context:{run_id:run.run_id,session_id:session,tool_call_id:'open'},args:{reply_mode:'voice',say}}),
     value=>(value as {status?:string}).status==='opened');
-  run.output='发票整理完成';run.status='completed';
+  run.output=state==='original-call'?say:'发票已归档。';run.status='completed';
   await until(async()=>{const rows=await Promise.all((await f.storage.list('output-journal')).map(async key=>JSON.parse(Buffer.from(await f.storage.read('output-journal',key)).toString())));return rows.filter(row=>row.callDelivery).length;},n=>n===1);
+  assert.equal((await f.runtime.result(f.phone,session,d.processed_event_id,{text_replay:'sealed'})).result.say,say);
   await f.runtime.persistCallResult(f.phone,session,d.processed_event_id);await f.runtime.persistCallResult(f.phone,session,d.processed_event_id);
   assert.equal(voice.calls,0);assert.deepEqual(f.errors,[]);
   if(state==='authoritative-text')assert.equal(shown,0,'authoritative text delivery ends the original delivery without another publication');
-  assert.deepEqual(spoken,state==='original-call'?['发票整理完成']:[]);
-  assert.deepEqual(notices,state==='offline'?[{title:'依米',body:'发票整理完成'}]:[]);
-  const replies=f.runtime.timeline!.page('owner').items.filter(item=>item.text==='发票整理完成');
+  assert.deepEqual(spoken,state==='original-call'?[say]:[]);
+  assert.deepEqual(notices,state==='offline'?[{title:'依米',body:say}]:[]);
+  const replies=f.runtime.timeline!.page('owner').items.filter(item=>item.text===run.output);
   // N16-16: the sealed answer is one line of its call however it was delivered (read out live, or text after the call).
   assert.deepEqual(replies.map(item=>[item.item_id,item.via,item.call]),[[`her-${d.processed_event_id}`,'call',{id:'original',turn:3,role:'main_agent'}]]);
-  if(state!=='offline')assert.deepEqual(attempts,[{device_id:'phone',call_id:'original',identity:'owner',turn:3,message_id:d.processed_event_id}]);
+  if(state!=='offline')assert.deepEqual(attempts,[{text:say,origin:{device_id:'phone',call_id:'original',identity:'owner',turn:3,message_id:d.processed_event_id}}]);
   const rows=await Promise.all((await f.storage.list('output-journal')).map(async key=>JSON.parse(Buffer.from(await f.storage.read('output-journal',key)).toString())));
   assert.equal(rows.find(row=>row.callDelivery).callDelivery.via,state==='original-call'?'voice':state==='offline'?'text_notification':'text');
 });
@@ -1575,7 +1600,7 @@ test(`staging call-result attempts stay isolated from device delivery: ${scope}`
   const f=await fixture(t,async()=>{notified++;},undefined,async message=>{
     await appendFile(join(f.root,'staging-attempts.jsonl'),JSON.stringify(message)+'\n');attempts++;
   }),session=`staging-${scope}`;
-  t.after(await f.runtime.watchCare(f.phone,async()=>{shown++;return true;},async()=>{spoken++;return true;}));
+  cleanupScope(t).defer(await f.runtime.watchCare(f.phone,async()=>{shown++;return true;},async()=>{spoken++;return true;}));
   const accepted=scope==='payment-private'?
     await f.runtime.submit(f.raw(f.phone,'private-reconciliation',{kind:'errand_result',job_id:'job-reconcile',task:'只读核对订单',
       voice_session_id:'original-call',payment_reconciliation:{of_job:'job-original'},answer:'付款核对结果'}),f.phone,session,false):
@@ -1604,7 +1629,7 @@ test(`staging call-result attempts stay isolated from device delivery: ${scope}`
 
 test('turn work combines live front and admitted call work without reopening a closed call',async t=>{
   const f=await fixture(t),changes:unknown[]=[];
-  const stop=await f.runtime.watchTurnWork(f.phone,()=>changes.push(f.runtime.turnWork('owner')));t.after(stop);
+  const stop=await f.runtime.watchTurnWork(f.phone,()=>changes.push(f.runtime.turnWork('owner')));cleanupScope(t).defer(stop);
   f.runtime.callReplyState(f.phone,'call-one',0,true);
   assert.deepEqual(f.runtime.turnWork('owner').foreground_replies,[{call_id:'call-one',turn:0}]);
   f.runtime.callReplyState(f.phone,'call-one',1,true);
@@ -1687,7 +1712,7 @@ test('early call handoff admits before audio and completes without duplicate run
   await assert.rejects(f.runtime.submitCallTurn(f.raw(f.phone,'wrong-completion',{...turn,turn:1,phase:'complete',handoff_event_id:'early-turn:handoff'}),f.phone,session),/CALL_HANDOFF_CONFLICT/);
 });
 
-test('completed call turns survive restart once, and a late handoff links to the recorded turn',{timeout:60000},async t=>{
+test('completed call turns survive restart once, and a late handoff links to the recorded turn',{timeout:2*TEST_HANG_TIMEOUT_MS},async t=>{
   type CallTurn=import('../../../phase0/gateway/src/voice-call-session.ts').CallTurn;
   const f=await fixture(t),session='live-crash',call_id='live-crash-call';
   if(process.env.N17_LIVE_CRASH_CHILD==='1'){
@@ -1723,11 +1748,13 @@ test('completed call turns survive restart once, and a late handoff links to the
   }
   const child=spawn(process.execPath,['--test','--test-isolation=none','--test-name-pattern=completed call turns survive restart',import.meta.filename],
     {env:{...process.env,N17_LIVE_CRASH_CHILD:'1'},stdio:['ignore','pipe','pipe','ipc']});
-  child.stdout!.resume();child.stderr!.resume();t.after(()=>child.kill('SIGKILL'));
+  child.stdout!.resume();child.stderr!.resume();cleanupScope(t).defer(()=>child.kill('SIGKILL'));
   const saved=await new Promise<{root:string;handoff:CallTurn;turns:(Omit<RawEvent,'payload'>&{payload:string})[]}>((resolve,reject)=>{child.once('message',(message:any)=>resolve(message));child.once('error',reject);child.once('exit',()=>reject(Error('crash fixture exited early')));});
   const {root}=saved,turns=saved.turns.map(raw=>({...raw,payload:Buffer.from(raw.payload,'base64')}));
   let runtime:PersonalAIOSRuntime|undefined;
-  t.after(async()=>{try{await runtime?.close();}finally{await rm(root,{recursive:true,force:true});}});
+  cleanupScope(t).defer(()=>rm(root,{recursive:true,force:true}));
+  cleanupScope(t).defer(()=>runtime?.close());
+  cleanupScope(t).defer(()=>{if(child.exitCode===null&&child.signalCode===null)child.kill('SIGKILL');});
   const exited=new Promise<void>(resolve=>child.once('exit',(_code,signal)=>{assert.equal(signal,'SIGKILL');resolve();}));child.kill('SIGKILL');await exited;
   const storage=new PosixStorage(join(root,'storage'));
   const admission=new RunAdmission(storage,f.native,{max_pending_events:8,max_pending_bytes:65536,max_event_age_ms:100000,poll_interval_ms:5,native_idempotency_retention_ms:86400000,policy_version:'timeline-test'});
@@ -1744,21 +1771,69 @@ test('completed call turns survive restart once, and a late handoff links to the
   assert.equal(f.mirrors.size,3);
 });
 
-test('new call handoff preserves session serialization and old reply sees the completed goal',async t=>{
-  const f=await fixture(t),session='current-call',turn={kind:'voice_turn',call_id:'ongoing-call',speaker:'owner',assistant:'',route:'handoff',
-    phase:'handoff',handoff:{difficulty:'complex',intent:'安排会议',thinking:'disabled'}};
-  const first=await f.runtime.submitCallTurn(f.raw(f.phone,'first:handoff',{...turn,turn:0,user:'安排一个会议'}),f.phone,session);
-  const firstRun=await until(()=>f.runtime.event(f.phone,session,first.processed_event.processed_event_id),value=>!!value.admission.run_id);
-  const old=f.runs.get(firstRun.admission.run_id!)!,latest='目标已经补全：明天下午三点和小王开会';
-  const next=await f.runtime.submitCallTurn(f.raw(f.phone,'next:handoff',{...turn,turn:1,user:latest}),f.phone,session);
-  assert.equal(next.admission!.state,'pending');
-  assert.equal(old.status,'running');assert.equal(f.runs.size,1);
-  await until(()=>f.runtime.timeline!.conversation('owner',session),value=>value.some(line=>line.text===latest));
-  const opened=await f.runtime.tool('paios_open_reply',{context:{run_id:old.run_id,session_id:session,tool_call_id:'current-open'},args:{reply_mode:'text'}}) as {status:string;current_call_context:{text:string}[]};
-  assert.equal(opened.status,'opened');assert.ok(opened.current_call_context.some(line=>line.text===latest));
-  old.status='completed';
-  await until(()=>f.runtime.event(f.phone,session,next.processed_event.processed_event_id),value=>!!value.admission.run_id);
-  assert.equal(f.runs.size,2);
+test('call amendments keep owner turns, session ordering, and one delivery per brain message',async t=>{
+  for(const path of ['processed','unread','ended','other-call','text-chat','guest'] as const){
+    const f=await fixture(t),session=`current-${path}`,turn={kind:'voice_turn',call_id:'ongoing-call',speaker:'owner',assistant:'',route:'handoff',
+      phase:'handoff',handoff:{difficulty:'complex',intent:'安排会议',thinking:'disabled'}};
+    const amend=path==='processed'||path==='unread'||path==='ended',latest='目标已经补全：明天下午三点和小王开会';
+    const answer='已核对会议安排',received:{text:string;progress?:true;behind?:true;call_id?:string}[]=[];
+    const queued:{runId:string;text:string;amendmentId:string}[]=[];
+    f.native.amendRun=async(runId,text,amendmentId)=>{
+      queued.push({runId,text,amendmentId});return path==='ended'?'not_running':'queued';
+    };
+    const status=f.native.status.bind(f.native);
+    f.native.status=async(runId,scope,signal,amendments)=>{
+      const run=await status(runId,scope,signal);
+      return amendments?{...run,unprocessed_amendment_ids:path==='unread'?[queued[0]!.amendmentId]:[]}:run;
+    };
+    if(path==='processed'||path==='text-chat')f.interims.add(session);
+    if(amend||path==='text-chat')cleanupScope(t).defer(await f.runtime.watchCare(f.phone,async()=>assert.fail('unexpected display delivery'),async(text,origin)=>{
+      received.push({text,...(origin?.progress?{progress:true}:{}),...(origin?.behind?{behind:true}:{}),...(origin?.call_id?{call_id:origin.call_id}:{})});
+      return !origin?.progress;
+    }));
+    const first=path==='text-chat'?await f.runtime.submit(f.raw(f.phone,'first','安排一个会议'),f.phone,session,true):
+      await f.runtime.submitCallTurn(f.raw(f.phone,'first:handoff',{...turn,turn:0,user:'安排一个会议'}),f.phone,session);
+    const old=await f.admittedRun(f.phone,session,first.processed_event.processed_event_id);
+    const raw=f.raw(f.phone,'next:handoff',{...turn,turn:1,user:latest,call_id:path==='other-call'?'another-call':turn.call_id,
+      speaker:path==='guest'?'speaker:1':turn.speaker});
+    const next=await f.runtime.submitCallTurn(raw,f.phone,session);
+    assert.equal(queued.length,Number(amend),path);
+    if(path!=='guest')assert.equal(f.runs.size,1,path);
+    assert.equal(next.admission?.state,path==='processed'||path==='unread'?undefined:'pending',path);
+    if(amend){
+      const [frame,input]=queued[0]!.text.split('\n');
+      assert.equal(frame,'同一通电话里主人又说了下面这一轮，并入你正在办的事：');
+      assert.deepEqual(JSON.parse(input!),next.processed_event);
+      assert.equal(queued[0]!.runId,old.run_id);
+      await until(()=>f.runtime.timeline!.conversation('owner',session),value=>value.some(line=>line.text===latest));
+      const opened=await f.runtime.tool('paios_open_reply',{context:{run_id:old.run_id,session_id:session,tool_call_id:'current-open'},args:{reply_mode:'voice',say:answer}}) as {status:string;current_call_context:{text:string}[]};
+      assert.equal(opened.status,'opened');assert.ok(opened.current_call_context.some(line=>line.text===latest));
+      assert.equal((await f.admission.reconcileAmendment('owner',session,queued[0]!.amendmentId)).status,path==='ended'?'missed':'queued');
+      if(path==='processed')await until(()=>received.length,n=>n===1);
+    }
+    Object.assign(old,{status:'completed',...(amend?{output:answer}:{})});
+    if(path==='processed'){
+      await until(()=>f.admission.reconcileAmendment('owner',session,queued[0]!.amendmentId),value=>value.status==='processed');
+      assert.equal((await f.runtime.submitCallTurn(raw,f.phone,session)).admission,null);
+      assert.equal(queued.length,1);assert.equal(f.runs.size,1);
+    }else{
+      await until(()=>f.admission.readOnly('owner',session,next.processed_event.processed_event_id),Boolean);
+      const following=await f.admittedRun(f.phone,session,next.processed_event.processed_event_id);
+      assert.notEqual(following.run_id,old.run_id);
+      if(amend)assert.equal(JSON.parse(f.bodies[1]!.input).event_id,raw.event_id);
+    }
+    if(amend){
+      if(path!=='processed')assert.equal((await f.admission.reconcileAmendment('owner',session,queued[0]!.amendmentId)).status,'missed');
+      await until(()=>f.output.callResultDelivered({principal_id:'owner',run_id:old.run_id,session_id:session,
+        tool_call_id:'current-open',d:first.processed_event,target:f.phone}),via=>via==='voice');
+      await f.runtime.persistCallResult(f.phone,session,first.processed_event.processed_event_id);
+      assert.deepEqual(received,[...(path==='processed'?[{text:'正在核对日程',progress:true,call_id:turn.call_id}]:[]),
+        {text:answer,call_id:turn.call_id,...(path==='processed'?{}:{behind:true})}],path);
+    }
+    await f.runtime.close();
+    if(path==='text-chat')assert.deepEqual(received,[]);
+    assert.deepEqual(f.errors,[],path);
+  }
 });
 
 test('call handoff does not wait for timeline input or native history publication',async t=>{
@@ -1832,6 +1907,7 @@ test('canonical call owner text survives completion before its delayed early tim
 
 test('late canonical text for an older call turn preserves the newer owner goal as latest context',async t=>{
   const f=await fixture(t),session='late-asr-order',now=Date.now(),oldTime=new Date(now-2000).toISOString(),newTime=new Date(now-1000).toISOString();
+  f.native.amendRun=async()=> 'queued';
   const turn={kind:'voice_turn',call_id:'ordered-asr',speaker:'owner',assistant:'',route:'handoff',
     handoff:{difficulty:'complex',intent:'核对安排',thinking:'disabled'}};
   await f.runtime.submitCallTurn({...f.raw(f.phone,'ordered-old:handoff',{...turn,turn:0,user:'旧目标摘要',phase:'handoff'}),captured_at:oldTime},f.phone,session);
@@ -1882,8 +1958,8 @@ for(const speaker of ['speaker:guest','owner_uncertain'])test(`host repair notic
 
 for(const choice of ['approve','deny'] as const)test(`protected candidate reaches the existing owner confirmation surface: ${choice}`,async t=>{
   const f=await fixture(t),session=`release-consent-${choice}`,views:PendingVoiceConfirmation[][]=[];
-  t.after(await f.runtime.watchCare(f.phone,async()=>true));
-  t.after(await f.runtime.watchVoiceConfirmations(f.phone,async rows=>{views.push(rows);},error=>{throw error;}));
+  cleanupScope(t).defer(await f.runtime.watchCare(f.phone,async()=>true));
+  cleanupScope(t).defer(await f.runtime.watchVoiceConfirmations(f.phone,async rows=>{views.push(rows);},error=>{throw error;}));
   const origin=await f.runtime.submit(f.raw(f.phone,'baseline-repair','修好付款门禁的误判'),f.phone,session,true);
   const ownerRun=await until(()=>[...f.runs.values()][0],Boolean);ownerRun!.status='completed';ownerRun!.output='';
   const request_id='fedcba987654',value={principal_id:'owner',device_id:'phone',id:`release-approval-required:${request_id}`,
@@ -1907,7 +1983,7 @@ for(const count of [2,7])test(`meeting discovery binds one of ${count} documents
   const f=await fixture(t),session='meeting-discovery',cards:any[]=[],cardDevices:string[]=[],captures:unknown[]=[];
   const disconnects=new Map<string,()=>void>();
   for(const device of [f.phone,f.mac,f.glasses]){const stop=await f.runtime.watchCare(device,async()=>true,undefined,undefined,undefined,undefined,undefined,
-    {session,deliver:async card=>{cards.push(card);cardDevices.push(device.device_id);},capture:async policy=>{captures.push(policy);}});disconnects.set(device.device_id,stop);t.after(stop);}
+    {session,deliver:async card=>{cards.push(card);cardDevices.push(device.device_id);},capture:async policy=>{captures.push(policy);}});disconnects.set(device.device_id,stop);cleanupScope(t).defer(stop);}
   await f.runtime.wearState(f.glasses,true);
   const {readFileSync}=await import('node:fs'),{succeeded,to_mcp_result}=await import('../../../../../capability/sdk/ts/receipt.ts');
   const demo=JSON.parse(readFileSync(new URL('../../../../../capability/packages/meeting-assistant/tests/demo.json',import.meta.url),'utf8'));
@@ -1946,7 +2022,7 @@ for(const count of [2,7])test(`meeting discovery binds one of ${count} documents
       admission:new RunAdmission(f.storage,f.native,{max_pending_events:8,max_pending_bytes:65536,max_event_age_ms:100000,poll_interval_ms:5,native_idempotency_retention_ms:86400000,policy_version:'timeline-test'}),
       output:new OutputAuthority(f.storage,{listRunReceipts:async()=>({sources:[]})}),sourceAuthority:f.authority,skill:'controlled',max_read_bytes:8192});
     try{
-      const glasses=await restarted.authenticate('glasses');t.after(await restarted.watchCare(glasses,async()=>true,undefined,undefined,undefined,undefined,undefined,{session,deliver:async()=>{}}));
+      const glasses=await restarted.authenticate('glasses');cleanupScope(t).defer(await restarted.watchCare(glasses,async()=>true,undefined,undefined,undefined,undefined,undefined,{session,deliver:async()=>{}}));
       await restarted.wearState(glasses,true);restarted.meetingObservations.evidence('owner','mac');restarted.meetingObservations.evidence('owner','glasses');
       assert.equal((await restarted.scopeGrants.sessions.current('owner',workspace.scope_session_id))?.state,'ended');
       await assert.rejects(restarted.meetingObservations.guard('owner',workspace.scope_session_id),/SESSION_ENDED/);
@@ -1962,7 +2038,7 @@ for(const count of [2,7])test(`meeting discovery binds one of ${count} documents
 
 test('a single matching meeting document opens without an extra confirmation',async t=>{
   const f=await fixture(t),session='meeting-single-cancel',cards:any[]=[],captures:unknown[]=[];
-  for(const device of [f.phone,f.mac,f.glasses])t.after(await f.runtime.watchCare(device,async()=>true,undefined,undefined,undefined,undefined,undefined,
+  for(const device of [f.phone,f.mac,f.glasses])cleanupScope(t).defer(await f.runtime.watchCare(device,async()=>true,undefined,undefined,undefined,undefined,undefined,
     {session,deliver:async card=>{cards.push(card);},capture:async policy=>{captures.push(policy);}}));
   await f.runtime.wearState(f.glasses,true);
   const {readFileSync}=await import('node:fs'),{succeeded,to_mcp_result}=await import('../../../../../capability/sdk/ts/receipt.ts');
@@ -1979,7 +2055,7 @@ test('a single matching meeting document opens without an extra confirmation',as
 
 test('expired meeting selection card cannot open a scope or issue a grant',async t=>{
   const f=await fixture(t),session='meeting-expired',cards:any[]=[];
-  for(const device of [f.phone,f.mac,f.glasses])t.after(await f.runtime.watchCare(device,async()=>true,undefined,undefined,undefined,undefined,undefined,{session,deliver:async card=>{cards.push(card);}}));
+  for(const device of [f.phone,f.mac,f.glasses])cleanupScope(t).defer(await f.runtime.watchCare(device,async()=>true,undefined,undefined,undefined,undefined,undefined,{session,deliver:async card=>{cards.push(card);}}));
   await f.runtime.wearState(f.glasses,true);
   const {readFileSync}=await import('node:fs');const demo=JSON.parse(readFileSync(new URL('../../../../../capability/packages/meeting-assistant/tests/demo.json',import.meta.url),'utf8'));
   const target={...demo.plan.target,target_device_id:'mac'};
@@ -1995,10 +2071,10 @@ test('expired meeting selection card cannot open a scope or issue a grant',async
 for(const stage of ['discovery','grant'])test(`disconnect during document selection ${stage} cannot mint a grant or leave capture active after phone reconnect`,async t=>{
   const f=await fixture(t),session='meeting-answer-race',cards:any[]=[],captures:unknown[]=[];
   const watch=(device:RegisteredDevice)=>f.runtime.watchCare(device,async()=>true,undefined,undefined,undefined,undefined,undefined,{session,deliver:async card=>{cards.push(card);},capture:async policy=>{captures.push(policy);}});
-  const stopPhone=await watch(f.phone);t.after(stopPhone);t.after(await watch(f.mac));t.after(await watch(f.glasses));await f.runtime.wearState(f.glasses,true);
+  const stopPhone=await watch(f.phone);cleanupScope(t).defer(stopPhone);cleanupScope(t).defer(await watch(f.mac));cleanupScope(t).defer(await watch(f.glasses));await f.runtime.wearState(f.glasses,true);
   const {readFileSync}=await import('node:fs'),demo=JSON.parse(readFileSync(new URL('../../../../../capability/packages/meeting-assistant/tests/demo.json',import.meta.url),'utf8'));
   const targets=[{...demo.plan.target,target_device_id:'mac'},{...demo.plan.target,target_device_id:'mac',target_id:'deck:second'}];
-  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();t.after(()=>release.resolve());let discovered=0;
+  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();cleanupScope(t).defer(()=>release.resolve());let discovered=0;
   f.runtime.attachMeetingRelay(async()=>assert.fail('no snapshot before selection'),async()=>{if(++discovered===2&&stage==='discovery'){entered.resolve();await release.promise;}return targets;});
   const accepted=await f.runtime.submit(f.raw(f.phone,'racing-meeting-request','帮我改这次会议的演示稿'),f.phone,session,true);
   const run=await f.admittedRun(f.phone,session,accepted.processed_event.processed_event_id),context={run_id:run.run_id,session_id:session,tool_call_id:'read'};
@@ -2006,11 +2082,122 @@ for(const stage of ['discovery','grant'])test(`disconnect during document select
   const captureBefore=structuredClone(captures.at(-1));
   await f.runtime.meetingCall({method:'invoke',tool:'read_deck',args:{context}});const card=cards.find(row=>'card_id' in row);
   const answering=f.runtime.submitGlassesGesture({event_id:'racing-answer',captured_at:new Date().toISOString()},f.phone,{card_id:card.card_id,kind:'tap',answer:'document-1'});
-  await entered.promise;stopPhone();t.after(await watch(f.phone));release.resolve();
+  await entered.promise;stopPhone();cleanupScope(t).defer(await watch(f.phone));release.resolve();
   await assert.rejects(answering,/CARD_REQUIRED/);assert.deepEqual(await f.storage.list('scope-grants'),[]);
   assert.deepEqual((await f.storage.list('processed-events')).filter(key=>key.includes('selection')),[]);
   const scopes=await f.storage.list('scope-sessions');
   if(stage==='discovery'){assert.deepEqual(scopes,[]);assert.deepEqual(await f.storage.list('meeting-workspaces'),[]);}
   else {assert.equal(scopes.length,1);const scope=JSON.parse(Buffer.from(await f.storage.read('scope-sessions',scopes[0]!)).toString());assert.equal(scope.state,'ended');}
   assert.deepEqual(captures.at(-1),captureBefore);
+});
+
+test('non-call owner native_completion delivers complete final output to timeline without paios_open_reply',async t=>{
+  const f=await fixture(t),session='native-completion-default',now=new Date().toISOString();
+  const origin=await f.runtime.submit(f.raw(f.mac,'build-tool-req','帮我造一个 CSV 统计工具'),f.mac,session,true);
+  const originRun=await f.admittedRun(f.mac,session,origin.processed_event.processed_event_id);
+  originRun.output='我去处理，做好后告诉你。';originRun.status='completed';
+  await until(()=>f.admission.find(originRun.run_id),value=>!value);
+  const scheduled=(await f.authority.authenticate('scheduled'))!;
+  const unit='deleg_csv_stats_01',key=digest(['default',session,unit]);
+  await f.storage.publish('native-completion-events',key,Buffer.from(canonical({principal_id:'owner',session_id:session,
+    origin_processed_event_id:origin.processed_event.processed_event_id,run_id:originRun.run_id,native_session_id:session,
+    profile:'default',unit,native_row_id:1,captured_at:now,child_ids:[]})));
+  const completion=await f.runtime.submit({...f.raw(scheduled,`native-completion:${key}`,{kind:'capability_result',
+    origin_processed_event_id:origin.processed_event.processed_event_id,native_completion:{key,unit}}),
+    source:{channel:scheduled.channel}},scheduled,session,false);
+  const run=await f.admittedRun(scheduled,session,completion.processed_event.processed_event_id);
+  const fullReport='工具已做好：/workshop/tools/csv_stats/csv_stats.py（6/6 自测通过），技能名 csv-stats，样例均值 42.5、中位数 40。';
+  run.output=fullReport;run.status='completed';
+  const itemId=`her-${completion.processed_event.processed_event_id}`;
+  const item=await until(()=>f.runtime.timeline!.page('owner').items.find(row=>row.item_id===itemId),Boolean);
+  assert.equal(item!.text,fullReport);
+  const sealed=await f.runtime.result(scheduled,session,completion.processed_event.processed_event_id,{text_replay:'sealed'});
+  assert.equal(sealed.result.reply_phase,'sealed');assert.equal(sealed.result.reply_mode,'text');
+  assert.equal(sealed.result.reply_text,fullReport);assert.equal(sealed.result.say,'');
+  assert.equal(sealed.result.warnings.includes('OPEN_REQUIRED'),false);assert.deepEqual(f.errors,[]);
+});
+
+for(const kind of ['errand_result','native_completion'] as const)
+for(const mode of ['default','none','short-say'] as const)
+test(`call-originated owner ${kind} admission default and override: ${mode}`,async t=>{
+  const f=await fixture(t),session=`call-bg-${kind}-${mode}`,now=new Date().toISOString();
+  const spoken:{text:string;call_id?:string}[]=[];
+  cleanupScope(t).defer(await f.runtime.watchCare(f.phone,async()=>true,async(text,origin)=>{
+    spoken.push({text,...(origin?.call_id?{call_id:origin.call_id}:{})});return true;
+  }));
+  const call=await f.runtime.submitCallTurn(f.raw(f.phone,'call-bg-origin',{kind:'voice_turn',call_id:'bg-call',turn:0,
+    speaker:'owner',route:'handoff',user:'帮我查并整理数据',assistant:''}),f.phone,session);
+  const callRun=await f.admittedRun(f.phone,session,call.processed_event.processed_event_id);
+  await until(()=>f.runtime.tool('paios_open_reply',{context:{run_id:callRun.run_id,session_id:session,tool_call_id:'origin-none'},args:{reply_mode:'none'}}),
+    value=>(value as {status?:string}).status==='silent');
+  callRun.status='completed';
+  await until(()=>f.admission.find(callRun.run_id),value=>!value);
+  await until(()=>f.storage.list('admission-inputs'),keys=>keys.length===0);
+  let source=f.phone,dId:string;
+  if(kind==='errand_result'){
+    const jobId='job-call-bg-01';
+    (await f.runtime.workRecords()).bind({principal_id:'owner',job_id:jobId,origin_processed_event_id:call.processed_event.processed_event_id,
+      run_id:callRun.run_id,session_id:session});
+    const accepted=await f.runtime.submitErrand(f.raw(f.phone,`errand:${jobId}`,{kind:'errand_result',principal_id:'owner',job_id:jobId,
+      origin_processed_event_id:call.processed_event.processed_event_id,task:'整理数据',success:true,answer:'已完成',finished_at:now}),f.phone,session);
+    dId=accepted.processed_event.processed_event_id;
+  }else{
+    source=(await f.authority.authenticate('scheduled'))!;
+    const unit=`deleg_call_${mode}`,key=digest(['default',session,unit]);
+    await f.storage.publish('native-completion-events',key,Buffer.from(canonical({principal_id:'owner',session_id:session,
+      origin_processed_event_id:call.processed_event.processed_event_id,run_id:callRun.run_id,native_session_id:session,
+      profile:'default',unit,native_row_id:1,captured_at:now,child_ids:[]})));
+    const accepted=await f.runtime.submit({...f.raw(source,`native-completion:${key}`,{kind:'capability_result',
+      origin_processed_event_id:call.processed_event.processed_event_id,native_completion:{key,unit}}),
+      source:{channel:source.channel}},source,session,false);
+    dId=accepted.processed_event.processed_event_id;
+  }
+  const run=await f.admittedRun(source,session,dId);
+  if(mode==='none')await until(()=>f.runtime.tool('paios_open_reply',{context:{run_id:run.run_id,session_id:session,tool_call_id:'bg-none'},args:{reply_mode:'none'}}),
+    value=>(value as {status?:string}).status==='silent');
+  if(mode==='short-say')await until(()=>f.runtime.tool('paios_open_reply',{context:{run_id:run.run_id,session_id:session,tool_call_id:'bg-say'},args:{reply_mode:'text',say:'短句'}}),
+    value=>(value as {status?:string}).status==='opened');
+  const fullReport='完整报告：/workshop/tools/csv_stats/csv_stats.py，均值 42.5。';
+  run.output=fullReport;run.status='completed';
+  await until(()=>f.storage.list('admission-inputs'),keys=>keys.length===0);
+  const itemId=`her-${dId}`;
+  if(mode!=='none')await until(()=>spoken.length===1&&f.runtime.timeline!.page('owner').items.some(row=>row.item_id===itemId),Boolean);
+  const sealed=await f.runtime.result(source,session,dId,{text_replay:'sealed'});
+  const item=f.runtime.timeline!.page('owner').items.find(row=>row.item_id===itemId);
+  if(mode==='default'){
+    assert.equal(sealed.result.reply_text,fullReport);assert.equal(sealed.result.say,fullReport);
+    assert.deepEqual(spoken,[{text:fullReport,call_id:'bg-call'}]);assert.equal(item?.text,fullReport);
+  }else if(mode==='none'){
+    assert.equal(sealed.result.reply_mode,'none');assert.equal(sealed.result.reply_text,'');assert.equal(sealed.result.say,'');
+    assert.deepEqual(spoken,[]);assert.equal(item,undefined);
+  }else{
+    assert.equal(sealed.result.reply_text,fullReport);assert.equal(sealed.result.say,'短句');
+    assert.deepEqual(spoken,[{text:'短句',call_id:'bg-call'}]);assert.equal(item?.text,fullReport);
+  }
+  assert.deepEqual(f.errors,[]);
+});
+
+test('P1-1 & P1-5: timeline parts keep Markdown QR/URLs intact and post-completion subagent_stop triggers observeNativeFailure',async t=>{
+  const f=await fixture(t),session='split-and-stop';
+  const qr='![付款码](qr:https://pay.example.invalid/qr?order=999&sig=a!b;c)';
+  const longReply=`${'说明文字。'.repeat(65)}${qr}。后续确认。`;
+  const first=await f.runtime.submit(f.raw(f.phone,'long-qr-turn','给我付款码'),f.phone,session,true);
+  const run=await f.admittedRun(f.phone,session,first.processed_event.processed_event_id);
+  await f.admission.observeHook({hook:'pre_llm_call',payload:{session_id:session,turn_id:`turn-${run.run_id}`,task_id:'root',
+    input_sha256:sha256(f.inputs.get(session)!.input)}});
+  await f.admission.observeHook({hook:'subagent_start',payload:{parent_session_id:session,parent_turn_id:`turn-${run.run_id}`,
+    parent_subagent_id:'root',child_session_id:'late-child-session',child_subagent_id:'late-child'}});
+  await f.runtime.tool('paios_open_reply',{context:{run_id:run.run_id,session_id:session,tool_call_id:'open-qr'},args:{reply_mode:'text'}});
+  run.activity_events=[{event:'subagent.start',run_id:run.run_id,timestamp:Date.now()/1000,subagent_id:'late-child',child_session_id:'late-child-session',goal:'child'}];
+  run.output=longReply;run.status='completed';
+  await until(()=>!f.admission.find(run.run_id),Boolean);
+  await until(()=>f.runtime.timeline!.page('owner').items.some(item=>item.text.includes(qr)),Boolean);
+  assert.ok(f.runtime.timeline!.page('owner').items.some(item=>item.text.includes(qr)),'timeline split must keep QR Markdown link whole');
+  // P1-5: parent run already retired from in-memory entries; subagent_stop with child_status='failed' must still invoke observeNativeFailure via origin.
+  const observed:Record<string,unknown>[]=[];
+  const orig=f.runtime.observeNativeFailure.bind(f.runtime);
+  t.mock.method(f.runtime,'observeNativeFailure',async(entry:Parameters<typeof orig>[0],payload:Parameters<typeof orig>[1])=>{observed.push({run_id:entry.record.run_id,payload});return orig(entry,payload);});
+  await f.runtime.capabilityHook({hook:'subagent_stop',payload:{parent_session_id:session,parent_turn_id:`turn-${run.run_id}`,
+    parent_subagent_id:'root',child_session_id:'late-child-session',child_subagent_id:'late-child',child_status:'failed',duration_ms:5}});
+  assert.equal(observed.length,1);assert.equal(observed[0]!.run_id,run.run_id);
 });

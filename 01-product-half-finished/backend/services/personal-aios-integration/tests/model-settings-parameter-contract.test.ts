@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,readFileSync,rmSync} from 'node:fs';
@@ -16,7 +17,7 @@ const schema={type:'json_schema',json_schema:{name:'answer',strict:true,schema:{
 function fixture(t:import('node:test').TestContext){
   const home=mkdtempSync(join(tmpdir(),'model-parameters-r2-'));
   const authority=ModelSettingsAuthority.open(home,{environment_id:'fixture',master_key:Buffer.alloc(32,6)});
-  t.after(()=>{authority.close();rmSync(home,{recursive:true,force:true});});return {home,authority};
+  scope(t).defer(()=>rmSync(home,{recursive:true,force:true}));scope(t).defer(()=>{authority.close();});return {home,authority};
 }
 for(const fallback of [false,true])test(`positive provider contract refuses unknown credential containers in ${fallback?'fallback':'primary'} routes`,t=>{
   const {authority}=fixture(t);authority.bootstrap(seed);
@@ -95,7 +96,7 @@ test('a legal pre-upgrade schema snapshot permits unrelated edits after reopenin
   const {home,authority}=fixture(t);authority.bootstrap(seed);
   const row=authority.readRevision(1);row.snapshot.roles[0]!.parameters.extra_body={response_format:schema};
   authority.db.prepare('UPDATE model_revisions SET body=? WHERE revision=1').run(JSON.stringify(row));authority.close();
-  const reopened=ModelSettingsAuthority.open(home,{environment_id:'fixture',master_key:Buffer.alloc(32,6)});t.after(()=>reopened.close());
+  const reopened=ModelSettingsAuthority.open(home,{environment_id:'fixture',master_key:Buffer.alloc(32,6)});scope(t).defer(()=>reopened.close());
   const draft=reopened.draft(actor,{expected_revision:1,providers:[{...seed.providers[0]!,display_name:'Renamed'}]});
   assert.ok(!!draft.draft_id);
 });

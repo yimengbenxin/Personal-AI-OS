@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import {waitForCondition} from './native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
 import type test from 'node:test';
@@ -78,7 +79,7 @@ const trusted:TrustedContext={principal_id:'owner',device_id:'glasses',device_ty
  *  window is a follow-up turn opening with the replied request's speech (the processor passes it from the turn segment). */
 export async function transcribeWindow(t:test.TestContext,pcm:Buffer,engine:LocalAudioEngine,speakers?:SpeakerIdentifier,base=1_760_000_000_000,
   mode:'utterance'|'turn'='utterance',carrier?:WorkerRequest['speaker_carrier'],purpose?:'meeting'|'meeting_paused') {
-  const directory=await fs.mkdtemp(join(tmpdir(),'paios-sherpa-window-'));t.after(()=>fs.rm(directory,{recursive:true,force:true}));
+  const directory=await fs.mkdtemp(join(tmpdir(),'paios-sherpa-window-')),{defer}=scope(t);defer(()=>fs.rm(directory,{recursive:true,force:true}));
   const storage=new PosixStorage(directory),budget={max_chunk_bytes:400000,max_total_bytes:400000,max_chunks:4,max_revisions:4,max_seq:4};
   const archive=new RawArchive(storage,400000,undefined,budget),streamArchive=new StreamArchive(storage,budget);
   const detector=new SherpaSileroStreamFactory(async()=>engine);
@@ -91,7 +92,7 @@ export async function transcribeWindow(t:test.TestContext,pcm:Buffer,engine:Loca
     vad:{candidates:async request=>{const r=request.time_range as {start_ms:number;end_ms:number};
       return [{start_ms:r.start_ms,end_ms:r.end_ms,semantic_status:'open',basis:'controlled-whole-window'}];}},
     align:{max_chunks:4,max_visual_refs:1,max_frame_gap_ms:100,max_uncertainty_ms:2},max_segments:4,max_window_ms:10000});
-  t.after(()=>service.close());
+  defer(()=>service.close());
   const raw:RawEvent={schema_version:'paios.event.v1',event_id:'window',device_id:'glasses',device_type:'glasses',captured_at:'2026-10-09T00:00:00.000Z',
     source:{channel:'fixture'},media_type:'audio',mime:'audio/pcm',representation:'received_decoded_sample',payload:pcm};
   const end=pcm.length/32,archived=await service.append(raw,trusted,{track_id:'mic',stream_epoch:'e',seq:0,modality:'audio',
@@ -153,9 +154,10 @@ export function floats(pcm:Buffer):Float32Array {const out=new Float32Array(pcm.
 
 /** An owner-only ambient journal in its own temporary directory; closed after the test (after hooks registered before it). */
 export async function testJournal(t:test.TestContext,policy:Partial<AmbientPolicy>={}):Promise<AmbientJournal> {
-  const directory=await fs.mkdtemp(join(tmpdir(),'paios-ambient-'));
+  const directory=await fs.mkdtemp(join(tmpdir(),'paios-ambient-')),{defer}=scope(t);
+  defer(()=>fs.rm(directory,{recursive:true,force:true}));
   const journal=AmbientJournal.open(join(directory,'ambient-journal'),policy);
-  t.after(async()=>{journal.close();await fs.rm(directory,{recursive:true,force:true});});
+  defer(()=>journal.close());
   return journal;
 }
 /** A local transcription result whose one utterance spans the selected audio; `wake`: the spotter's 依米 hit ending at
@@ -191,7 +193,7 @@ export async function realAmbientLane(t:test.TestContext,directory:string,engine
     turn:{capabilities:async()=>[sherpaAudioCapability(engine,true,'turn')]},
     continuous:{detector,budget:{max_streams:2,max_pending_chunks:64,max_pending_candidates:16,max_chunk_bytes:8192,block_samples:160000,overlap_samples:8000},
       onError:error=>errors.push(error)}});
-  t.after(()=>processor.close());
+  const {defer}=scope(t);defer(()=>processor.close());
   const bodies:{input:string;session_id:string;run_id:string}[]=[],answered=new Map<string,string>();
   const native:NativeClient={create:async(body,key)=>{const run_id=`run-${sha256(key).slice(0,12)}`;bodies.push({...structuredClone(body),run_id});
     return {run_id,session_id:body.session_id,conversation_session_id:body.session_id,status:'running'};},
@@ -212,7 +214,7 @@ export async function realAmbientLane(t:test.TestContext,directory:string,engine
       purpose_evidence_ref:event.consent_ref}),
     continuous_context:async(_source,_event,chunk)=>({session:'continuity',clock_maps:[{modality:'audio',track_id:chunk.track_id,stream_epoch:chunk.stream_epoch,
       source_timebase_id:'pcm',target_timebase_id:'utc_epoch_ms',offset_ms:t0,drift_ppm:0,uncertainty_ms:1,basis_ref:'fixture-clock'}]})});
-  t.after(()=>runtime.close());
+  defer(()=>runtime.close());
   const glasses=await runtime.authenticate('glasses-token'),started=performance.now();
   /** Opens the run's reply, completes it with `text` and waits until the glasses' session receives it. */
   const reply=async(run:{input:string;run_id:string},text:string)=>{

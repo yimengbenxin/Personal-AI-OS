@@ -50,7 +50,7 @@ function connect(url: string) {
   const equality = createProductionStructuralEquality();
   const permission = createSourceMediaPermission({
     readCurrentBinding: (lookup) => repository.transaction('media.read', (tx) => tx.readCurrentBinding(lookup)),
-    readCurrentBindingInAdmission:(client,lookup)=>repository.readCurrentBindingInTransaction(client,lookup),
+    readCurrentBindingInAdmission:(client,lookup,readOptions)=>repository.readCurrentBindingInTransaction(client,lookup,readOptions),
     equality, credentialFence: fence, now: () => at(11) });
   return { pool, repository, fence, equality, permission };
 }
@@ -168,6 +168,36 @@ if (process.env.PAIOS_MEDIA_CHILD_URL) {
         const rawRef = `l5:${digest({event_id:'controlled-pg-stream',principal_id:owner,device_id:device})}`;
         const record = await archive.readRecord(rawRef,owner,(await archive.locate(rawRef,owner)).archive_revision);
         assert.equal(record.kind,'stream');
+      });
+      await t.test('concurrent Watch outer-tx admission and PCM admission preserve fence -> session lock order without AB-BA deadlock', async () => {
+        const { withTransaction } = await import('../../../services/platform-data/src/transaction.ts');
+        const pcmLockedFence = Promise.withResolvers<void>(), releasePcm = Promise.withResolvers<void>();
+        const pcmPermission = createSourceMediaPermission({
+          readCurrentBinding: (lookup) => c.repository.readCurrentBindingReadOnly(lookup),
+          readCurrentBindingInAdmission: async (client, lookup, readOptions) => {
+            if (!readOptions?.readOnly) { pcmLockedFence.resolve(); await releasePcm.promise; }
+            return c.repository.readCurrentBindingInTransaction(client, lookup, readOptions);
+          },
+          equality: c.equality, credentialFence: c.fence, now: () => at(11),
+        });
+        const pcmAdmission = pcmPermission.withPermission(binding as never, 'audio', async () => 'pcm-ok');
+        await pcmLockedFence.promise;
+        const watchAdmission = withTransaction(c.pool, (outerClient) =>
+          c.permission.withPermission(binding as never, 'audio', async () => 'watch-ok', async (client) => {
+            assert.strictEqual(client, outerClient);
+          }, outerClient));
+        try {
+          await waitForCondition(async () => {
+            const waiting = await admin.query(
+              "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE application_name=$1 AND datname=$2 AND wait_event_type='Lock' AND wait_event='advisory') AS blocked",
+              [schemaFixture ? 'media-fixture-' + name : 'personal-ai-os-platform-data', schemaFixture ? 'postgres' : name],
+            );
+            return waiting.rows[0].blocked === true;
+          });
+        } finally {
+          releasePcm.resolve();
+        }
+        assert.deepEqual(await Promise.all([pcmAdmission, watchAdmission]), ['pcm-ok', 'watch-ok']);
       });
       // Use the actual durable external-effect authority table as the Stop fence.
       const stopClient = await c.pool.connect();

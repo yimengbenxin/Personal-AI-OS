@@ -28,15 +28,15 @@ export interface NavProgress {nav_id:string;revision:number;step_index:number;ma
 export interface MoveFrame {ride_id?:string;nav_id?:string;seq:number;at:string;position?:{lat:number;lng:number;accuracy_m:number;course_deg?:number;altitude_m?:number;at:string};ride?:RideMetrics;nav?:NavProgress}
 export type RideState={ride_id:string;state:'started'|'ended';at:string;started_by:'phone'|'watch'|'glasses'|'voice';summary?:RideSummary};
 export type MoveInput=({operation:'ride_state'}&RideState)|({operation:'move_frame'}&MoveFrame)|
-  {operation:'nav_state';nav_id:string;state:'arrived'|'cancelled'|'off_route';at:string;position?:{lat:number;lng:number}}|
+  {operation:'nav_state';nav_id:string;state:'started'|'arrived'|'cancelled'|'off_route';at:string;revision?:number;position?:{lat:number;lng:number}}|
   {operation:'ride_control';action:'start'|'stop'}|{operation:'nav_control';action:'stop'|'switch'};
-type Moving={ride?:Pick<RideState,'ride_id'|'state'>&Partial<RideState>;ride_mode?:boolean;ride_request?:{requested_by:'glasses'|'voice'};reported?:string;nav?:NavPlan&{nav_id:string;revision:number;selected?:0|1;prompts:Set<string>;off_route_at?:string;progress?:NavProgress;location_at?:string;off_fixes?:number};
-  fix?:CaptureLocation;control?:{operation:'ride_control'|'nav_control';run:()=>Promise<unknown>;settled:Promise<void>;expires_at:number;pending:boolean};frame?:MoveFrame&{hr_alert:boolean};hud_at?:number;alert_at?:number;nav_request?:{nav_id:string;current?:()=>boolean;off_route_revision?:number}};
+type Moving={ride?:Pick<RideState,'ride_id'|'state'>&Partial<RideState>;ride_mode?:boolean;ride_request?:{requested_by:'glasses'|'voice'};reported?:string;nav?:NavPlan&{nav_id:string;revision:number;selected?:0|1;prompts:Set<string>;off_route_at?:string;off_route_completed_at?:number;progress?:NavProgress;location_at?:string;off_fixes?:number;phone_confirmed?:boolean};
+  fix?:CaptureLocation;control?:{operation:'ride_control'|'nav_control';run:()=>Promise<unknown>;settled:Promise<void>;expires_at:number;pending:boolean};frame?:MoveFrame&{hr_alert:boolean};hud_at?:number;alert_at?:number;nav_request?:{nav_id:string;current?:()=>boolean;off_route_revision?:number};nav_ack?:{nav_id:string;revision:number;finish:(confirmed:boolean)=>void}};
 
 /** The phone owns measurements; this owner holds only the current sessions, one frame and prompt crossings. */
 export class Movement {
   private readonly users=new Map<string,Moving>();
-  private readonly ports:{navigation?:Navigation;now?:()=>number;ride_hr_alert_bpm?:number;pending_ttl_ms?:number;
+  private readonly ports:{navigation?:Navigation;now?:()=>number;ride_hr_alert_bpm?:number;pending_ttl_ms?:number;phone_ack_timeout_ms?:number;
     hrProfile?:(principal:string)=>Promise<{max_hr_bpm:number}|undefined>;
     send:(principal:string,terminal:'phone'|'glasses',body:Record<string,unknown>,current?:()=>boolean)=>Promise<void|boolean>;
     event:(principal:string,id:string,at:string,body:Record<string,unknown>,onDurable?:()=>Promise<void>)=>Promise<void>;
@@ -44,6 +44,7 @@ export class Movement {
     position:(principal:string)=>Promise<{lat:number;lng:number;location?:CaptureLocation;last_fix_age_ms?:number|null;freshness_bound_ms?:number;error_code?:string}>};
   constructor(ports:Movement['ports']){
     check(ports.pending_ttl_ms===undefined||Number.isSafeInteger(ports.pending_ttl_ms)&&ports.pending_ttl_ms>0,'MOVEMENT_PENDING_TTL_INVALID');
+    check(ports.phone_ack_timeout_ms===undefined||Number.isSafeInteger(ports.phone_ack_timeout_ms)&&ports.phone_ack_timeout_ms>=0,'MOVEMENT_PHONE_ACK_TIMEOUT_INVALID');
     this.ports=ports;
   }
   private current(principal:string):Moving {
@@ -81,17 +82,20 @@ export class Movement {
   /** Background GPS drives the same route while the phone's foreground movement producer is asleep. */
   async location(principal:string,fix:CaptureLocation,refresh=false) {
     const state=this.current(principal),nav=state.nav_request?state.nav:undefined,now=this.ports.now?.()??Date.now(),age=now-Date.parse(fix.observed_at);
-    if(age<0||age>NAVIGATION_LOCATION_FRESH_MS||!state.ride_mode&&!nav)return;
+    const valid=Number.isFinite(fix.accuracy_m)&&fix.accuracy_m>=0,precise=valid&&fix.accuracy_m<=20,usableForNav=valid&&fix.accuracy_m<=100;
+    if(age<0||age>NAVIGATION_LOCATION_FRESH_MS||!usableForNav||!state.ride_mode&&!nav)return;
     if(!state.fix||Date.parse(fix.observed_at)>=Date.parse(state.fix.observed_at))state.fix=structuredClone(fix);
     if(!refresh&&state.frame?.nav&&now-Date.parse(state.frame.at)<=5000)return;
     if(nav){
       if(nav.location_at&&(Date.parse(fix.observed_at)<Date.parse(nav.location_at)||!refresh&&fix.observed_at===nav.location_at))return;
       nav.location_at=fix.observed_at;
-      const projected=projectNavigation(nav,{lat:fix.latitude,lng:fix.longitude},nav.progress?.step_index);
+      const projected=projectNavigation(nav,{lat:fix.latitude,lng:fix.longitude},nav.progress?.step_index,precise);
       nav.progress=projected.progress;
-      if(age<=5000&&!refresh){
+      if(!precise)nav.off_fixes=0;
+      else if(age<=5000&&!refresh){
         nav.off_fixes=projected.distance_from_route_m>40?(nav.off_fixes??0)+1:0;
         if(projected.arrived||nav.off_fixes>=3){
+          if(!projected.arrived)nav.off_fixes=0;
           await this.navState(principal,{operation:'nav_state',nav_id:nav.nav_id,state:projected.arrived?'arrived':'off_route',at:fix.observed_at,
             position:{lat:fix.latitude,lng:fix.longitude}});
         }
@@ -229,8 +233,7 @@ export class Movement {
       const place=args.lat!==undefined?{name:args.destination!,lat:args.lat,lng:args.lng!}:(await this.provider(this.ports.navigation.search(args.destination!,point)))[0];
       check(place,'NAVIGATION_NO_ROUTE',404);
       check(state.nav_request===request&&request.current?.()!==false,'NAVIGATION_SESSION_CHANGED',409);
-      const result=await this.plan(principal,point,place,args.mode!,request);
-      if(origin.location)await this.location(principal,origin.location,true);
+      const result=await this.plan(principal,point,place,args.mode!,request,undefined,origin.location);
       return {...result,...(origin.location?{origin:{device_location:origin.location,age_ms:origin.last_fix_age_ms,freshness_bound_ms:origin.freshness_bound_ms}}:{})};
     }catch(error){
       if(state.nav_request===request){if(state.nav)state.nav_request={nav_id:state.nav.nav_id};else delete state.nav_request;}
@@ -241,27 +244,48 @@ export class Movement {
     return work.catch(error=>{if(error instanceof NavigationProviderError)throw error;const code=(error as {code?:string})?.code;
       throw new ContractError(code==='NAVIGATION_NO_ROUTE'||code==='NAVIGATION_NOT_CONFIGURED'||code==='NAVIGATION_ROUTE_TOO_LONG'?code:'NAVIGATION_PROVIDER_FAILED',code==='NAVIGATION_ROUTE_TOO_LONG'?413:502);});
   }
-  private async plan(principal:string,origin:{lat:number;lng:number},destination:NavPlace,mode:NavMode,request:{nav_id:string;current?:()=>boolean},replan?:NonNullable<Moving['nav']>) {
+  private async plan(principal:string,origin:{lat:number;lng:number},destination:NavPlace,mode:NavMode,request:{nav_id:string;current?:()=>boolean},replan?:NonNullable<Moving['nav']>,initialFix?:CaptureLocation) {
     check(this.ports.navigation,'NAVIGATION_NOT_CONFIGURED',503);
     const state=this.current(principal),nav={mode,destination,total_m:0,total_s:0,steps:[] as NavStep[],
       nav_id:request.nav_id,revision:(replan?.revision??0)+1,prompts:new Set<string>(),
       ...(replan?.off_route_at!==undefined&&replan.nav_id===request.nav_id?{off_route_at:replan.off_route_at}:{})};
     const route=await this.provider(this.ports.navigation.plan(origin,destination,mode));check(route.steps.length>0,'NAVIGATION_NO_ROUTE',404);
     check(state.nav_request===request&&request.current?.()!==false,'NAVIGATION_SESSION_CHANGED',409);Object.assign(nav,route);
-    return this.deliverNavigation(principal,nav,request,!replan);
+    return this.deliverNavigation(principal,nav,request,!replan,!replan,initialFix?()=>this.location(principal,initialFix,true):undefined);
   }
-  private async deliverNavigation(principal:string,nav:NonNullable<Moving['nav']>,request:NonNullable<Moving['nav_request']>,show:boolean) {
+  private async deliverNavigation(principal:string,nav:NonNullable<Moving['nav']>,request:NonNullable<Moving['nav_request']>,show:boolean,awaitPhoneAck=false,afterGlasses?:()=>Promise<void>) {
     const state=this.current(principal);let phone_status='requested';
+    state.nav_ack?.finish(false);
+    let waiter:{promise:Promise<boolean>;settled:()=>boolean;startTimer:(ms:number)=>void;finish:(confirmed:boolean)=>void}|undefined;
+    if(awaitPhoneAck){
+      const {promise,resolve}=Promise.withResolvers<boolean>();
+      let done=false,timer:ReturnType<typeof setTimeout>|undefined;
+      const finish=(confirmed:boolean)=>{
+        if(done)return;done=true;
+        if(timer!==undefined){clearTimeout(timer);timer=undefined;}
+        if(state.nav_ack?.finish===finish)delete state.nav_ack;
+        resolve(confirmed);
+      };
+      state.nav_ack={nav_id:nav.nav_id,revision:nav.revision,finish};
+      waiter={promise,settled:()=>done,startTimer:(ms:number)=>{if(!done)timer=setTimeout(()=>finish(false),ms);},finish};
+    }
     const current=()=>{
       if(state.nav_request!==request||request.current?.()===false)return false;state.nav=nav;return true;
     };
-    try {await this.ports.send(principal,'phone',this.routeBody(nav,show),current);}
-    catch(error){if(!(error instanceof ContractError&&error.code==='PHONE_NOT_CONNECTED'))throw error;
-      phone_status=error.code;current();}
-    check(state.nav===nav&&state.nav_request===request&&request.current?.()!==false,'NAVIGATION_SESSION_CHANGED',409);
-    const displayed=await this.ports.send(principal,'glasses',this.routeBody(nav,show),()=>state.nav===nav&&state.nav_request===request);
-    return {nav_id:nav.nav_id,revision:nav.revision,destination:nav.destination.name,mode:nav.mode,distance_m:nav.total_m,eta_s:nav.total_s,
-      phone_status,glasses_status:displayed===false?'not_connected':'route_sent'};
+    try {
+      try {await this.ports.send(principal,'phone',this.routeBody(nav,show),current);}
+      catch(error){if(!(error instanceof ContractError&&error.code==='PHONE_NOT_CONNECTED'))throw error;
+        phone_status=error.code;waiter?.finish(false);current();}
+      check(state.nav===nav&&state.nav_request===request&&request.current?.()!==false,'NAVIGATION_SESSION_CHANGED',409);
+      const displayed=await this.ports.send(principal,'glasses',this.routeBody(nav,show),()=>state.nav===nav&&state.nav_request===request);
+      if(afterGlasses)await afterGlasses();
+      if(phone_status==='requested'&&waiter){
+        if(!waiter.settled())waiter.startTimer(this.ports.phone_ack_timeout_ms??3000);
+        if(await waiter.promise)phone_status='started';
+      }
+      return {nav_id:nav.nav_id,revision:nav.revision,destination:nav.destination.name,mode:nav.mode,distance_m:nav.total_m,eta_s:nav.total_s,
+        phone_status,glasses_status:displayed===false?'not_connected':'route_sent'};
+    } finally {waiter?.finish(false);}
   }
   controlNavigation(principal:string,action:'stop'|'switch') {return this.navigate(principal,{action});}
   private async switchNavigation(principal:string,current?:()=>boolean) {
@@ -271,42 +295,70 @@ export class Movement {
     const nav:NonNullable<Moving['nav']>={...previous,...previous.alternative,
       alternative:{total_m:previous.total_m,total_s:previous.total_s,steps:previous.steps},
       selected:previous.selected===1?0:1,revision:previous.revision+1,prompts:new Set<string>()};
-    delete nav.progress;delete nav.location_at;delete nav.off_fixes;
+    delete nav.progress;delete nav.location_at;delete nav.off_fixes;delete nav.phone_confirmed;delete nav.off_route_completed_at;
     const request={nav_id:nav.nav_id,...(current?{current}:{})};state.nav_request=request;state.nav=nav;
     if(state.control?.operation==='nav_control')delete state.control;
     if(state.frame?.nav_id===nav.nav_id)delete state.frame.nav;
-    const result=await this.deliverNavigation(principal,nav,request,true);
-    if(state.nav===nav&&state.nav_request===request&&state.fix)await this.location(principal,state.fix,true);
+    const result=await this.deliverNavigation(principal,nav,request,true,true,async()=>{
+      if(state.nav===nav&&state.nav_request===request&&state.fix)await this.location(principal,state.fix,true);
+    });
     return {status:'switched',...result};
   }
 
   async navState(principal:string,body:Extract<MoveInput,{operation:'nav_state'}>,onDurable?:()=>Promise<void>) {
-    const applyNavigation=async()=>{
-      const state=this.current(principal),nav=state.nav;
-      if(body.state!=='off_route'){
-        if(nav?.nav_id===body.nav_id)delete state.nav;if(state.frame?.nav_id===body.nav_id)delete state.frame.nav;
-        if(state.nav_request?.nav_id===body.nav_id)delete state.nav_request;return;
+    const state=this.current(principal),nav=state.nav;
+    if(body.state==='started'){
+      if(nav?.nav_id===body.nav_id&&(body.revision===undefined||body.revision===nav.revision)){
+        nav.phone_confirmed=true;
+        if(state.nav_ack?.nav_id===nav.nav_id&&state.nav_ack.revision===nav.revision)state.nav_ack.finish(true);
       }
-      if(nav?.nav_id!==body.nav_id)return;
-      if(state.nav_request?.nav_id!==body.nav_id)return;
-      check(this.ports.navigation,'NAVIGATION_NOT_CONFIGURED',503);
-      if(nav.off_route_at!==undefined&&Date.parse(body.at)<=Date.parse(nav.off_route_at))return;nav.off_route_at=body.at;
-      const request:NonNullable<Moving['nav_request']>={nav_id:nav.nav_id,off_route_revision:nav.revision};state.nav_request=request;
+      await onDurable?.();
+      return;
+    }
+    let offRoute:{nav:NonNullable<Moving['nav']>;request:NonNullable<Moving['nav_request']>} | undefined;
+    if(body.state==='off_route'&&nav?.nav_id===body.nav_id&&state.nav_request?.nav_id===body.nav_id){
+      const replayed=nav.off_route_at!==undefined&&Date.parse(body.at)<=Date.parse(nav.off_route_at);
+      if(!replayed){
+        const now=this.ports.now?.()??Date.now();
+        if(state.nav_request.off_route_revision!==undefined||
+          nav.off_route_completed_at!==undefined&&now-nav.off_route_completed_at<12000){
+          await onDurable?.();return;
+        }
+        check(this.ports.navigation,'NAVIGATION_NOT_CONFIGURED',503);
+        nav.off_route_at=body.at;
+        const request:NonNullable<Moving['nav_request']>={nav_id:nav.nav_id,off_route_revision:nav.revision};
+        state.nav_request=request;offRoute={nav,request};
+      }
+    }
+    const applyNavigation=async()=>{
+      if(body.state!=='off_route'){
+        if(state.nav_ack?.nav_id===body.nav_id)state.nav_ack.finish(false);
+        const cleared=state.nav?.nav_id===body.nav_id||state.frame?.nav_id===body.nav_id||state.nav_request?.nav_id===body.nav_id;
+        if(state.nav?.nav_id===body.nav_id)delete state.nav;if(state.frame?.nav_id===body.nav_id)delete state.frame.nav;
+        if(state.nav_request?.nav_id===body.nav_id)delete state.nav_request;
+        if(cleared||!state.nav)await this.showMovement(principal);
+        return;
+      }
+      if(!offRoute)return;
+      const {nav:originNav,request}=offRoute;
       const work=[this.ports.say(principal,'走过了，正在重新规划','nav_prompt',body.at),
         Promise.resolve(body.position??this.ports.position(principal)).then(async origin=>{
-          check(state.nav===nav&&state.nav_request===request,'NAVIGATION_SESSION_CHANGED',409);
-          await this.plan(principal,origin,nav.destination,nav.mode,request,nav);
+          check(state.nav===originNav&&state.nav_request===request,'NAVIGATION_SESSION_CHANGED',409);
+          await this.plan(principal,origin,originNav.destination,originNav.mode,request,originNav);
+          if(state.nav&&state.nav.nav_id===originNav.nav_id&&state.nav_request===request)state.nav.off_route_completed_at=this.ports.now?.()??Date.now();
         }).finally(()=>{delete request.off_route_revision;})];
       const failed=(await Promise.allSettled(work)).filter((r):r is PromiseRejectedResult=>r.status==='rejected');
       if(failed.length===1)throw failed[0]!.reason;if(failed.length)throw new AggregateError(failed.map(r=>r.reason),'MOVEMENT_DELIVERY_FAILED');
     };
-    const effects=[this.ports.event(principal,`nav:${body.nav_id}:${body.state}:${body.at}`,body.at,{kind:`nav_${body.state}`,...body},onDurable),applyNavigation()];
+    const navWork=applyNavigation();
+    const effects=[this.ports.event(principal,`nav:${body.nav_id}:${body.state}:${body.at}`,body.at,{kind:`nav_${body.state}`,...body},onDurable),navWork];
     const failed=(await Promise.allSettled(effects)).filter((r):r is PromiseRejectedResult=>r.status==='rejected');
     if(failed.length===1)throw failed[0]!.reason;if(failed.length)throw new AggregateError(failed.map(r=>r.reason),'MOVEMENT_DELIVERY_FAILED');
   }
 
   async stopNavigation(principal:string) {
     const state=this.current(principal),nav=state.nav;
+    state.nav_ack?.finish(false);
     if(state.control?.operation==='ride_control'&&state.ride?.state!=='started')state.ride_mode=false;
     delete state.control;delete state.nav_request;
     const nav_id=nav?.nav_id??state.frame?.nav_id;if(!nav_id){await this.showMovement(principal);return {status:'stopped'};}

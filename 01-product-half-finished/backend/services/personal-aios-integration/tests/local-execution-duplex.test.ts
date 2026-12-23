@@ -15,15 +15,16 @@ const command = (source: string, root: string, overrides: Partial<LocalMediaComm
 async function fixture(t: test.TestContext, vad = 1) {
     const root = await fs.mkdtemp(join(tmpdir(), 'duplex-'));
     const owner = await LocalMediaExecution.create({runtime:root,slots:1,vad_slots:vad});
-    t.after(async()=>{await owner.close();await fs.rm(root,{recursive:true,force:true});});
-    return {root,owner};
+    const cleanups: (() => unknown)[] = [() => owner.close()];
+    t.after(async()=>{for(const fn of cleanups.reverse())await fn();await fs.rm(root,{recursive:true,force:true});});
+    return {root,owner,cleanup:(fn: () => unknown)=>{cleanups.push(fn);}};
 }
 const echo = "process.stdin.on('data',b=>process.stdout.write(b));";
 
 test('VAD topology is immutable and separately budgeted across instances',async t=>{
-    const {root,owner}=await fixture(t);
+    const {root,owner,cleanup}=await fixture(t);
     const second=await LocalMediaExecution.create({runtime:root,slots:1,vad_slots:1});
-    t.after(()=>second.close());
+    cleanup(()=>second.close());
     await assert.rejects(LocalMediaExecution.create({runtime:root,slots:1}),/CONFIG_CONFLICT/);
     await assert.rejects(LocalMediaExecution.create({runtime:root,slots:16,vad_slots:1}),/LOCAL_MEDIA_CONFIG/);
     const vad=await owner.reserve('vad',signal(),3000);

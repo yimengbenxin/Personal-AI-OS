@@ -88,7 +88,6 @@ services:
     profiles: [production]
     image: ${PAIOS_GATEWAY_IMAGE:?}
     user: "10002:10002"
-    init: false
     network_mode: service:front
     read_only: true
     cap_drop: [ALL]
@@ -212,6 +211,7 @@ services:
       # accumulated arenas can drive the gateway to its limit. Two arenas bound it.
       MALLOC_ARENA_MAX: "2"
       PAIOS_OWNER_CONFIRMATION: auto # Set to ask to restore confirmation for new requests.
+      PAIOS_MODEL_PRIVATE_HOSTS: paios-egress
     # 2304m: two calls, camera and archive can exceed 1728m. 3 CPUs: at 2.0 a video call alone
     # was CFS-throttled several times a second on an otherwise idle 4-vCPU host, stalling every thread, the call's
     # paced audio included, for tens of ms.
@@ -280,6 +280,9 @@ services:
       - core-profile:/opt/data/memories:ro
       - model-settings-projections:/etc/paios/model-settings:ro
       - ${PAIOS_RELEASE_SPOOL_DIR:-/srv/paios/release-spool}:/srv/release-spool
+      # Only public forced-command bindings cross this volume. The three private
+      # identities stay in hermes-home. Package checks run under the sandbox
+      # binding so they cannot inherit an owner job's file mounts.
       - workshop-access:/run/workshop-access
       - errands:/var/lib/paios/state/errands
       - ./.build/production.json:/etc/paios/cloud.json:ro

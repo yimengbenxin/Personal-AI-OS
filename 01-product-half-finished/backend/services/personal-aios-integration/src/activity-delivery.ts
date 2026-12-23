@@ -12,6 +12,7 @@ type Publisher=ReturnType<typeof coalescedPublication>;
 export class ActivityDelivery {
   private readonly watchers=new Set<{principal:string;pending:Map<string,ActivityUpdate>;publisher:Publisher}>();
   private readonly ledgerWatchers=new Set<{principal:string;publisher:Publisher}>();
+  private readonly inflight=new Set<Promise<void>>();
   private readonly history:ActivityHistory;
   private readonly load:()=>Promise<void>;
   private readonly admission:Pick<RunAdmission,'readOnly'|'readTerminal'>;
@@ -52,9 +53,16 @@ export class ActivityDelivery {
     }
   }
 
+  private track(work:()=>Promise<void>):Promise<void> {
+    const pending=work();this.inflight.add(pending);
+    const clear=()=>{this.inflight.delete(pending);};
+    pending.then(clear,clear);
+    return pending;
+  }
+
   async watch(principal:string,deliver:Deliver,onError:(error:unknown)=>void,ready?:Ready):Promise<()=>void> {
     const pending=new Map<string,ActivityUpdate>();let initial=true;
-    const publisher=coalescedPublication(async signal=>{
+    const publisher=coalescedPublication(signal=>this.track(async()=>{
       try {
         if(initial){await this.replay(principal,async packet=>{
           if((pending.get(packet.card.id)?.card.revision??0)<packet.card.revision)pending.set(packet.card.id,packet);
@@ -64,26 +72,27 @@ export class ActivityDelivery {
           signal.throwIfAborted();await deliver(packet);if(pending.get(key)===packet)pending.delete(key);
         }
       }
-    },onError,undefined,ready);
+    }),onError,undefined,ready);
     const watcher={principal,pending,publisher};this.watchers.add(watcher);publisher.push();
     return ()=>{publisher.stop();this.watchers.delete(watcher);};
   }
 
   async watchLedger(principal:string,deliver:Deliver,onError:(error:unknown)=>void,ready?:Ready,afterSeq=0):Promise<()=>void> {
     check(Number.isSafeInteger(afterSeq)&&afterSeq>=0,'ACTIVITY_JOURNAL_CURSOR_INVALID');let cursor=afterSeq;
-    const publisher=coalescedPublication(async signal=>{
+    const publisher=coalescedPublication(signal=>this.track(async()=>{
       await this.load();
       for(;;){const page=await this.history.page(principal,cursor);
         for(const update of page.updates){signal.throwIfAborted();await deliver(update.packet);cursor=update.seq;}
         cursor=Math.max(cursor,page.cursor);if(!page.more)break;
       }
-    },onError,undefined,ready);
+    }),onError,undefined,ready);
     const watcher={principal,publisher};this.ledgerWatchers.add(watcher);publisher.push();
     return ()=>{publisher.stop();this.ledgerWatchers.delete(watcher);};
   }
 
-  stop():void {
+  async stop():Promise<void> {
     for(const watcher of this.watchers)watcher.publisher.stop();this.watchers.clear();
     for(const watcher of this.ledgerWatchers)watcher.publisher.stop();this.ledgerWatchers.clear();
+    while(this.inflight.size)await Promise.allSettled([...this.inflight]);
   }
 }

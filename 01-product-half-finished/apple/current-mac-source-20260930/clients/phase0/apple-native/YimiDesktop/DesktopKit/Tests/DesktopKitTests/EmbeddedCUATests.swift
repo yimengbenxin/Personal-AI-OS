@@ -10,13 +10,22 @@ final class EmbeddedCUATests: XCTestCase {
         let directory = root.appendingPathComponent("owner-ssh")
         let marker = root.appendingPathComponent("arguments")
         try makeExecutable(bundle.appendingPathComponent("Contents/Helpers/CuaDriver.app/Contents/MacOS/cua-driver"),
-            "#!/bin/sh\nprintf '%s\\n' \"$$\" \"$CUA_DRIVER_EMBEDDED\" \"$@\" > '\(marker.path)'\nexec /bin/cat\n")
+            """
+            #!/usr/bin/python3
+            import os, sys, socket
+            with open('\(marker.path)', 'w') as file:
+                print(os.getpid(), os.environ['CUA_DRIVER_EMBEDDED'], *sys.argv[1:], sep='\\n', file=file)
+            sock = socket.socket(socket.AF_UNIX)
+            sock.bind(sys.argv[sys.argv.index('--socket')+1])
+            sock.listen()
+            sys.stdin.read()
+            """)
         try makeExecutable(bundle.appendingPathComponent("Contents/Resources/opengcua/python/bin/python3.12"),
             "#!/bin/sh\nprintf '%s\\n' \"$@\"\n")
         let host = EmbeddedCUA(directory: directory, bundle: bundle)
         defer { try? host.stop() }
         try host.start()
-        let first = try waitForMarker(marker)
+        let first = try String(contentsOf: marker, encoding: .utf8).split(separator: "\n").map(String.init)
         let pid = try XCTUnwrap(Int32(first[0]))
         XCTAssertEqual(first[1], "1")
         XCTAssertEqual(Array(first[2...5]), ["serve", "--embedded", "--socket", first[5]])
@@ -37,14 +46,17 @@ final class EmbeddedCUATests: XCTestCase {
         XCTAssertTrue(arguments.hasSuffix("a batch's path.py\n"))
         let evidence = directory.appendingPathComponent("opengcua-output/result.txt")
         try Data("unknown result; inspect before retry".utf8).write(to: evidence)
+        XCTAssertEqual(try host.acquire(owner: "sky"), first[5])
         try host.stop()
+        XCTAssertEqual(kill(pid, 0), 0)
+        try host.release(owner: "sky")
         XCTAssertEqual(kill(pid, 0), -1)
         XCTAssertFalse(FileManager.default.fileExists(atPath: launcher.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: socketRoot.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: evidence.path))
         try FileManager.default.removeItem(at: marker)
         try host.start()
-        let second = try waitForMarker(marker)
+        let second = try String(contentsOf: marker, encoding: .utf8).split(separator: "\n").map(String.init)
         XCTAssertNotEqual(first[5], second[5], "Resume must not reconnect an old unknown action")
         try host.stop(); try host.stop()
     }
@@ -63,21 +75,6 @@ final class EmbeddedCUATests: XCTestCase {
         try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data(source.utf8).write(to: path)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path.path)
-    }
-
-    private func waitForMarker(_ path: URL) throws -> [String] {
-        let ready = expectation(description: "Synthetic child starts without a GUI or permissions")
-        DispatchQueue.global().async {
-            let deadline = Date().addingTimeInterval(3)
-            while Date() < deadline {
-                if let value = try? String(contentsOf: path, encoding: .utf8), value.split(separator: "\n").count == 7 {
-                    ready.fulfill(); return
-                }
-                Thread.sleep(forTimeInterval: 0.01)
-            }
-        }
-        wait(for: [ready], timeout: 4)
-        return try String(contentsOf: path, encoding: .utf8).split(separator: "\n").map(String.init)
     }
 
     private func permissions(_ path: URL) throws -> Int {

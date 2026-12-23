@@ -531,7 +531,8 @@ def test_build_preflight_refusal_and_remote_context_preserve_the_admitted_source
         def __enter__(self): return self
         def __exit__(self, *args): return False
         def read(self, limit): return b'{"allowed":false,"status":"paused","settings_entry":"models"}'
-    def request_admission(request):
+    def request_admission(request, timeout=None):
+        assert timeout == 15.0
         assert request.full_url == 'http://127.0.0.1:1/internal/model-settings/admission'
         assert json.loads(request.data) == {'run_id': 'native-run', 'session_id': 'admitted-session',
             'environment': 'staging', 'profile': 'owner', 'role': 'delegation'}
@@ -571,7 +572,8 @@ def test_auxiliary_rpc_binds_existing_execution_and_journals_before_http_failure
     monkeypatch.setattr(usage, '_projection', lambda: {'environment_id': 'staging', 'profile': 'owner',
         'revision': 4, 'group': 'brain', 'config': {'providers': {'fake-primary': {'api': 'https://primary.invalid/v1'}}}})
     failures = []
-    def down(request):
+    def down(request, timeout=None):
+        assert timeout == 15.0
         failures.append(request)
         raise URLError('offline fixture')
     monkeypatch.setattr(usage, 'urlopen', down)
@@ -640,7 +642,8 @@ def test_nonrun_source_started_is_durable_before_wire_and_completion_reuses_uuid
     monkeypatch.setenv('PAIOS_MODEL_SETTINGS_SERVICE_URL', 'http://integration.invalid')
     wire = []
     reject = False
-    def receive(request):
+    def receive(request, timeout=None):
+        assert timeout == 15.0
         fact = json.loads(request.data)
         if reject:
             raise reject if isinstance(reject, Exception) else URLError('fixture-start-unavailable')
@@ -710,7 +713,8 @@ def test_paid_cron_keeps_creator_execution_and_refuses_unknown_or_paused_source(
         def __enter__(self): return self
         def __exit__(self, *args): return False
         def read(self, limit): return b'{"allowed":false,"status":"paused","settings_entry":"models"}'
-    def request_admission(request):
+    def request_admission(request, timeout=None):
+        assert timeout == 15.0
         body = json.loads(request.data)
         assert request.full_url == 'http://127.0.0.1:1/internal/model-settings/admission'
         assert body == {'run_id': source['run_id'], 'session_id': source['session_id'],
@@ -1106,3 +1110,107 @@ def test_native_named_auxiliary_identity_is_bound_before_dispatch_for_preflight(
         'provider': 'named-compression', 'role_id': 'auxiliary.compression'})
     with auxiliary_client._relay_aux_call_scope((), {'task': 'compression'}):
         assert usage._context()['_provider'] == 'named-compression'
+
+
+@pytest.mark.asyncio
+async def test_async_nonstreaming_and_vision_offload_publish_and_journal_from_event_loop(tmp_path, monkeypatch):
+    import base64
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from agent.model_usage import journal_context
+    from gateway.platforms.api_server_runs import _model_usage_journal
+    import model_vision
+
+    token = tmp_path / 'service.key'
+    token.write_text('fixture-token')
+    monkeypatch.setenv('PAIOS_MODEL_SETTINGS_TOKEN_FILE', str(token))
+    monkeypatch.setenv('PAIOS_MODEL_SETTINGS_SERVICE_URL', 'http://127.0.0.1:1')
+    monkeypatch.setenv('PAIOS_MODEL_SETTINGS_JOURNAL_URL', 'http://127.0.0.1:2')
+    monkeypatch.setenv('PAIOS_MODEL_SETTINGS_PROJECTION', 'enabled')
+
+    admission_spec = importlib.util.spec_from_file_location(
+        'model_task_admission_timeout', ROOT / 'integrations/hermes/personal_aios/model_task_admission.py')
+    admission = importlib.util.module_from_spec(admission_spec)
+    admission_spec.loader.exec_module(admission)
+    journal_timeouts = []
+    monkeypatch.setattr(admission, 'urlopen', lambda req, timeout=None: (
+        journal_timeouts.append((req.full_url, timeout)), nullcontext(SimpleNamespace(read=lambda n: b'{}')))[1])
+    admission.journal_remote({'attempt_id': 'remote-1'})
+    assert journal_timeouts == [('http://127.0.0.1:2/api/model-settings/usage', 15.0)]
+
+    projection = {
+        'environment_id': 'staging', 'profile': 'owner', 'revision': 1, 'group': 'brain',
+        'config': {
+            'providers': {'fake-primary': {'api': 'https://primary.invalid/v1'}},
+            'auxiliary': {'vision': {'platform_vision': True}},
+        },
+    }
+    monkeypatch.setattr(usage, '_projection', lambda: projection)
+    monkeypatch.setattr(usage, '_context', lambda: {
+        'run_id': 'run-1', 'session_id': 'sess-1', 'request_id': 'req-1', 'role': 'brain'})
+
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    publish_threads, events = [], []
+    real_spec = importlib.util.spec_from_file_location(
+        'real_usage_offload', ROOT / 'integrations/hermes/personal_aios/model_usage.py')
+    real_usage = importlib.util.module_from_spec(real_spec)
+    real_spec.loader.exec_module(real_usage)
+    monkeypatch.setattr(real_usage, '_projection', lambda: projection)
+    monkeypatch.setattr(real_usage, '_context', lambda: {
+        'run_id': 'run-1', 'session_id': 'sess-1', 'request_id': 'req-1', 'role': 'brain'})
+
+    def record_urlopen(req, timeout=None):
+        assert timeout == 15.0
+        publish_threads.append(threading.get_ident())
+        return nullcontext(SimpleNamespace(read=lambda n: b'{}'))
+
+    monkeypatch.setattr(real_usage, 'urlopen', record_urlopen)
+    run_obj = SimpleNamespace(run_id='run-1', put_event=events.append)
+    journal_token = journal_context.set(_model_usage_journal(SimpleNamespace(), run_obj, loop))
+    try:
+        async with real_usage.instrument(httpx.AsyncClient(transport=httpx.MockTransport(
+                lambda req: httpx.Response(200, json={'usage': {'prompt_tokens': 3, 'completion_tokens': 1}})))) as client:
+            resp = await client.post('https://primary.invalid/v1/chat/completions', json={'model': 'm'})
+            assert resp.status_code == 200
+
+        monkeypatch.setattr(real_usage, '_context', lambda: {
+            'run_id': 'run-1', 'session_id': 'sess-1', 'request_id': 'req-2', 'role': 'auxiliary.vision'})
+        meta = base64.urlsafe_b64encode(json.dumps({
+            'failed': [{'attempt_id': 'failed-v1', 'status': 'failed'}],
+            'selected': {'attempt_id': 'sel-v1', 'provider_id': 'fake-primary', 'model_id': 'v-model',
+                         'cost': {'kind': 'unknown', 'amount': None, 'currency': 'CNY'}},
+        }).encode()).decode().rstrip('=')
+
+        real_async_client = httpx.AsyncClient
+        def vision_gateway_reply(req):
+            body = json.loads(req.content)
+            if body['input'].get('stream'):
+                payload = b'data: {"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2}}\n\ndata: [DONE]\n\n'
+                return httpx.Response(200, stream=httpx.ByteStream(payload),
+                                      headers={'content-type': 'text/event-stream', 'x-paios-vision-attempts': meta})
+            return httpx.Response(200, json={'usage': {'prompt_tokens': 4, 'completion_tokens': 2}},
+                                  headers={'x-paios-vision-attempts': meta})
+
+        monkeypatch.setattr(sys.modules['personal_aios.model_vision'] if 'personal_aios.model_vision' in sys.modules else model_vision,
+                            'usage', real_usage)
+        base_client = real_async_client(transport=httpx.MockTransport(lambda req: pytest.fail('must route via vision gateway')))
+        try:
+            model_vision.instrument(base_client, projection)
+            monkeypatch.setattr(model_vision.httpx, 'AsyncClient',
+                                lambda **kw: real_async_client(transport=httpx.MockTransport(vision_gateway_reply)))
+            r_nonstream = await base_client.post('https://primary.invalid/v1/chat/completions', json={'model': 'v'})
+            assert r_nonstream.status_code == 200
+            async with base_client.stream('POST', 'https://primary.invalid/v1/chat/completions', json={'model': 'v', 'stream': True}) as r_stream:
+                chunks = [chunk async for chunk in r_stream.aiter_bytes()]
+                assert b'[DONE]' in b''.join(chunks)
+        finally:
+            await real_async_client.aclose(base_client)
+    finally:
+        journal_context.reset(journal_token)
+
+    assert len(publish_threads) == 3 and all(tid != loop_thread for tid in publish_threads)
+    journaled = [json.loads(ev['text']) for ev in events]
+    assert any(item['attempt_id'] == 'failed-v1' for item in journaled)
+    streamed = [item for item in journaled if item['attempt_id'] == 'sel-v1' and 'first_chunk_ms' in item]
+    assert len(streamed) == 1 and isinstance(streamed[0]['first_chunk_ms'], int)

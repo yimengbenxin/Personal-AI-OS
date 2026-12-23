@@ -25,12 +25,12 @@ function project(point:Point,line:Point[]) {
 }
 
 /** Project a WGS84 fix onto the existing route without owning navigation state. */
-export function projectNavigation(plan:NavPlan&{nav_id:string;revision:number},point:Point,previousStepIndex=plan.steps[0]!.index):
+export function projectNavigation(plan:NavPlan&{nav_id:string;revision:number},point:Point,previousStepIndex=plan.steps[0]!.index,allowStepAdvance=true):
   {progress:NavProgress;distance_from_route_m:number;arrived:boolean} {
   const projections=plan.steps.map(step=>project(point,step.polyline));
   const distance_from_route_m=Math.min(...projections.map(value=>value.distance));
   let step=plan.steps.findIndex(value=>value.index===previousStepIndex);
-  if(distance_from_route_m<=40){
+  if(allowStepAdvance&&distance_from_route_m<=40){
     for(let next=step+1;next<plan.steps.length;next++)if(projections[next]!.distance<=40&&
       (projections[next]!.distance<projections[step]!.distance||next===step+1&&projections[step]!.fraction>=0.999))step=next;
   }
@@ -47,5 +47,5 @@ export function projectNavigation(plan:NavPlan&{nav_id:string;revision:number},p
     distance_to_maneuver_m,...(current.road?{road:current.road}:{}),remaining_m:length>0?plan.total_m*unscaledDistance/length:0,
     remaining_s:duration>0?plan.total_s*unscaledDuration/duration:0,
     route_segment_index:Math.max(0,Math.min(points-2,offset+projection.segment)),segment_fraction:projection.segmentFraction},
-    distance_from_route_m,arrived:distance(point,plan.destination)<=25};
+    distance_from_route_m,arrived:allowStepAdvance&&distance(point,plan.destination)<=25};
 }

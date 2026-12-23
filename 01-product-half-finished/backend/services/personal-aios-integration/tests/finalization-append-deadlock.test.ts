@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {TEST_HANG_TIMEOUT_MS} from './support/harness.ts';
 import {spawn} from 'node:child_process';
 import {promises as fs} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -107,18 +108,18 @@ async function scenario(){
 }
 
 if(process.env.PAIOS_FINALIZE_APPEND_ROOT)await scenario();
-else test('session finalization does not invert the capture fence and stream journal order',{timeout:60000},async()=>{
+else test('session finalization does not invert the capture fence and stream journal order',{timeout:2*TEST_HANG_TIMEOUT_MS},async()=>{
   const root=await fs.mkdtemp(join(tmpdir(),'paios-finalize-append-'));
   const child=spawn(process.execPath,[fileURLToPath(import.meta.url)],{
     env:{...process.env,PAIOS_FINALIZE_APPEND_ROOT:root},stdio:['ignore','pipe','pipe']});
   let output='',timedOut=false;
   child.stdout.on('data',bytes=>output+=String(bytes));child.stderr.on('data',bytes=>output+=String(bytes));
-  const timer=setTimeout(()=>{timedOut=true;child.kill('SIGKILL');},8000);
+  const timer=setTimeout(()=>{timedOut=true;child.kill('SIGKILL');},TEST_HANG_TIMEOUT_MS);
   try{
     const result=await new Promise<{code:number|null;signal:NodeJS.Signals|null}>((resolve,reject)=>{
       child.once('error',reject);child.once('close',(code,signal)=>resolve({code,signal}));
     });
-    if(timedOut)throw new Error(`finalize/append child hung and was killed after 8000ms: ${output}`);
+    if(timedOut)throw new Error(`finalize/append child hung and was killed after ${TEST_HANG_TIMEOUT_MS}ms: ${output}`);
     assert.equal(result.code,0,`child exited ${result.code} (${result.signal}): ${output}`);
   }finally{
     clearTimeout(timer);await fs.rm(root,{recursive:true,force:true});

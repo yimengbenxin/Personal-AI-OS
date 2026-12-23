@@ -10,7 +10,7 @@ import { createProductionStructuralEquality } from '../../../services/realtime-c
 import type { RealtimeCurrentBindingProjection, CurrentBindingLookup } from '../../../services/realtime-core/src/types.ts';
 import type { LiveKitCloudParticipantPort } from './livekit-cloud-participant.ts';
 
-import type { RealtimeBootstrapConnectedPort, RealtimeBootstrapConnectedInput } from './realtime-public-control-runtime.ts';
+import type { RealtimeBootstrapConnectedPort, RealtimeBootstrapConnectedInput, RealtimeCredentialRefreshedInput } from './realtime-public-control-runtime.ts';
 import { FormalSourceAuthority, FormalTerminalSources, createAppleCyclingTypedSourceResolver } from './personal-aios-formal-source.ts';
 import { createFormalTextIngress, FORMAL_TEXT_INPUT_TOPIC, FORMAL_TEXT_OUTPUT_TOPIC } from './personal-aios-formal-text.ts';
 import {createTimelineWire,createTurnWorkWire} from './personal-aios-terminal-wire.ts';
@@ -18,7 +18,7 @@ import {createAppearanceWire,type AppearancePricing} from './avatar-appearance-w
 import {createAvatarWire} from './personal-aios-avatar-wire.ts';
 import type {AvatarProfileService} from './avatar-profile.ts';
 import {createCallAvatarWire} from './call-avatar-wire.ts';
-import { REALTIME_ASSISTANT_MAX_PACKET_BYTES } from './realtime-public-control-assistant-bridge.ts';
+export const REALTIME_ASSISTANT_MAX_PACKET_BYTES = 12_288;
 import { configureMediaReplay, type MediaProviderPorts, type MediaCompositionSource } from '../../../services/personal-aios-integration/src/media/setup.ts';
 import type { DeviceType } from '../../../services/personal-aios-integration/src/contracts.ts';
 import type { CredentialFencePort } from '../../../services/platform-data/src/realtime-credential-fence-entry.ts';
@@ -26,7 +26,7 @@ import { createSourceMediaPermission } from './source-media-permission.ts';
 import { createSourceMediaAdmission } from './source-media-admission.ts';
 import { createSourceMediaClock, SourceClockUnavailableError, sourceStorageUnavailable, type SourceClockProvider } from './source-media-clock.ts';
 import { createFormalPcmIngress, pcmEventId, type PcmCaptureBudget, type VoiceWindowPurpose } from './personal-aios-formal-pcm.ts';
-import {embedSpeech,CALL_INTERRUPT_MIN_SPEECH_MS,speechQuality,type SpeechEmbeddingCache} from '../../../services/personal-aios-integration/src/voiceprint/contracts.ts';
+import {identifySpeechWithNoiseFallback,CALL_INTERRUPT_MIN_SPEECH_MS,speechQuality,type SpeechEmbeddingCache} from '../../../services/personal-aios-integration/src/voiceprint/contracts.ts';
 import { createVoiceCallSession, type CallStateExtra, type FrontSession } from './voice-call-session.ts';
 import {assertVideoCallConfiguration,loadActionNames,VIDU_COMPONENT_RULES,VIDU_GESTURE_TOOL,type VideoCallConfiguration} from './vidu-call-session.ts';
 import {createViduComponentPlayout} from './vidu-component-playout.ts';
@@ -47,16 +47,18 @@ import {paymentClockMap,paymentCallAudio} from './personal-aios-payment-source.t
 
 /** Identity evidence for an admitted paired-device call source; also used by the isolated call probe. */
 export async function identifyPairedCallSpeech(registry:Pick<VoiceprintRegistry,'owner'|'identify'>|undefined,
-  embed:(samples:Float32Array,signal:AbortSignal)=>Promise<Float32Array>,samples:Float32Array,speech_ms:number,signal:AbortSignal,observed_at=new Date().toISOString(),channel:CallSpeechChannel='call',cache?:SpeechEmbeddingCache,context?:{source:{principal_id:string;device_id:string;device_type:string}|undefined;call_id:string;trust_call:boolean;microphone_id?:string;learning?:false;interrupt?:true}
+  embed:(samples:Float32Array,signal:AbortSignal)=>Promise<Float32Array>,samples:Float32Array,speech_ms:number,signal:AbortSignal,observed_at=new Date().toISOString(),channel:CallSpeechChannel='call',cache?:SpeechEmbeddingCache,context?:{source?:{principal_id:string;device_id:string;device_type:string}|undefined;call_id?:string;trust_call?:boolean;microphone_id?:string;learning?:false;interrupt?:true;embedDenoised?:(samples:Float32Array,signal:AbortSignal)=>Promise<Float32Array|undefined>}
 ):Promise<{verdict:'owner'|'uncertain'|'guest'|'assistant'|'unknown';score?:number;call_only?:true;trust_window?:true;interruptible?:false;embedding?:Float32Array}|undefined> {
   if(speech_ms<CALL_INTERRUPT_MIN_SPEECH_MS)return undefined;
   // Pairing admits the microphone, not its speaker. Without an enrolled voice nothing can be judged, so the speaker
   // is uncertain: the call asks Face ID once and the in-call anchor carries the rest.
   if(!registry)return {verdict:'uncertain'};
   const enrolled=context?.interrupt?undefined:(await registry.owner()).enrolled;
-  const embedding=await embedSpeech({embed:part=>embed(part,signal)},samples,signal,{...(cache?{cache}:{})});
   const captureChannel=context?.source?callSpeechChannel(context.source,channel==='video'):channel;
-  const identity=await registry.identify(embedding,{speech_ms,signal,mode:context?.interrupt?'interrupt':'call',channel:captureChannel,observed_at,...(context?.source?{principal_id:context.source.principal_id,device_id:context.source.device_id,...(context.microphone_id?{microphone_id:context.microphone_id}:{}),...(!context.interrupt?{learning_call_id:context.call_id}:{}),...(context.trust_call&&context.learning!==false?{call_id:context.call_id}:{})}:{}),...(context?.learning===false?{learning:false as const}:{}),quality:speechQuality(samples)});
+  const identifyInput={speech_ms,signal,mode:(context?.interrupt?'interrupt':'call') as 'interrupt'|'call',channel:captureChannel,observed_at,...(context?.source?{principal_id:context.source.principal_id,device_id:context.source.device_id,...(context.microphone_id?{microphone_id:context.microphone_id}:{}),...(!context.interrupt&&context.call_id!==undefined?{learning_call_id:context.call_id}:{}),...(context.trust_call&&context.learning!==false&&context.call_id!==undefined?{call_id:context.call_id}:{})}:{}),...(context?.learning===false?{learning:false as const}:{}),quality:speechQuality(samples)};
+  const {identity,embedding}=await identifySpeechWithNoiseFallback(registry,
+    {embed:part=>embed(part,signal),...(context?.embedDenoised?{embedDenoised:part=>context.embedDenoised!(part,signal)}:{})},
+    samples,identifyInput,{...(cache?{cache}:{})});
   if(identity.kind==='assistant')return {verdict:'assistant',score:identity.score,embedding};
   if(identity.kind==='owner')return {verdict:identity.band==='verified'?'owner':'uncertain',score:identity.score,embedding,...(identity.call_only?{call_only:true}:{}),...(identity.trust_window?{trust_window:true}:{})};
   if(enrolled===false)return {verdict:'uncertain',embedding};
@@ -75,9 +77,9 @@ export interface FormalPcmResources {
   cameraStreamFactory?:Parameters<typeof createCallCamera>[0]['streamFactory'];
   cameraEncoderFactory?:Parameters<typeof createCallCamera>[0]['encoderFactory'];
 }
-export function createComponentVoiceFrontend(createFront:(callbacks:never)=>FrontSession,
+export function createComponentVoiceFrontend<T extends FrontSession>(createFront:(callbacks:never)=>T,
   callbacks:Parameters<Parameters<typeof createVoiceCallSession>[0]['createFront']>[0],
-  component:{enabled:boolean;avatar:()=>boolean;action:(args:unknown)=>unknown;actions?:readonly string[]|(()=>readonly string[])}):FrontSession {
+  component:{enabled:boolean;avatar:()=>boolean;action:(args:unknown)=>unknown;actions?:readonly string[]|(()=>readonly string[])}):T&FrontSession {
   let conversationMode=callbacks.conversation_mode;
   const actionNames=()=>(typeof component.actions==='function'?component.actions():(component.actions??[])).map(name=>name.trim()).filter(Boolean);
   const actionHint=(names:readonly string[])=>names.length?`当前动作库可用动作：${names.join('、')}。`:'';
@@ -91,7 +93,7 @@ export function createComponentVoiceFrontend(createFront:(callbacks:never)=>Fron
   const gestureTool=()=>{const hint=actionHint(actionNames());return hint?{...VIDU_GESTURE_TOOL,description:`${VIDU_GESTURE_TOOL.description} ${hint}`}:VIDU_GESTURE_TOOL;};
   const combined=()=>conversationMode==='thinking'?[]:[...tools,...(component.enabled&&component.avatar()?[gestureTool()]:[])];
   const session=createFront({...callbacks,instructions:instructions(callbacks.instructions),
-    instructionsFor:(vision:boolean)=>instructions(callbacks.instructionsFor?.(vision)??callbacks.instructions),tools:combined(),
+    instructionsFor:(vision:boolean,duplex?:boolean)=>instructions(callbacks.instructionsFor?.(vision,duplex)??callbacks.instructions),tools:combined(),
     onTool:(name:string,args:unknown)=>name==='avatar_gesture'?component.action(args):callbacks.onTool?.(name,args)} as never);
   if(!component.enabled)return session;
   return Object.create(session,{setInstructions:{enumerable:true,get:()=>{
@@ -105,6 +107,7 @@ export function createComponentVoiceFrontend(createFront:(callbacks:never)=>Fron
 }
 
 interface SharedTerminalSource {
+  skyHarnessCallPort?:ReturnType<typeof createVoiceCallSession>['skyHarnessCallPort'];
   authority: FormalSourceAuthority;
   pcm: () => ReturnType<typeof createFormalPcmIngress>|undefined;
   clock: ReturnType<typeof createSourceMediaClock>|undefined;
@@ -197,13 +200,6 @@ export async function createPersistentPublicExecutionHost(options: Omit<Persiste
       ...(centralResources.l3?{l3:centralResources.l3}:{}),...(centralResources.voiceprint?{voiceprint:centralResources.voiceprint}:{}),
       ...(centralResources.http.model_route?{model_route:centralResources.http.model_route}:{})});
     {
-      errands = options.errandSpool ? createErrandSpool(options.errandSpool, options.onError,{...(centralResources.storage instanceof PosixStorage?{originStorage:centralResources.storage}:{}),...(notify?{notify}:{}),
-        deliver:result=>assembly?.runtime.deliverErrand(result,options.onError)??Promise.resolve(false),
-        failed:(result,code,at,cause)=>assembly?.runtime.errandDeliveryFailed(result,code,at,cause)??Promise.resolve(false),
-        progress:(principal,running,observations)=>assembly?.runtime.errandProgress(principal,running,options.onError,observations)??Promise.resolve()}) : undefined;
-      await errands?.start();
-    }
-    {
       const resourceSnapshot=centralResources.http.resource_snapshot;
       Object.assign(centralResources.http,{...(self?{self}:{}),resource_snapshot:()=>{
         const video=callVideoResourcesSnapshot();return {...resourceSnapshot?.(),
@@ -234,6 +230,10 @@ export async function createPersistentPublicExecutionHost(options: Omit<Persiste
         return {session:binding.continuityId,clock_maps:maps};
       }}:{})});
     const central = assembly;
+    errands = options.errandSpool ? createErrandSpool(options.errandSpool, options.onError,{work:await central.runtime.workRecords(),...(notify?{notify}:{}),
+      deliver:result=>central.runtime.deliverErrand(result,options.onError),
+      failed:(result,code,at,cause)=>central.runtime.errandDeliveryFailed(result,code,at,cause),
+      progress:(principal,running,observations)=>central.runtime.errandProgress(principal,running,options.onError,observations)}) : undefined;
     if(errands)central.runtime.setErrandRefresh(errands.refresh);
     central.runtime.setWatchdogPhoneSource(async signal=>{
       if(![...central.runtime.capabilityGateway.tools.values()].some(tool=>tool.package==='phone'))return;
@@ -241,7 +241,11 @@ export async function createPersistentPublicExecutionHost(options: Omit<Persiste
     });
     if(options.ownerMac)centralResources.http.ownerMac=options.ownerMac.resolve;
     if(options.central.timeline)await central.runtime.configureTimeline(options.central.timeline);
-    desktopRelay=(desktop===undefined?undefined:await (await import('./desktop-relay.ts')).createDesktopRelay({config:desktop,analyzeVision:centralResources.native.analyzeVision.bind(centralResources.native),runtime:central.runtime,sources,pool:options.desktopPool!,http:centralResources.http,onError:options.onError,capabilityCatalog:central.runtime.capabilityGateway.tools}));
+    await errands?.start();
+    desktopRelay=(desktop===undefined?undefined:await (await import('./desktop-relay.ts')).createDesktopRelay({config:desktop,
+      onSkyHarnessPeerGone:(principal,device,code)=>{void centralResources.sky_harness?.onDesktopDisconnected(principal,device,code).catch(options.onError);},
+      analyzeVision:centralResources.model_settings?.tasks?.analyzeVision??centralResources.native.analyzeVision.bind(centralResources.native),
+      runtime:central.runtime,sources,pool:options.desktopPool!,http:centralResources.http,onError:options.onError,capabilityCatalog:central.runtime.capabilityGateway.tools}));
     if(desktopRelay)central.runtime.attachMeetingRelay(desktopRelay.invokePresentation,desktopRelay.discoverPresentation);
     return {assembly,sources,terminals,admissions,media,errands,...(assistantVoice?{assistantVoice}:{}),...(desktopRelay?{desktop:desktopRelay}:{}),
       closeResources:async()=>{await Promise.all([errands?.close(),assistantVoice?.close()]);}};
@@ -326,8 +330,8 @@ export async function createPersistentPublicExecutionOwner(options: PersistentPu
     const central=assembly;
     if(desktopRelay&&terminalAuthority)await desktopRelay.changed(terminalAuthority.userId);
     // One live call at a time, fed by the one PCM reader; its sinks are the current data-channel connection.
-    const front = centralResources.voice as {createFront?: (callbacks: never) => FrontSession; frontVision?: boolean; frontExpressive?: boolean; ambientSilenceMs?: number; frontGreeting?: {enabled?: boolean; text?: string};thinkingMode?:import('../../../services/personal-aios-integration/src/voice/contracts.ts').ThinkingModeConfiguration;frontTurns?:CallTurnResources;classifyCall?:HermesClient['classifyCall']} | undefined;
-    const createFront = front?.createFront, vision = front?.frontVision !== false, expressive = front?.frontExpressive !== false;
+    const front = centralResources.voice as {createFront?: (callbacks: never) => FrontSession; resolveCallFront?:()=>import('../../../services/personal-aios-integration/src/voice/model-selection.ts').CallFrontSelection; frontVision?: boolean; frontExpressive?: boolean; ambientSilenceMs?: number; frontGreeting?: {enabled?: boolean; text?: string};thinkingMode?:import('../../../services/personal-aios-integration/src/voice/contracts.ts').ThinkingModeConfiguration;frontTurns?:CallTurnResources;classifyCall?:HermesClient['classifyCall']} | undefined;
+    const createFront = front?.createFront, vision = ()=>front?.frontVision !== false, expressive = front?.frontExpressive !== false;
     const sinks = new Set<CallSink>();
     let componentOutput:ReturnType<typeof createViduComponentPlayout>|undefined,avatarMode=false,avatarFailure:string|undefined,avatarActions:readonly string[]=[];
     const component=options.videoCall!==undefined;
@@ -487,8 +491,11 @@ export async function createPersistentPublicExecutionOwner(options: PersistentPu
         else if(!pending.timer){pending.timer=setTimeout(()=>flushReply(state),batch.max_delay_ms);pending.timer.unref();}
       }
     };
-    check(!component||!capabilities.includes('microphone')||front?.frontTurns?.config.enabled===true,'VIDU_COMPONENT_TURN_MANAGER_REQUIRED');
+    const componentFront=<T extends FrontSession>(factory:(callbacks:never)=>T)=>(callbacks:Parameters<Parameters<typeof createVoiceCallSession>[0]['createFront']>[0])=>
+      createComponentVoiceFrontend(factory,callbacks,{enabled:!!component,avatar:()=>avatarMode,actions:()=>avatarActions,
+        action:args=>avatarMode&&componentOutput?componentOutput.action((args as {action?:unknown})?.action):{sent:false}});
     const call:ReturnType<typeof createVoiceCallSession>|undefined = voiceWindows && capabilities.includes('speaker') && createFront ? createVoiceCallSession({voiceAuthority:callVoiceAuthority(options.central.owner_confirmation??'ask'),room:()=>options.participant.roomPort as never,
+      onSkyHarnessCallClosed:(id,session)=>{void options.central.sky_harness?.onCallClosed(id,session).catch(options.onError);},
       ...(options.callRejoinWindowS!==undefined?{callRejoinWindowS:options.callRejoinWindowS}:{}),...(options.now?{now:options.now}:{}),
       ...(front?.thinkingMode?{thinking_mode:front.thinkingMode}:{}),
       onReadoutFidelity:async(source,call_id,evidence)=>{check(source,'CALL_SOURCE_REQUIRED',409);
@@ -569,8 +576,8 @@ export async function createPersistentPublicExecutionOwner(options: PersistentPu
             const result=await Promise.allSettled([retire(previous),...retiring,Promise.resolve().then(()=>phone.close())]);
             flushReply(archiveState);
             const errors=result.flatMap(item=>item.status==='rejected'?[item.reason]:[]);if(errors.length)throw new AggregateError(errors,'CALL_PLAYOUT_CLEANUP_FAILED');}};
-      },createFront:callbacks=>createComponentVoiceFrontend(createFront,callbacks,{enabled:!!component,avatar:()=>avatarMode,actions:()=>avatarActions,
-        action:args=>avatarMode&&componentOutput?componentOutput.action((args as {action?:unknown})?.action):{sent:false}}),
+      },createFront:componentFront(createFront),
+      ...(front?.resolveCallFront?{resolveCallFront:()=>{const selected=front.resolveCallFront!();return {...selected,create:componentFront(selected.create)};}}:{}),
       resolveTurnAudio:references=>paymentCallAudio(references,
         {pcm:()=>pcmIngress,clock},central.runtime.existingArchive()),
       ...(front?.frontTurns?{turns:front.frontTurns}:{}),...(front?.classifyCall?{classifySpeech:front.classifyCall}:{}),
@@ -579,19 +586,28 @@ export async function createPersistentPublicExecutionOwner(options: PersistentPu
       confirmSpeech:(source,session,turn,signal)=>central.runtime.confirmCallSpeech(source,session,turn,signal),
       ...(media?.speech?{openVad:async signal=>(await media!.speech!()).openCallVad(signal),
         openKeywords:async signal=>{const engine=await media!.speech!();return engine.keywords?engine.openCallKeywords(signal):undefined;},
-        identifySpeech:(samples,speech_ms,signal,observed_at,cache,context)=>identifyPairedCallSpeech(options.central.voiceprint,
-          async(samples,signal)=>{const engine=await media!.speech!(),registry=options.central.voiceprint;
+        identifySpeech:(samples,speech_ms,signal,observed_at,cache,context)=>{
+          let resolved:ReturnType<NonNullable<NonNullable<typeof media>['speech']>>|undefined;
+          const speechEngine=async()=>{
+            const engine=await (resolved??=media!.speech!()),registry=options.central.voiceprint;
             check(!registry||engine.speaker_model.id===registry.model.id&&engine.speaker_model.sha256===registry.model.sha256&&engine.speaker_model.dim===registry.model.dim,'VOICEPRINT_SPEAKER_MODEL_MISMATCH',503);
-            return engine.embedCall(samples,signal);},samples,speech_ms,signal,observed_at,videoIntent?.video&&!videoIntent.closed?'video':'call',cache,context),
+            return engine;
+          };
+          const embedDenoised=async(part:Float32Array,abort:AbortSignal)=>{const engine=await speechEngine();return engine.denoiser_model?engine.embedCall(part,abort,{denoise:true}):undefined;};
+          return identifyPairedCallSpeech(options.central.voiceprint,async(part,abort)=>(await speechEngine()).embedCall(part,abort),
+            samples,speech_ms,signal,observed_at,videoIntent?.video&&!videoIntent.closed?'video':'call',cache,
+            context?{...context,embedDenoised}:{embedDenoised});
+        },
         transcribeSpeech:async(samples,signal)=>(await media!.speech!()).transcribe(samples,signal)}:{}),
       ...(front?.ambientSilenceMs!==undefined?{ambient_silence_ms:front.ambientSilenceMs}:{}),
       onPlaybackReset:(id,sid)=>{for(const sink of sinks)sink.playbackReset?.(id,sid);},
-      ...callSinks,onAttention:reason=>camera?.focus(reason),vision,expressive,...(front?.frontGreeting?{greeting:front.frontGreeting}:{}),
+      ...callSinks,onAttention:reason=>camera?.focus(reason),get vision(){return vision();},expressive,...(front?.frontGreeting?{greeting:front.frontGreeting}:{}),
       ...(assistantVoice ? {onVoiceAudio:assistantVoice.stream('realtime_call',24000)} : {})}) : undefined;
+    if(call)terminals.get(options.deviceId)!.skyHarnessCallPort=call.skyHarnessCallPort;
     callHeard = call?.heard;callSnapshot=()=>({...call?.resourceSnapshot(),camera:camera?.snapshot(),archive:{pending_bytes:callArchiveBytes,call_id:replyArchive?.id,coverage_incomplete:replyArchive?.failure!==undefined,unaccepted_bytes:replyArchive?.unaccepted_bytes??0}});callBusy=call?.realtimeBusy;
     // Realtime rollback is voice-only; camera originals keep the one archive authority.
     // Camera acquisition belongs to the owner source; the realtime model receives an optional JPEG projection.
-    const camera:ReturnType<typeof createCallCamera>|undefined = options.pcm && capabilities.includes('camera') ? createCallCamera({participant:options.participant,sink:()=>vision&&call?.active()?call.pushImage:undefined,
+    const camera:ReturnType<typeof createCallCamera>|undefined = options.pcm && capabilities.includes('camera') ? createCallCamera({participant:options.participant,sink:()=>call?.active()?call.pushImage:undefined,
       ...(options.pcm?{createArchive:(input:RealtimeBootstrapConnectedInput)=>{
         const captureCredential=authority.credentialForBootstrap(input);currentCameraCredential=captureCredential;
         let cameraTrack:{epoch:string;sourceTrackId:string;format:string;origin:number;seq:number;bytes:number}|undefined;
@@ -642,7 +658,7 @@ export async function createPersistentPublicExecutionOwner(options: PersistentPu
           try{await work;if(intent&&avatarIntent===intent&&!intent.closed)intent.acked=true;}
           finally{if(intent?.work===work)delete intent.work;}},
         conversationMode:call.conversationMode,setConversationMode:call.setConversationMode,thinkingStatus:call.thinkingStatus,thinkingSettled:call.thinkingSettled,
-        context:text=>call.context(text),pending:()=>call.pending(),trustCall:call.trustCall,
+        context:text=>call.context(text),pending:()=>call.pending(),active:()=>call.active(),trustCall:call.trustCall,
         peerLost:call.peerLost,rejoin:call.rejoin,
         ...(options.videoCall?{isVideo:()=>videoIntent?.video===true&&!videoIntent.closed}:{}),
         ...(call?{identify:call.identify}:{}),attach:(sink:CallSink)=>{sinks.add(sink);return()=>{sinks.delete(sink);};}}:undefined;
@@ -661,13 +677,24 @@ export async function createPersistentPublicExecutionOwner(options: PersistentPu
     let closing:Promise<void>|undefined;
     if (options.pcm) pcmIngress = createFormalPcmIngress({participant:options.participant,runtime:central.runtime,authority,
       ...(options.pcm.span?{span:options.pcm.span}:{}),...(options.pcm.input_contract?{input_contract:options.pcm.input_contract}:{}),
-      budget:options.pcm.budget,...(call?{captureDecision:call.captureDecision}:{}),...(media?{max_archive_chunk_bytes:media.service.archiveChunkBytes}:{}),clock:clock!,onError:options.onError,onSource:registerAdmission,publicationWaitSignal:closeCapture.signal,onCapturePaused:(reason,principal)=>central.runtime.archiveAlert(reason,principal),
+      budget:options.pcm.budget,...(call?{captureDecision:call.captureDecision,deferRollover:()=>call.utteranceActive()}:{}),...(media?{max_archive_chunk_bytes:media.service.archiveChunkBytes}:{}),clock:clock!,onError:options.onError,onSource:registerAdmission,publicationWaitSignal:closeCapture.signal,onCapturePaused:(reason,principal)=>central.runtime.archiveAlert(reason,principal),
       ...(call&&(options.pcm.continuous||capabilities.includes('microphone'))?{onCapture:(active:boolean)=>active&&!closing?call.prepare():call.unprepare()}:{}),
       // Acquisition ends every archived lane; detector presence and terminal shutdown do not change that fact.
       finishArchived:async(snapshot,endedBy)=>{await central.runtime.finalizeMediaSession(snapshot.event,snapshot.chunk,endedBy);},
       finishUnpublished:async(rawRef,endedBy)=>{await central.runtime.existingArchive().endSession(rawRef,endedBy);},
       ...(options.pcm.streamFactory ? {streamFactory:options.pcm.streamFactory} : {})});
     if (pcmIngress && call) pcmIngress.tap((pcm,archive,microphone_id)=>{if(!closing&&(options.pcm?.continuous||capabilities.includes('microphone')))call.prepare();call.pushPcm(pcm,archive,microphone_id);});
+    const attachBootstrap = async (input: RealtimeBootstrapConnectedInput) => {
+      ingress.beginBootstrap();
+      // Admission follows the authority-issued route; old captures keep their own source projection.
+      await pcmIngress?.onBootstrapConnected(input);
+      let cameraReady=pcmIngress?.snapshot().paused_reason!=='capture_storage_unavailable';
+      if(input.enabledMedia.video&&!input.enabledMedia.audio)try{await central.runtime.existingArchive().prepareCapture();}
+      catch(error){if(!sourceStorageUnavailable(error))throw error;options.onError(error);await central.runtime.archiveAlert('camera_capture_storage_unavailable');cameraReady=false;}
+      if(cameraReady)await camera?.onBootstrapConnected(input);
+      // The phone starts publishing on ready; register raw consumers before admitting that producer.
+      await ingress.onBootstrapConnected(input);
+    };
     const bridge:RealtimeBootstrapConnectedPort = Object.freeze({
       assertBootstrapRequest:(request:Record<string,unknown>)=>{
         const media=request.requested_media as Record<string,unknown>|undefined;
@@ -683,16 +710,15 @@ export async function createPersistentPublicExecutionOwner(options: PersistentPu
       },
       centralTextTransport:Object.freeze({inputTopic:FORMAL_TEXT_INPUT_TOPIC,outputTopic:FORMAL_TEXT_OUTPUT_TOPIC,maxPacketBytes:REALTIME_ASSISTANT_MAX_PACKET_BYTES,...(formal_voice ? {voiceTransport:formal_voice.transport} : {}),...(call?{callRejoinWindowS:call.rejoinWindowS}:{})}),
       callRejoinForDevice:(deviceId:string)=>deviceId===options.deviceId?call?.callRejoin():undefined,
-      onBootstrapConnected:async(input:RealtimeBootstrapConnectedInput)=>{
-        ingress.beginBootstrap();
-        // Admission follows the authority-issued route; old captures keep their own source projection.
-        await pcmIngress?.onBootstrapConnected(input);
-        let cameraReady=pcmIngress?.snapshot().paused_reason!=='capture_storage_unavailable';
-        if(input.enabledMedia.video&&!input.enabledMedia.audio)try{await central.runtime.existingArchive().prepareCapture();}
-        catch(error){if(!sourceStorageUnavailable(error))throw error;options.onError(error);await central.runtime.archiveAlert('camera_capture_storage_unavailable');cameraReady=false;}
-        if(cameraReady)await camera?.onBootstrapConnected(input);
-        // The phone starts publishing on ready; register raw consumers before admitting that producer.
-        await ingress.onBootstrapConnected(input);},
+      onBootstrapConnected:attachBootstrap,
+      onCredentialRefreshed:async(input:RealtimeCredentialRefreshedInput)=>{
+        if(!input.transportReconnected){
+          await pcmIngress?.onCredentialRefreshed(input);
+          await ingress.onCredentialRefreshed(input);
+          return;
+        }
+        await attachBootstrap(input);
+      },
       close:()=>closing??=(async()=>{
         if(!options.retainAssembly&&!options.sharedExecution)central.runtime.cancelMediaProcessing();
         // Final call turns still need published PCM references. Stop acquisition before detaching those waits.

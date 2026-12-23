@@ -13,7 +13,7 @@ import tempfile
 import time
 
 import release_checks
-from staging_snapshot_stack import Stack, WRITERS
+from staging_snapshot_stack import Stack
 from staging_snapshot_transfer import encrypt, night, retain, local_time, transfer
 
 # Manual daytime capture is separate from the timer. Calls prevent capture and take priority over upload.
@@ -41,7 +41,7 @@ def capture(settings, daytime=False, bwlimit=244, stop_seconds=DAYTIME_STOP_SECO
     else:
         stack.idle()
         running = stack.run(['ps', '--status', 'running', '--services'], capture_output=True, text=True).stdout.split()
-        writers = [name for name in WRITERS if name in running]
+        writers = [name for name in stack.writers() if name in running]
         if not {'gateway', 'hermes'} <= set(writers):
             raise ValueError('Production gateway and Hermes must be running before capture')
         scratch = Path(settings['scratch']).resolve()

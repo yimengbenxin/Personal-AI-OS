@@ -51,6 +51,9 @@ fun hudMenu(state: HudState, modeChoices: Boolean = false): List<HudMenuItem> = 
     state.cards.lastOrNull { it.progress != null }?.let { listOf(HudMenuItem("停下${it.title}", "STOP")) }.orEmpty() +
     (if (ambientDisplay(state).retry) listOf(HudMenuItem("重试随身", "AMBIENT_RETRY")) else emptyList())
 
+/** The avatar consent shows the configured price and scope the owner confirms; with no configured quote the gateway requires none. */
+fun avatarConsentText(quote: AvatarQuote?): String = quote?.let { "费用 ${it.price}\n${it.scope}" }
+    ?: "开启数字人可能产生费用，按当前服务计费。确认后等待画面，当前通话与前方镜头继续。"
 fun avatarLabel(state: HudState): String = when (state.avatarPhase) {
     "Playing" -> "开"
     "Waiting", "Joining" -> "等待画面"
@@ -64,6 +67,13 @@ fun cameraLabel(state: HudState): String = when {
     else -> "等待画面"
 }
 
+/** Clear all active riding, navigation, overview, summary and speech overlays. */
+internal fun HudState.clearMovement(): HudState = copy(
+    ride = null, nav = null, moveAt = 0, rideAt = 0, say = null, sayAt = 0,
+    navigationRoute = null, navigationFix = null, routeOverviewUntil = 0, navigationMoving = false,
+    summary = null, summaryAt = 0
+)
+
 /** Gateway move_hud / move_say / ride_summary received at [now]; a summary ends the riding layout. */
 fun HudState.move(message: JSONObject, now: Long, serverNow: Long = now): HudState = when (message.getString("operation")) {
     "nav_route" -> NavigationRoute.fromWire(message).let { route -> copy(navigationRoute = route,
@@ -73,15 +83,23 @@ fun HudState.move(message: JSONObject, now: Long, serverNow: Long = now): HudSta
                 navigationMoving && navigationFix?.let { serverNow - it.sampleTime in 0..5000 } == true) 0 else now + 2000
         } else routeOverviewUntil) }
     "move_hud" -> message.getString("kind").let { kind ->
+        val nextNav = when (kind) {
+            "ride" -> null
+            "ride_nav" -> message.optJSONObject("nav") ?: nav ?: JSONObject()
+            else -> message.optJSONObject("nav")
+        }
         val fix = if (kind == "ride" || !message.has("nav") || !message.has("position")) null else NavigationFix.fromWire(message)
         val moved = message.optJSONObject("ride")?.optDouble("speed_kmh", 0.0)?.let { it > 1.0 } == true ||
             fix?.let { next -> navigationFix?.let { previous -> next.sampleTime > previous.sampleTime && serverNow - next.sampleTime in 0..10000 &&
                 NavMetric.distance(previous.position, next.position) / ((next.sampleTime-previous.sampleTime)/1000.0) > 0.5 } } == true
         copy(ride = if (kind == "walk_nav") null else message.optJSONObject("ride") ?: ride ?: JSONObject(),
-        nav = if (kind == "ride") null else message.optJSONObject("nav"), moveAt = now, rideAt = if (message.has("ride")) now else rideAt,
-        navigationFix = fix, navigationMoving = moved, routeOverviewUntil = if (moved || kind == "ride") 0 else routeOverviewUntil) }
+            nav = nextNav, moveAt = now, rideAt = if (message.has("ride")) now else rideAt,
+            navigationRoute = if (nextNav == null) null else navigationRoute,
+            navigationFix = if (nextNav == null) null else fix,
+            navigationMoving = if (nextNav == null) false else moved,
+            routeOverviewUntil = if (nextNav == null || moved) 0 else routeOverviewUntil) }
     "move_say" -> copy(say = message.getString("text"), sayAt = now)
-    else -> copy(summary = message, summaryAt = now, ride = null, nav = null, navigationFix = null, navigationMoving = false, routeOverviewUntil = 0)
+    else -> copy(summary = message, summaryAt = now, ride = null, nav = null, navigationRoute = null, navigationFix = null, navigationMoving = false, routeOverviewUntil = 0)
 }
 
 /** Captions: the last two lines until 4 s after the latest, then a 1 s fade ([captionAlpha]). */
@@ -149,7 +167,9 @@ fun reconcileHud(screen: HudScreen, state: HudState, newCard: Boolean = false): 
     }
     return when (screen) {
         HudScreen.Scanning, is HudScreen.ScanFailed, is HudScreen.Paired, is HudScreen.Notice, HudScreen.Paying -> screen
-        is HudScreen.Summary -> cards.lastOrNull(::interrupts)?.let { HudScreen.Card(it.id) } ?: screen
+        is HudScreen.Summary -> if (!state.paired) resting(state)
+            else if (state.summary == null) content(screen)
+            else cards.lastOrNull(::interrupts)?.let { HudScreen.Card(it.id) } ?: screen
         is HudScreen.Settings -> if (!state.paired && screen.under !is HudScreen.Pairing) resting(state)
             else screen.copy(under = if (state.paired) content(screen.under) else HudScreen.Pairing())
         is HudScreen.Consent -> if (!state.paired || screen.avatar && (state.callId != screen.callId || state.conversation?.mode == "thinking")) resting(state) else screen
@@ -190,7 +210,8 @@ fun reduceHud(screen: HudScreen, gesture: HudGesture, state: HudState, now: Long
         HudScreen.Talking -> HudTransition(screen, "STOP")
         // Riding or navigating, double click never ends the ride or the route: it asks through the menu (结束骑行 / 结束导航).
         is HudScreen.Move -> if (state.callId != null) HudTransition(screen, "STOP") else HudTransition(HudScreen.Menu(screen, touched = now))
-        is HudScreen.ScanFailed, is HudScreen.Paired, is HudScreen.Notice, is HudScreen.Summary, HudScreen.Paying -> HudTransition(resting(state))
+        is HudScreen.ScanFailed, is HudScreen.Paired, is HudScreen.Notice, is HudScreen.Summary -> HudTransition(resting(state))
+        HudScreen.Paying -> HudTransition(resting(state), "PAY_CLOSED")
         else -> HudTransition(screen, "FINISH")
     }
     return when (screen) {

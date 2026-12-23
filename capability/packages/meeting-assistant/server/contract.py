@@ -20,8 +20,8 @@ def validate_native(kind, value):
 
 def plan_hash(plan):
     body = {k: v for k, v in plan.items() if k != 'plan_sha256'}
-    return hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False,
-                                    separators=(',', ':')).encode()).hexdigest()
+    canonical = json.dumps(body, sort_keys=True, ensure_ascii=False, separators=(',', ':'))
+    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 def validate_plan(plan):
@@ -29,7 +29,7 @@ def validate_plan(plan):
     if plan_hash(plan) != plan['plan_sha256']:
         raise ValueError('PRESENTATION_PLAN_HASH_MISMATCH')
     edits = plan['edits']
-    if (len({edit['work_item_id'] for edit in edits}) != len(edits)
-            or len({(edit['slide_id'], edit['element_id']) for edit in edits}) != len(edits)
+    if (len({e['work_item_id'] for e in edits}) != len(edits)
+            or len({(e['slide_id'], e['element_id']) for e in edits}) != len(edits)
             or len(plan['preview_items']) != len(edits)):
         raise ValueError('PRESENTATION_PLAN_ITEMS_INVALID')

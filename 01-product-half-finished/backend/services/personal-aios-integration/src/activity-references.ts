@@ -28,7 +28,14 @@ export class ActivityReferences {
   private reads(run:string,view:ActivityView):void {let views=this.readers.get(run);if(!views)this.readers.set(run,views=new Set());views.add(view);}
   async recover():Promise<void> {
     const {history,storage,admission,ledger,confirmations}=this.ports;
-    for(const key of await storage.list('run-bindings')){
+    if(admission.listRunBindingSummaries){
+      for(const summary of await admission.listRunBindingSummaries()){
+        if(history.has(summary.principal_id,summary.session_id,summary.processed_event_id))continue;
+        if(!(await ledger.records({principal_id:summary.principal_id,run_id:summary.run_id})).length)continue;
+        const entry=await admission.hookEntry(summary.key);
+        if(entry?.record.run_id&&await this.ports.eligible(entry))history.view(summary.principal_id,summary.session_id,summary.processed_event_id);
+      }
+    }else for(const key of await (admission.listRunKeys?.('run-bindings')??storage.list('run-bindings'))){
       const entry=await admission.hookEntry(key);if(!entry?.record.run_id)continue;
       const {principal_id,session_id,processed_event_id}=entry.record;
       // Eligibility re-verifies the request's evidence, which may live in cold storage: only a new card with receipts needs it.

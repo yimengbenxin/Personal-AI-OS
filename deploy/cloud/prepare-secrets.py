@@ -34,15 +34,24 @@ if args.bootstrap:
         key = args.secrets_dir / role_file(role)
         if not os.environ.get(f'PAIOS_{role}_API_KEY', '').strip() and not (key.is_file() and key.read_text().strip()):
             parser.error(f'PAIOS_{role}_API_KEY is required (or provide a nonempty {key.name})')
+default_root = args.uid is None and os.geteuid() == 0
+effective_uid = 10000 if default_root else args.uid
+effective_gid = 10000 if default_root else -1
+def fix_root_owner(path):
+    if default_root and path.stat().st_uid == 0:
+        os.chown(path, 10000, 10000)
 def directory(path, uid=None, gid=-1):
     if not path.exists():
         path.mkdir(parents=True, mode=0o700)
         if uid is not None:
             os.chown(path, uid, gid)
-directory(args.secrets_dir, args.uid)
+    else:
+        fix_root_owner(path)
+directory(args.secrets_dir, effective_uid, effective_gid)
 owner = args.secrets_dir.stat()
-owner_uid = args.uid if args.uid is not None else owner.st_uid
-directory(Path(f'{args.secrets_dir}-capability'), owner_uid, owner.st_gid)
+owner_uid = effective_uid if effective_uid is not None else owner.st_uid
+owner_gid = 10000 if default_root else owner.st_gid
+directory(Path(f'{args.secrets_dir}-capability'), owner_uid, owner_gid)
 def credential(name):
     value = (args.secrets_dir / name).read_text().strip()
     if not re.fullmatch(r'[A-Za-z0-9_+./=:-]+', value):
@@ -54,16 +63,20 @@ def protected(name, content):
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, 'w') as stream:
         if not existing:
-            os.fchown(stream.fileno(), owner_uid, owner.st_gid)
+            os.fchown(stream.fileno(), owner_uid, owner_gid)
         stream.write(content)
+    if existing:
+        fix_root_owner(path)
     os.chmod(path, 0o600)
 def missing(name, content):
     path = args.secrets_dir / name
     if not path.exists():
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, 'w') as stream:
-            os.fchown(stream.fileno(), owner_uid, owner.st_gid)
+            os.fchown(stream.fileno(), owner_uid, owner_gid)
             stream.write(content)
+    else:
+        fix_root_owner(path)
     os.chmod(path, 0o600)
 # Host-local credentials have one authority. Existing files retain their bytes.
 for name in ('postgres.password', 'proxy-attestation', 'livekit-api-key', 'livekit-api-secret',
@@ -73,8 +86,10 @@ master = args.secrets_dir / 'model-settings-master.key'
 if not master.exists():
     fd = os.open(master, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, 'wb') as stream:
-        os.fchown(stream.fileno(), owner_uid, owner.st_gid)
+        os.fchown(stream.fileno(), owner_uid, owner_gid)
         stream.write(secrets.token_bytes(32))
+else:
+    fix_root_owner(master)
 os.chmod(master, 0o600)
 for name in ('payment-executor.key', 'voiceprint.key'):
     missing(name, base64.b64encode(secrets.token_bytes(32)).decode('ascii') + '\n')
@@ -90,7 +105,7 @@ if args.bootstrap:
             missing(role_file(role), value + '\n' if value else '')
 if args.tls_dir:
     tls = args.tls_dir
-    directory(tls, args.uid)
+    directory(tls, effective_uid, effective_gid)
     cert, key = tls / 'fullchain.pem', tls / 'privkey.pem'
     if cert.exists() != key.exists():
         parser.error('--tls-dir must contain both fullchain.pem and privkey.pem, or neither')
@@ -113,9 +128,10 @@ if args.tls_dir:
             for destination in (cert, key):
                 source = generated / destination.name
                 source.chmod(0o600)
-                os.chown(source, owner_uid, owner.st_gid)
+                os.chown(source, owner_uid, owner_gid)
                 source.rename(destination)
     for path in (cert, key):
+        fix_root_owner(path)
         path.chmod(0o600)
 attestation = credential('proxy-attestation')
 protected('workshop-public-ipv4', args.public_ipv4 + '\n')
@@ -147,7 +163,7 @@ optional += ['deepseek.key', 'siliconflow.key', 'opencode.key', 'dashscope.key',
 for name in optional:
     missing(name, '')
 if args.bootstrap:
-    directory(args.secrets_dir / 'owner-mac', args.uid)
+    directory(args.secrets_dir / 'owner-mac', effective_uid, effective_gid)
 if not args.staging and os.environ.get('PAIOS_PHONE_PROVIDER', 'agentbay') == 'agentbay' and (args.secrets_dir / 'agentbay.key').read_text().strip():
     for name in ('agentbay.adbkey', 'agentbay.adbkey.pub'):
         if not (args.secrets_dir / name).read_text().strip():

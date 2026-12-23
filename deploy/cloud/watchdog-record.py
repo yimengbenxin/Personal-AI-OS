@@ -9,24 +9,24 @@ from pathlib import Path
 import subprocess
 
 from watchdog_platform import atomic_json, atomic_write
-from release_watchdog import compose_files, release_files, validate, validate_release_id
+import release_compose
+import release_migrations
+from release_watchdog import validate, validate_release_id
 
 
-def compose_config_command(release, project, profile, services):
-    files = release_files(Path(release).resolve())
-    return ["docker", "compose", "-p", project, "--env-file", files["env_file"],
-            "--env-file", files["public_env_file"]] + compose_files(files["compose"], files["env_file"]) + [
-            "--profile", profile, "config", "--format", "json", *services]
+def compose_config_command(release, project, compose_profiles):
+    return release_compose.command(Path(release).resolve(), project, compose_profiles) + ["config", "--format", "json"]
 
 
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("release-id", "project", "profile", "root", "candidate-release", "previous-release",
-                 "state-dir", "timing", "principal-id", "device-id"):
+                 "state-dir", "timing"):
         parser.add_argument("--" + name, required=True)
-    parser.add_argument("--unit", action="append", required=True, help="SERVICE:PAIOS_IMAGE_VARIABLE")
-    parser.add_argument("--compose-profile", action="append")
+    parser.add_argument("--principal-id")
+    parser.add_argument("--device-id")
+    parser.add_argument("--compose-profile", action="append", required=True)
     parser.add_argument("--lock-fd", type=int, required=True)
     parser.add_argument("--mode", choices=("prepare", "arm"), required=True)
     args = parser.parse_args()
@@ -54,6 +54,9 @@ def main():
             raise ValueError("prepared previous Compose model changed")
         if any(running_image(item["service"]) != item["candidate"] for item in record["services"]):
             raise ValueError("running candidate differs from prepared immutable image")
+        current = Path(record["root"]) / "current"
+        if current.is_symlink() and str(current.resolve(strict=True)) != record["candidate_release"]:
+            raise ValueError("current release pointer does not match prepared candidate")
         atomic_json(path, record)
         pending.unlink()
         print(json.dumps({"event": "watchdog_armed", "release_id": args.release_id}))
@@ -61,38 +64,44 @@ def main():
     previous_compose = Path(args.previous_release).resolve() / ".release" / ("watchdog-" + args.release_id + ".compose.json")
     if pending.exists() or previous_compose.exists():
         raise ValueError("release IDs must never be reused")
-    units = [unit.split(":", 1) for unit in args.unit]
     models = {}
     def model(release, variable=None):
         key = (str(Path(release).resolve()), variable)
         if key not in models:
             env = dict(environment, **{variable: "paios-watchdog-contract-probe:unused"}) if variable else environment
-            raw = run(compose_config_command(release, args.project, args.profile, [service for service, _ in units]), env)
+            raw = run(compose_config_command(release, args.project, args.compose_profile), env)
             models[key] = (raw, json.loads(raw))
         return models[key]
     def image_id(definition, service):
         return json.loads(run(["docker", "image", "inspect", definition["services"][service]["image"]]))[0]["Id"]
     previous_text, previous_model = model(args.previous_release)
     _, candidate_model = model(args.candidate_release)
+    # Validate both releases against their declared service_roles; never guess missing entries.
+    release_migrations.unit_roles(args.previous_release, previous_model["services"])
+    units = [(service, release_migrations.image_variable(role))
+             for service, role in release_migrations.unit_roles(args.candidate_release, candidate_model["services"]).items()]
     services = []
     for service, variable in units:
         # Enforce that the named source assignment controls this Compose image.
         if model(args.candidate_release, variable)[1]["services"][service]["image"] != "paios-watchdog-contract-probe:unused":
             raise ValueError("unit image variable does not control Compose service")
-        previous = running_image(service)
-        # A pointer rollback restores the previous release's own env: it must name exactly the running image.
-        if image_id(previous_model, service) != previous:
-            raise ValueError("previous release env does not pin the running image of " + service)
+        if service in previous_model["services"]:
+            previous = running_image(service)
+            # A pointer rollback restores the previous release's own env: it must name exactly the running image.
+            if image_id(previous_model, service) != previous:
+                raise ValueError("previous release env does not pin the running image of " + service)
+        else:
+            previous = None
         services.append({"service": service, "variable": variable,
                          "candidate": image_id(candidate_model, service), "previous": previous})
-    record = {"schema": 2, "release_id": args.release_id, "project": args.project, "profile": args.profile,
+    record = {"schema": 3, "release_id": args.release_id, "project": args.project, "profile": args.profile,
+              "profiles": args.compose_profile,
               "root": str(Path(args.root).resolve()), "candidate_release": str(Path(args.candidate_release).resolve()),
               "previous_release": str(Path(args.previous_release).resolve()), "services": services,
               "previous_compose": str(previous_compose), "previous_compose_sha256": hashlib.sha256(previous_text.encode()).hexdigest(),
-              "owner": {"principal_id": args.principal_id, "device_id": args.device_id},
               "timing": json.loads(Path(args.timing).read_text())}
-    if args.compose_profile:
-        record['profiles'] = args.compose_profile
+    if args.principal_id:
+        record["owner"] = {"principal_id": args.principal_id, "device_id": args.device_id}
     validate(record)
     # Compose config already escapes literal dollars for reloading; preserve its exact output.
     atomic_write(previous_compose, previous_text)

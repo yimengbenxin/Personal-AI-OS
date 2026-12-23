@@ -1,3 +1,9 @@
+# AI_NATIVE_SPEC
+# role: infra
+# responsibility: Build gateway, hermes, front, workshop, and watchdog container images serially via buildx with checked parent contracts.
+# invariants: Validates paios.build-parents.v1 input git blob hashes and producer.lock.json before reusing cached parent layers.
+# forbidden: Do not run parallel builds that contend on host resources or bypass parent input/producer lock verification.
+# entry_usage: Invoked as a CLI or imported by release_build.py on the build host to produce immutable release images.
 """Serial buildx image builds; optional exact, checked parent images retain release layers."""
 import argparse
 from datetime import datetime, timezone
@@ -101,14 +107,20 @@ def overlay(role, refresh, native_remove=(), product_remove=()):
         if any(Path(name).is_absolute() or '..' in Path(name).parts for name in native_remove):
             raise ValueError('BUILD_PARENT_NATIVE_PATH')
         lines += ['COPY --from=hermes_native /hermes/ /opt/hermes/']
-    if refresh and role == 'workshop':
-        lines += [line for line in source if line.startswith('COPY --from=gateway_runtime ') and 'node_modules' in line]
+    workshop_copies = ([line for line in source
+                        if line.startswith('COPY --from=gateway_runtime ') and 'node_modules' in line]
+                       if refresh and role == 'workshop' else [])
+    workshop_modules = [shlex.split(line)[-1] for line in workshop_copies]
+    if workshop_copies:
+        lines += workshop_copies
     lines += ['FROM source_parent', 'USER root', 'ARG PAIOS_BUILD_MAINLAND_MIRRORS=0']
     commands = []
     if product_remove:
         commands.append(shlex.join(['rm', '-f', '--', *product_remove]))
     if native_remove:
         commands.append(shlex.join(['rm', *['/opt/hermes/' + name for name in native_remove]]))
+    if workshop_modules:
+        commands.append(shlex.join(['rm', '-rf', '--', *workshop_modules]))
     commands.append('tar -C /tmp/paios-updates -cf - . | tar -C / --no-overwrite-dir -xpf -')
     if role == 'hermes':
         commands.append('node /opt/paios/integrations/hermes/verify-producer.mjs --check-running /opt/hermes')
@@ -151,15 +163,25 @@ def main():
             raise ValueError('BUILD_REQUIRES_EXPLICIT_MUTABLE_TAG')
     parents = parent_contract(args.parents) if args.parents else None
     ensure_builder(args.builder)
-    commit = os.environ.get('PAIOS_BUILD_COMMIT') or output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'])
-    git = ['git', '-c', 'safe.directory=' + str(ROOT), '-C', str(ROOT)]
+    source_receipt = ROOT / '.release/source.json'
+    commit = (os.environ.get('PAIOS_BUILD_COMMIT')
+              or (json.loads(source_receipt.read_text())['commit'] if source_receipt.is_file() else None)
+              or output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD']))
+    repo = os.environ.get('PAIOS_BUILD_REPO') or (
+        str(Path(os.environ['PAIOS_RELEASE_ROOT']) / 'repo')
+        if os.environ.get('PAIOS_RELEASE_ROOT') and (Path(os.environ['PAIOS_RELEASE_ROOT']) / 'repo').is_dir()
+        else str(ROOT))
+    git = ['git', '-c', 'safe.directory=' + repo, '-C', repo]
     result = dict(schema='paios.image-build.v1', commit=commit, builder=args.builder,
                   parents=parents['images'] if parents else {}, started_at=datetime.now(timezone.utc).isoformat(), images={})
     mirror = os.environ.get('PAIOS_BUILD_MAINLAND_MIRRORS', '0')
     with tempfile.TemporaryDirectory(prefix='image-contexts-', dir=CLOUD / '.build') as temporary, \
             tempfile.TemporaryDirectory(prefix='hermes-context-') as native_context:
         work = Path(temporary)
-        refresh = parents and blob(INTEGRATION + '/package-lock.json') != parents['integration_lock']
+        refresh = bool(parents and (
+            blob(INTEGRATION + '/package-lock.json') != parents['integration_lock']
+            or ('integration_package' in parents and blob(INTEGRATION + '/package.json') != parents['integration_package'])
+        ))
         if not parents:
             base_tag = 'paios-hermes-base:' + tags['hermes'].rsplit(':', 1)[1]
             result['hermes_base'] = build(args.builder, CLOUD / '.build/hermes-base.Dockerfile', base_tag,

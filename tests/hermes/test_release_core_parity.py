@@ -48,6 +48,7 @@ def test_production_moving_mid_change_rebuilds_and_regresses_on_the_new_base(tmp
     release_build.write(request / 'request.json', {'request_id': request.name, 'base': repo.base})
     (request / 'candidate.patch').write_text(patch + '\n')
     old, _ = release_source.materialize(repo.bare, repo.base, repo.releases)
+    release_build.write(old / '.release/suites.json', {'passed': True, 'suites': {}})
     point(tmp_path, 'current', old)
     host = release.Host({'stage': 'staging', 'root': str(tmp_path), 'repo': str(repo.bare), 'exchange': str(exchange)})
     host.state = tmp_path / 'state'
@@ -59,6 +60,7 @@ def test_production_moving_mid_change_rebuilds_and_regresses_on_the_new_base(tmp
         base = repo.releases / state['commit'][:8]
         if not base.exists():
             release_source.materialize(repo.bare, state['commit'], repo.releases)
+        release_build.write(base / '.release/suites.json', {'passed': True, 'suites': {}})
         point(tmp_path, 'current', base)
         return state
     def build(config, target):

@@ -1,17 +1,94 @@
+# AI_NATIVE_SPEC
+# role: infra
+# responsibility: Project selected capability package manifests into native stdio/streamable-http transports, runtime bindings, skills, and tool identities.
+# invariants: Resolves deployment paths and secret files explicitly, substitutes integration port and internal key placeholders, and validates manifests against schema.
+# forbidden: Do not hardcode host secrets into manifests, silently ignore missing runtime bindings, or leak conflicting shared-host settings.
+# entry_usage: load_packages() for Hermes or python3 -I capability/packages/load.py --staging-fakes --root <base> --json
 """Project the single package selection into native transports, skills and tool identities."""
+import argparse
 import copy
 import json
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from string import Template
 
-import jsonschema
-from capability.packages.secrets import resolve
-from capability.packages.selection import selected
+STAGING_SCHEMA = 'paios.capability-staging-fakes.v1'
+
+
+class StagingFakeOverlap(ValueError):
+    """The staging entry is part of the production adapter."""
+
+
+def resolve_package_entry(directory: Path, definition: Mapping[str, object]) -> Path | None:
+    """Return the package-local script for stdio, or None for a remote transport."""
+    if not isinstance(definition, Mapping):
+        raise TypeError('Expected an MCP server definition')
+    url = definition.get('url')
+    if 'command' not in definition and isinstance(url, str) and url.strip():
+        return None
+    command, args = definition.get('command'), definition.get('args')
+    if not isinstance(command, str) or not command.strip() or not isinstance(args, list) or not args:
+        raise ValueError('Expected a command and script arguments')
+    if not all(isinstance(arg, str) and arg.strip() for arg in args):
+        raise ValueError('Invalid script arguments')
+    if args[0] == '-m':
+        prefix = f'capability.packages.{directory.name}.'
+        if len(args) != 3 or args[1] != 'capability.hosts.python' or not args[2].startswith(prefix):
+            raise ValueError('Expected a package module for the shared Python host')
+        script = args[2].removeprefix(prefix).replace('.', '/') + '.py'
+    else:
+        script = args[0].removeprefix('${PLUGIN_ROOT}/')
+    path = (directory / script).resolve()
+    if not path.is_relative_to(directory.resolve()) or not path.is_file():
+        raise ValueError('Expected an existing script inside the package')
+    return path
+
+
+def package_server(directory: Path, extension: dict) -> dict:
+    servers = json.loads((directory / 'mcp.json').read_text())['mcpServers']
+    return servers[extension['runtime']['server']]
+
+
+def staging_fake_entry(directory: Path, extension: dict, production: Mapping[str, object]) -> Path:
+    fake = resolve_package_entry(directory, extension['staging']['fake'])
+    modules = extension['provenance']['adapter_modules']
+    if fake is None or not isinstance(modules, list) or not all(isinstance(m, str) and m.strip() for m in modules):
+        raise ValueError('Expected a local fake and a list of adapter modules')
+    if fake == resolve_package_entry(directory, production) or any(fake == (directory / m).resolve() for m in modules):
+        raise StagingFakeOverlap('Staging fake matches a production entry or adapter module')
+    return fake
+
+
+def staging_fake_entries(root: Path) -> dict[str, object]:
+    root = root.resolve()
+    packages = root / 'capability/packages'
+    fakes = []
+    field = 'capability/packages'
+    try:
+        for directory in sorted(packages.iterdir()):
+            manifest = directory / 'plugin.json'
+            if not manifest.is_file():
+                continue
+            field = manifest.relative_to(root).as_posix()
+            extension = json.loads(manifest.read_text())['extensions']['ai.yimi.capability']
+            field = (directory / 'mcp.json').relative_to(root).as_posix()
+            production = package_server(directory, extension)
+            field = manifest.relative_to(root).as_posix() + ':staging.fake'
+            fake = staging_fake_entry(directory, extension, production)
+            fakes.append(fake.relative_to(root).as_posix())
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        code = ('STAGING_FAKE_OVERLAPS_PRODUCTION' if isinstance(exc, StagingFakeOverlap)
+                else 'STAGING_FAKE_MANIFEST_INVALID')
+        return {'schema_version': STAGING_SCHEMA, 'ok': False, 'error': {
+            'code': code, 'field': field, 'cause': str(exc),
+            'next_action': 'Check mcp.json, staging.fake and provenance.adapter_modules for this package.',
+        }}
+    return {'schema_version': STAGING_SCHEMA, 'ok': True, 'fakes': sorted(fakes)}
 
 
 def transport(directory, definition, home, environ):
-    from hermes_cli.agent_plugins import _translate_stdio, _translate_remote
+    from hermes_cli.agent_plugins import _translate_remote, _translate_stdio
     value = copy.deepcopy(definition)
     extra = {key: value.pop(key) for key in ('timeout', 'connect_timeout', 'trust') if key in value}
     value.setdefault('type', 'stdio' if 'command' in value else 'streamable-http')
@@ -54,9 +131,14 @@ def bind_runtime(definition, binding, secret_names=(), environ=None):
     return result
 
 
-def load_packages(root, product, home, *, staging=False, single_host=False, environ=None, runtime_bindings=None,
+def load_packages(root, product, home, *, staging=False, environ=None, runtime_bindings=None,
                   secrets_dir=Path('/run/secrets/capability')):
+    import jsonschema
     from tools.mcp_tool_schema import mcp_prefixed_tool_name
+
+    from capability.packages.secrets import resolve
+    from capability.packages.selection import selected
+
     environ = dict(environ or {})
     servers, skills, tools, shared, shared_env = {}, [], [], [], {}
     selection = product.get('capability_packages', {})
@@ -64,6 +146,9 @@ def load_packages(root, product, home, *, staging=False, single_host=False, envi
         if name == 'yimi':
             if name in selection.get('gateway', []):
                 shared.append('registry=integrations.hermes.personal_aios.package_host_registry')
+                for key in ('PAIOS_BUILDER_URL', 'PAIOS_BUILDER_TOKEN_FILE'):
+                    if environ.get(key):
+                        shared_env[key] = environ[key]
             continue
         directory = root / 'capability/packages' / name
         if directory.resolve().parent != (root / 'capability/packages').resolve():
@@ -72,15 +157,13 @@ def load_packages(root, product, home, *, staging=False, single_host=False, envi
         extension = manifest['extensions']['ai.yimi.capability']
         jsonschema.validate(manifest, json.loads((root / 'capability/contracts/upstream/plugin-1.0.0.schema.json').read_text()))
         jsonschema.validate(extension, json.loads((root / 'capability/contracts/manifest.v1.schema.json').read_text()))
-        flag = selection.get('single_host_flags', {}).get(name)
-        if single_host and flag and environ.get(flag) != '1':
-            continue
         gateway = name in selection.get('gateway', []) or name not in selection.get('enabled', [])
         if not gateway:
             continue
         server = extension['runtime']['server']
-        definition = json.loads((directory / 'mcp.json').read_text())['mcpServers'][server]
+        definition = package_server(directory, extension)
         if staging and server != 'platform_ts':
+            staging_fake_entry(directory, extension, definition)
             definition = {**{key: definition[key] for key in ('timeout',) if key in definition},
                           **extension['staging']['fake'], 'type': 'stdio'}
             if Path(definition['command']).name.startswith('python'):
@@ -126,5 +209,15 @@ def load_packages(root, product, home, *, staging=False, single_host=False, envi
         servers['yimi_shared'] = {'command': '/opt/hermes/.venv/bin/python',
             'args': ['-m', 'capability.hosts.python', *shared], 'cwd': str(root),
             'env': {**shared_env, 'HERMES_HOME': str(home), 'PYTHONPATH': str(root) + ':/opt/hermes'},
-            'lazy': True, 'idle_timeout_seconds': 900}
+            'timeout': 60, 'lazy': True, 'idle_timeout_seconds': 900}
     return servers, skills, tools
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--staging-fakes', action='store_true', required=True)
+    parser.add_argument('--root', type=Path, required=True)
+    parser.add_argument('--json', action='store_true', required=True)
+    result = staging_fake_entries(parser.parse_args().root)
+    print(json.dumps(result, ensure_ascii=False))
+    sys.exit(0 if result['ok'] else 1)

@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: infra
+ * responsibility: Gate media writes on authenticated capture and permission.
+ * invariants: Each appended chunk must fit the authorized time range for its binding.
+ * forbidden: Do not append outside the permission callback.
+ * entry_usage: Wrap writes with createSourceMediaAdmission(options).withAppendAdmission(raw, trusted, chunk, append).
+ */
 import type {UnknownClockRaw,QuarantineAdmission} from '../../../services/personal-aios-integration/src/archive-admission-entry.ts';
 import { canonical, check, type RawEvent, type TrustedContext } from '../../../services/personal-aios-integration/src/contracts.ts';
 import { mappedRange, type ClockMap } from '../../../services/personal-aios-integration/src/media/align.ts';

@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import {sourceClient} from './native-source-fixture.ts';
 import {materialized} from './stream-materialized-fixture.ts';
@@ -39,7 +40,7 @@ const defaultWorker:WorkerPort={analyze:async request=>({event_id:request.event_
 const vad:MediaVadPort={candidates:async(request)=>{assert.ok(request.views.every(v=>v.modality==='audio'));
   assert.ok(Buffer.from(request.views[0]!.bytes).equals(pcm));return [{start_ms:0,end_ms:100,semantic_status:'open',basis:'controlled'}];}};
 async function mediaFixture(t:test.TestContext, worker=defaultWorker, override:Partial<MediaServiceConfig>={}) {
-  const directory=await mkdtemp(join(tmpdir(),'paios-media-service-'));t.after(async()=>{await fixtureRuntimeClose();await rm(directory,{recursive:true,force:true});});
+  const directory=await mkdtemp(join(tmpdir(),'paios-media-service-'));scope(t).defer(()=>rm(directory,{recursive:true,force:true}));scope(t).defer(async()=>{await fixtureRuntimeClose();});
   let fixtureRuntimeClose=async()=>{};
   const storage=new PosixStorage(directory);
   const budget={max_chunk_bytes:10000,max_total_bytes:100000,max_chunks:20,max_revisions:20,max_seq:20};
@@ -50,7 +51,7 @@ async function mediaFixture(t:test.TestContext, worker=defaultWorker, override:P
   const config:MediaServiceConfig={storage,archive,streamArchive,processor,capabilities:async()=>[cap],vad,
     align:{max_chunks:20,max_visual_refs:10,max_frame_gap_ms:100,max_uncertainty_ms:2},max_segments:4,max_window_ms:200,
     fixtureOnly:true,...override};
-  t.after(()=>processor.close());
+  scope(t).defer(()=>processor.close());
   return {setCleanup:(close:()=>Promise<void>)=>{fixtureRuntimeClose=close;},storage,archive,processor,service:new MediaService(config),config,budget};
 }
 
@@ -78,7 +79,7 @@ async function fixture(t:test.TestContext,options:{consumer?:AudioRoute['consume
  const runtime=new PersonalAIOSRuntime({storage:f.storage,archive:f.archive,admission,native,output:new OutputAuthority(f.storage),media:f.service,
   devices:[{...trusted,route_version:'route',output_modes:['text'],token_sha256:sha256('token')}],skill:'controlled',max_read_bytes:100000,
   audio_route:async()=>policy,...(options.continuous?{continuous_context:async()=>({session:'session',clock_maps:[maps[0]!]}),ambient_journal:await testJournal(t)}:{})});
- f.setCleanup(()=>runtime.close());t.after(()=>runtime.close());const device=await runtime.authenticate('token');
+ f.setCleanup(()=>runtime.close());scope(t).defer(()=>runtime.close());const device=await runtime.authenticate('token');
  const append=(seq=0)=>runtime.appendMedia(raw(),device,chunk(seq));
  const process=(event:{raw_ref:string;archive_revision:string},operation='op',revision?:number)=>runtime.processMedia(device,'session',operation,
   {...event,time_range:window,clock_maps:[maps[0]!],...(revision?{revision}: {})});
@@ -201,7 +202,7 @@ test('new actual Runtime/MEDIA constructor reloads durable selection and origina
   max_event_age_ms:100000,poll_interval_ms:5,native_idempotency_retention_ms:86400000,policy_version:'controlled'});
  const runtime=new PersonalAIOSRuntime({storage:f.storage,archive,admission,native:f.native,output:new OutputAuthority(f.storage),media:service,
   devices:[{...trusted,route_version:'route',output_modes:['text'],token_sha256:sha256('token')}],skill:'controlled',max_read_bytes:100000,audio_route:async()=>route});
- t.after(()=>runtime.close());const device=await runtime.authenticate('token');
+ scope(t).defer(()=>runtime.close());const device=await runtime.authenticate('token');
  const second=await runtime.processMedia(device,'session','restarted',{...a.event,time_range:window,clock_maps:[maps[0]!]});
  assert.deepEqual(second.processed_events,first.processed_events);assert.equal(restartedWorkers,0);assert.equal(f.creates(),1);await runtime.close();
 });
@@ -220,7 +221,7 @@ test('existing production assembly passes trusted audio route to its same Runtim
   devices:[{...trusted,route_version:'route',output_modes:['text'],token_sha256:sha256('token')}],skill:'controlled',max_event_bytes:10000,max_read_bytes:100000,
   audio_route:async()=>({...route,consumer:'audit_only'}),admission:{max_pending_events:8,max_pending_bytes:100000,max_event_age_ms:100000,poll_interval_ms:5,native_idempotency_retention_ms:86400000,policy_version:'controlled'},
   http:{internal_token:'controlled-assembly-internal-key',max_request_bytes:100000,request_timeout_ms:1000}});
- f.setCleanup(()=>assembly.close());t.after(()=>assembly.close());const device=await assembly.runtime.authenticate('token');
+ f.setCleanup(()=>assembly.close());scope(t).defer(()=>assembly.close());const device=await assembly.runtime.authenticate('token');
  const a=await assembly.runtime.appendMedia(raw(),device,chunk());assert.equal(a.processing_admission?.status,'skipped');
  await assert.rejects(assembly.runtime.processMedia(device,'session','op',{...a.event,time_range:window,clock_maps:[maps[0]!]}),/AUDIO_AUDIT_ONLY/);
  await assembly.close();

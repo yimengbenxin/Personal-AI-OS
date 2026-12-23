@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: core
+ * responsibility: Dispatch avatar appearance requests and publish profile results.
+ * invariants: Quoted preparation requires matching consent and the configured quote.
+ * forbidden: Do not infer consent from a look selection.
+ * entry_usage: Use createAppearanceWire with the profile service and dispatch via handle(op, body, source, publish).
+ */
 import {readFileSync} from 'node:fs';
 import type {AnySchema} from 'ajv';
 import {check,ContractError,isIdentifier} from '../../../services/personal-aios-integration/src/contracts.ts';

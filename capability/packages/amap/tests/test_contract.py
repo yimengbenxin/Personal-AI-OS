@@ -88,7 +88,7 @@ class Contract(unittest.TestCase):
                  mock.patch.object(httpx, "AsyncClient", side_effect=lambda **kwargs:
                             original_client(transport=httpx.MockTransport(respond), **kwargs)):
                 result = server.amap_query("maps_weather", {"city": "杭州"})
-                generated = server.amap_personal_map({"name": "测试行程"}, owner_requested=True)
+                generated = server.amap_personal_map({"name": "测试行程"})
         self.assertEqual(result["status"]["state"], "succeeded")
         self.assertEqual(generated["status"]["state"], "succeeded")
         self.assertEqual(result["effects"], [])
@@ -118,6 +118,17 @@ class Contract(unittest.TestCase):
                 with mock.patch.object(server, "remote", return_value={"status": "0", "info": "bad key"}):
                     rejected = server.amap_query("maps_weather", {"city": "杭州"})
                 self.assertEqual(rejected["status"]["reason_code"], "AMAP_OFFICIAL_SERVICE_FAILED")
+                with mock.patch.object(server, "remote", return_value={"status": "0", "info": "INVALID_USER_KEY"}):
+                    structured_auth = server.amap_query("maps_weather", {"city": "杭州"})
+                self.assertEqual(structured_auth["status"], {"state": "waiting", "reason_code": "CREDENTIAL_EXPIRED"})
+                self.assertEqual(structured_auth["next"]["waiting_on"], "owner")
+                from capability.sdk.python.streamable_http import McpToolResultError
+                auth_err = McpToolResultError({"isError": True, "content": [{"type": "text", "text": "INVALID_USER_KEY synthetic"}]})
+                with mock.patch.object(server, "remote", side_effect=auth_err):
+                    waiting = server.amap_query("maps_weather", {"city": "杭州"})
+                self.assertEqual(waiting["status"], {"state": "waiting", "reason_code": "CREDENTIAL_EXPIRED"})
+                self.assertEqual(waiting["next"]["waiting_on"], "owner")
+                self.assertNotIn("synthetic", json.dumps(waiting))
 
 
 if __name__ == "__main__":

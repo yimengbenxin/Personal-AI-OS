@@ -5,6 +5,12 @@ import WatchKit
 @testable import PersonalAIOSWatch
 import XCTest
 
+private final class InMemoryTestWatchCredentialVault: WatchCredentialStoring {
+    var data: Data?
+    func load() throws -> Data? { data }
+    func save(_ data: Data?) throws { self.data = data }
+}
+
 private final class TestLocalNotificationScheduler:
     WatchLocalNotificationScheduling {
     private(set) var revokedIdentifiers: [String] = []
@@ -615,10 +621,28 @@ final class WatchConnectivityAdapterTests: XCTestCase {
         XCTAssertTrue(sender.sentMessages.isEmpty)
         XCTAssertEqual(sender.applicationContexts.count, 1)
         let data = try XCTUnwrap(
-            sender.applicationContexts[0]["payload"] as? Data
+            sender.applicationContexts[0][WatchCyclingMetricEnvelope.contextKey] as? Data
         )
         let envelope = try PersonalAIOSWatch.WatchCyclingMetricEnvelope.decodeStrict(data)
         XCTAssertEqual(envelope.sequence, 1)
+    }
+
+    @MainActor
+    func testOfflineMetricContextPreservesInstallationIdentityPayloadKey() throws {
+        let sender = TestWatchSender()
+        sender.isReachable = false
+        let existingIdentity = Data("identity-marker".utf8)
+        sender.applicationContext = ["payload": existingIdentity]
+        let adapter = WatchConnectivityAdapter(
+            sender: sender,
+            hapticPlayer: TestHapticPlayer(),
+            sequenceDefaults: nil,
+            sequenceClock: nil
+        )
+        XCTAssertEqual(adapter.sendCyclingMetrics(makeMetric(elapsedS: 5)), 1)
+        XCTAssertEqual(sender.applicationContext["payload"] as? Data, existingIdentity)
+        let metricBytes = try XCTUnwrap(sender.applicationContext[WatchCyclingMetricEnvelope.contextKey] as? Data)
+        XCTAssertEqual(try PersonalAIOSWatch.WatchCyclingMetricEnvelope.decodeStrict(metricBytes).elapsedS, 5)
     }
 
     @MainActor
@@ -726,7 +750,7 @@ final class WatchConnectivityAdapterTests: XCTestCase {
 
         XCTAssertEqual(sender.applicationContexts.count, 1)
         let data = try XCTUnwrap(
-            sender.applicationContexts[0]["payload"] as? Data
+            sender.applicationContexts[0][WatchCyclingMetricEnvelope.contextKey] as? Data
         )
         XCTAssertEqual(
             try PersonalAIOSWatch.WatchCyclingMetricEnvelope.decodeStrict(data).sequence,
@@ -760,7 +784,7 @@ final class WatchConnectivityAdapterTests: XCTestCase {
         }
         XCTAssertEqual(sender.applicationContexts.count, 1)
         let data = try XCTUnwrap(
-            sender.applicationContexts[0]["payload"] as? Data
+            sender.applicationContexts[0][WatchCyclingMetricEnvelope.contextKey] as? Data
         )
         let envelope = try PersonalAIOSWatch.WatchCyclingMetricEnvelope.decodeStrict(data)
         XCTAssertEqual(envelope.sequence, 2)
@@ -970,5 +994,62 @@ final class WatchConnectivityAdapterTests: XCTestCase {
             try command.encodedStrict()
         )
         XCTAssertEqual(workout.startCount, 1)
+    }
+
+    @MainActor
+    func testColdLaunchExpiredCredentialDefersRefreshUntilReachableWithoutOfflineError() async throws {
+        let scope = WatchBindingScope(watch_device_id: "1b4e28ba-2fa1-41d2-883f-0016d3cca427", pair_version: "7")
+        let state = WatchYimiState(
+            version: 1, kind: "yimi_state", rev: 25, link: .ok, scope: scope,
+            latest: .init(card_id: "msg-25", title: "依米", lines: ["你好"], created_at: "2026-10-16T00:00:00Z", kind: .message),
+            question: nil, errands: [], care: nil, payment_pending: .init(count: 0, summary: ""), ride: nil
+        )
+        let expired = WatchCredential(
+            version: 1, kind: "watch_credential", token: "stale-token",
+            expires_at: "2020-01-01T00:00:00Z", server: "https://example.test", scope: scope
+        )
+        let sender = TestWatchSender()
+        sender.activationState = .notActivated
+        sender.isReachable = false
+        sender.receivedApplicationContext = [
+            "yimi_state": try state.encodedStrict(),
+            "watch_credential": try JSONEncoder().encode(expired)
+        ]
+        let store = WatchYimiStore(defaults: nil, credentials: InMemoryTestWatchCredentialVault())
+        let adapter = WatchConnectivityAdapter(
+            sender: sender,
+            hapticPlayer: TestHapticPlayer(),
+            sequenceDefaults: nil,
+            sequenceClock: nil,
+            yimiStore: store
+        )
+
+        XCTAssertEqual(adapter.yimiStore.state?.rev, 25)
+        XCTAssertNil(adapter.yimiStore.lastError, "Cold launch expired credential must not report an offline error")
+        XCTAssertTrue(adapter.yimiStore.pendingAutomaticCredentialRefresh)
+        XCTAssertTrue(sender.sentMessages.isEmpty)
+
+        // Activation while still unreachable keeps refresh deferred without error.
+        sender.activationState = .activated
+        adapter.session(.default, activationDidCompleteWith: .activated, error: nil)
+        for _ in 0..<3 { await Task.yield() }
+        XCTAssertNil(adapter.yimiStore.lastError)
+        XCTAssertTrue(adapter.yimiStore.pendingAutomaticCredentialRefresh)
+        XCTAssertTrue(sender.sentMessages.isEmpty)
+
+        // Explicit user action while unreachable still reports the user-facing offline message.
+        XCTAssertNil(adapter.yimiStore.requestState())
+        XCTAssertEqual(adapter.yimiStore.lastError, "请靠近 iPhone 后再试。")
+
+        // Once WatchConnectivity becomes reachable, deferred credential refresh fires automatically.
+        sender.isReachable = true
+        adapter.sessionReachabilityDidChange(.default)
+        for _ in 0..<5 { await Task.yield() }
+        XCTAssertFalse(adapter.yimiStore.pendingAutomaticCredentialRefresh)
+        XCTAssertNil(adapter.yimiStore.lastError)
+        XCTAssertEqual(sender.sentMessages.count, 1)
+        let payload = try XCTUnwrap(sender.sentMessages[0]["payload"] as? Data)
+        let envelope = try WatchLocalEnvelope.decodeStrict(payload)
+        XCTAssertEqual(envelope.action, .credentialRefresh)
     }
 }

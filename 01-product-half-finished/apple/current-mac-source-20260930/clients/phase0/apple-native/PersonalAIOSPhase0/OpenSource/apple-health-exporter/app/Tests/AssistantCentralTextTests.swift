@@ -169,12 +169,54 @@ final class AssistantCentralTextTests: XCTestCase {
         XCTAssertNil(try reply("evil://qwen-result/" + nonce + "?result=x", pending))
         XCTAssertNil(try reply(good, pending, at: pending.createdAt.addingTimeInterval(QwenHandoff.validity + 1)))
         XCTAssertEqual(try reply("paios://qwen-error/" + nonce, pending), "【千问回复】（千问没有返回结果）")
-        let long = String(repeating: "长", count: QwenHandoff.maximumReplyCharacters + 50)
+        let long = String(repeating: "长", count: QwenHandoff.maximumReplyUTF8Bytes)
         let encoded = try XCTUnwrap(long.addingPercentEncoding(withAllowedCharacters: .alphanumerics))
-        XCTAssertEqual(try reply("paios://qwen-result/" + nonce + "?result=" + encoded, pending)?.count,
-                       QwenHandoff.replyPrefix.count + QwenHandoff.maximumReplyCharacters)
+        let trimmed = try XCTUnwrap(reply("paios://qwen-result/" + nonce + "?result=" + encoded, pending))
+        XCTAssertTrue(trimmed.hasPrefix(QwenHandoff.replyPrefix))
+        XCTAssertLessThanOrEqual(trimmed.utf8.count, QwenHandoff.maximumReplyUTF8Bytes)
+        let location = AssistantLocationObservation(
+            localCaptureID: UUID().uuidString.lowercased(),
+            latitude: 31.230416, longitude: 121.473701, horizontalAccuracy: 5.5,
+            observedAt: now, place: String(repeating: "上海市静安区南京西路", count: 8)
+        )
+        let submitWire = try AssistantCentralTextWire.submit(
+            eventID: nonce, capturedAt: "2027-01-15T08:01:00.000Z", text: trimmed, location: location
+        )
+        XCTAssertLessThanOrEqual(submitWire.count, 8_192)
+
+        let quotes = String(repeating: "\"", count: 5_000)
+        let encodedQuotes = try XCTUnwrap(quotes.addingPercentEncoding(withAllowedCharacters: .alphanumerics))
+        let trimmedQuotes = try XCTUnwrap(reply("paios://qwen-result/" + nonce + "?result=" + encodedQuotes, pending))
+        let quotesWire = try AssistantCentralTextWire.submit(
+            eventID: nonce, capturedAt: "2027-01-15T08:01:00.000Z", text: trimmedQuotes, location: location
+        )
+        XCTAssertLessThanOrEqual(quotesWire.count, 8_192)
+
         let run = try XCTUnwrap(QwenHandoff.runURL(task: "点一杯奶茶", nonce: nonce)).absoluteString
         XCTAssertTrue(run.contains("paios%3A%2F%2Fqwen%2Dresult%2F" + nonce.replacingOccurrences(of: "-", with: "%2D")))
+    }
+
+    func testUUIDFormatValidationRejectsNonUUIDAndAcceptsCanonicalUUID() throws {
+        let validUUID = "3f1c2a64-8b1d-4c55-9a0e-2f6f5b7c9d10"
+        let at = "2026-10-15T00:00:00.000Z"
+        _ = try AssistantCentralTextWire.encode("nav_state", fields: [
+            "nav_id": validUUID, "state": "started", "at": at, "lifecycle_id": validUUID
+        ])
+        for bad in ["nav-1", "3f1c2a64-8b1d-4c55-9a0e-2f6f5b7c9d10\n", "3f1c2a648b1d4c559a0e2f6f5b7c9d10", "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz"] {
+            XCTAssertThrowsError(try AssistantCentralTextWire.encode("nav_state", fields: [
+                "nav_id": bad, "state": "started", "at": at
+            ]), "Expected invalid UUID \(bad) to fail")
+        }
+        let ackGood: [String: Any] = [
+            "schema_version": AssistantCentralTextWire.schema,
+            "session_id": "session",
+            "operation": "move_ack",
+            "lifecycle_id": validUUID
+        ]
+        _ = try AssistantCentralTextWire.decode(JSONSerialization.data(withJSONObject: ackGood))
+        var ackBad = ackGood
+        ackBad["lifecycle_id"] = "not-a-uuid"
+        XCTAssertThrowsError(try AssistantCentralTextWire.decode(JSONSerialization.data(withJSONObject: ackBad)))
     }
 
     func testCallVideoStateRequiresBoundedRevision() throws {

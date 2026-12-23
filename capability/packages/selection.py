@@ -1,3 +1,9 @@
+# AI_NATIVE_SPEC
+# role: infra
+# responsibility: Determine the active capability package list from explicit selection config plus credentialed dedicated-host image packages.
+# invariants: Inspects plugin.json and mcp.json deterministically in sorted order and auto-includes dedicated credentialed packages only when all required secrets resolve.
+# forbidden: Do not enable dedicated packages with missing secrets or mutate plugin manifests during selection.
+# entry_usage: Imported by capability/packages/load.py and capability wiring tests to compute enabled package names.
 """Select the explicitly enabled packages and available credentialed image packages."""
 import json
 

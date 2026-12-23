@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import {waitForCondition as until,waitForCondition} from './native-run-stream-fixture.ts';
 // The 24-hour ambient lane end to end through the actual continuous source, Processor, archive, Runtime and Admission:
 // ambient speech is journaled and never runs; a wake turn's request audio is analysed as one speaker turn and runs as
@@ -92,7 +93,7 @@ async function fixture(t:test.TestContext,lines:Line[],turns:Turn[]=[],options:{
     ...(options.notify?{notify:options.notify}:{}),
     continuous_context:async(_source,_event,chunk)=>({session:'continuity',clock_maps:[{modality:'audio',track_id:chunk.track_id,stream_epoch:chunk.stream_epoch,
       source_timebase_id:'samples',target_timebase_id:'utc_epoch_ms',offset_ms:T0,drift_ppm:0,uncertainty_ms:1,basis_ref:'fixture-clock'}]})});
-  t.after(async()=>{await runtime.close();await processor.close();await registry.close();await rm(directory,{recursive:true,force:true});});
+  scope(t).defer(()=>rm(directory,{recursive:true,force:true}));scope(t).defer(async()=>{await runtime.close();await processor.close();await registry.close();});
   if(options.care)await runtime.configureTimeline({directory:join(directory,'timeline'),now:()=>T0+at/16});
   const glasses=await runtime.authenticate('glasses-token'),phone=await runtime.authenticate('phone-token');
   const append=async(pcm:Buffer)=>{const chunk:TrackChunk={track_id:'mic',stream_epoch:'ambient',seq:seq++,modality:'audio',format:'pcm_s16le:16000:1',
@@ -160,7 +161,7 @@ test('ambient evidence reaches real L3 through the main tool and raw erasure rem
     migration_file:fileURLToPath(new URL('../../../migrations/0009_hermes_l3.up.sql',import.meta.url))});
   const f=await fixture(t,[{text:'我周四把设计稿发给你。',speaker:'speaker:1'},
     {text:'依米，记下刚才的约定。',speaker:'owner',wake:0.2,gap_ms:500}],[{text:'记下刚才的约定。',speaker:'owner'}],{l3:database.l3});
-  t.after(async()=>{await f.runtime.close();await database.pool.query('DROP SCHEMA '+schema+' CASCADE');await database.close();});
+  scope(t).defer(async()=>{await f.runtime.close();await database.pool.query('DROP SCHEMA '+schema+' CASCADE');await database.close();});
   await f.hear();const [run]=await f.runs(1),entry=wakeOf(run!.d).context!.entries.find(e=>e.speaker_ref==='speaker:1')!,evidence=entry.evidence!;
   const original=await f.archive.locate(evidence.raw_ref,'owner'),ref={event_id:original.event_id,...evidence};
   const assertion={assertion_id:'heard-agreement',kind:'observation',subject_ref:{type:'speaker_cluster',id:'speaker:1'},predicate:'said',value:entry.text,
@@ -313,7 +314,7 @@ test('another speaker addressing Yimi stays restricted without journal context a
   await f.runtime.scheduledDelivery({captured_at:new Date().toISOString(),principal_id:'owner',device_id:'glasses',id:'guest-does-not-activate',text:'主人的提醒'});
   assert.deepEqual(outreach,['phone']);
   assert.deepEqual([runScope(run!.d),run!.native_binding!.scope,Object.hasOwn(run!,'memory_write')],['owner_uncertain','owner_uncertain',false]);
-  assert.equal(run!.guest_key,undefined);assert.deepEqual(await f.runtime.voiceConfirmations(f.phone),[]);
+  assert.equal(Object.hasOwn(run!,'guest_key'),false);assert.deepEqual(await f.runtime.voiceConfirmations(f.phone),[]);
   assert.equal(wakeOf(run!.d).text,'你好，今天几号');assert.equal(wakeOf(run!.d).context,undefined);
   assert.equal(run!.input.includes('银行'),false,'nothing of the owner\'s journal reaches a guest run');
 });
@@ -387,10 +388,10 @@ test('a wake turn is located by its device\'s fresh fix: the owner\'s run gets i
 test('reminder cannot bypass wear ranking through its original ambient device',async t=>{
   const f=await fixture(t,[{text:'周围有人说话',speaker:'speaker:1'}],[],{wear:true});
   await f.runtime.configureTimeline({directory:join(f.storage.root,'reminder-timeline')});
-  t.after(await f.runtime.watchCare(f.glasses,async()=>{assert.fail('unworn display');},undefined,undefined,undefined,undefined,undefined,
+  scope(t).defer(await f.runtime.watchCare(f.glasses,async()=>{assert.fail('unworn display');},undefined,undefined,undefined,undefined,undefined,
     {session:'continuity',deliver:async()=>{}}));
   let opened=0;
-  t.after(await f.runtime.watchAmbientVoice(f.glasses,'continuity',async()=>{opened++;return true;},{active:()=>false,identified:async()=>true}));
+  scope(t).defer(await f.runtime.watchAmbientVoice(f.glasses,'continuity',async()=>{opened++;return true;},{active:()=>false,identified:async()=>true}));
   await f.hear();assert.deepEqual(f.runtime.terminals('owner'),[]);
   await assert.rejects(f.runtime.scheduledDelivery({principal_id:'owner',device_id:'glasses',id:'unworn-reminder',text:'起来走两步',captured_at:new Date().toISOString()}),/CARE_OUTREACH_UNAVAILABLE/);
   assert.equal(opened,0);assert.deepEqual(f.runtime.timeline!.page('owner').items.map(item=>item.text),['起来走两步']);
@@ -575,7 +576,7 @@ test('frontless ambient voice identifies later short speech using the same carri
   let opened=0,wakeId='';const seen:ProcessedEvent[]=[],spoken:string[]=[];
   await f.runtime.watchAmbientVoice(f.glasses,'continuity',async wake=>{opened++;wakeId=wake.id;live=true;return true;},
     {active:()=>live,identified:async(_id,d)=>{seen.push(d);return true;}});
-  t.after(await f.runtime.watchCare(f.glasses,async()=>false,async(text,origin)=>{
+  scope(t).defer(await f.runtime.watchCare(f.glasses,async()=>false,async(text,origin)=>{
     assert.equal(origin?.voice_session_id,wakeId);assert.equal(origin?.identity,'owner');spoken.push(text);return true;
   }));
   await f.hear(1);const [first]=await f.runs(1);await f.reply(first!,'你在哪个城市？');
@@ -816,7 +817,7 @@ test(`ambient follow-up carrier is armed before ${delivery} call delivery settle
     {realtime_busy:()=>live,notify:async()=>{throw new Error('CONTROLLED_DELIVERY_FAILED');}});
   await f.runtime.watchAmbientVoice(f.glasses,'continuity',async wake=>{wakeId=wake.id;live=true;return true;},
     {active:()=>live,identified:async()=>true});
-  t.after(await f.runtime.watchCare(f.glasses,async()=>false,async(_text,origin)=>{
+  scope(t).defer(await f.runtime.watchCare(f.glasses,async()=>false,async(_text,origin)=>{
     assert.equal(origin?.voice_session_id,wakeId);assert.equal(origin?.identity,'owner');entered=true;
     if(delivery==='failed')return false;await release.promise;return true;
   }));
@@ -838,7 +839,7 @@ test(`sealed directed voice result carries its ${state} confirmation fact from d
  const f=await fixture(t,[{text:'依米，帮我查日程',speaker:'owner_uncertain',score:.52,wake:.25}],[{text:'帮我查日程',speaker:'owner_uncertain',score:.52}]);
  const spoken:{text:string;origin:import('../src/runtime.ts').VoiceResultOrigin|undefined}[]=[];
  const stop=await f.runtime.watchAmbientVoice(f.glasses,'continuity',async()=>true,{active:()=>true,identified:async()=>true});
- t.after(await f.runtime.watchCare(f.glasses,async()=>false,async(text,origin)=>{spoken.push({text,origin});return true;}));
+ scope(t).defer(await f.runtime.watchCare(f.glasses,async()=>false,async(text,origin)=>{spoken.push({text,origin});return true;}));
  await f.hear();const [run]=await f.runs(1);assert.ok(run);
  const fact=JSON.parse(run.input).voice_confirmation;assert.ok(fact&&fact.expires_at_ms>Date.now());
  const voiceId=wakeOf(run.d).voice_session_id;assert.ok(voiceId);stop();
@@ -857,7 +858,7 @@ test('sealed voice delivery refreshes the card after terminal discovery waits fo
  const f=await fixture(t,[{text:'依米，帮我查日程',speaker:'owner_uncertain',score:.52,wake:.25}],[{text:'帮我查日程',speaker:'owner_uncertain',score:.52}]);
  const spoken:import('../src/runtime.ts').VoiceResultOrigin[]=[];
  const stop=await f.runtime.watchAmbientVoice(f.glasses,'continuity',async()=>true,{active:()=>true,identified:async()=>true});
- t.after(await f.runtime.watchCare(f.glasses,async()=>false,async(_text,origin)=>{assert.ok(origin);spoken.push(origin);return true;}));
+ scope(t).defer(await f.runtime.watchCare(f.glasses,async()=>false,async(_text,origin)=>{assert.ok(origin);spoken.push(origin);return true;}));
  await f.hear();const [run]=await f.runs(1);assert.ok(run);stop();
  const fact=f.runtime.voiceConfirmationFact(run.d);assert.ok(fact);
  const runtime=f.runtime as unknown as {connectedTerminals:(principal?:string)=>Promise<unknown[]>};

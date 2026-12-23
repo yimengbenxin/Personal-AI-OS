@@ -167,7 +167,7 @@ final class LocationService: NSObject, AssistantLocationProviding {
             _ manager: CLLocationManager,
             didUpdateLocations locations: [CLLocation]
         ) {
-            let payload = locations.last.map {
+            let payloads = locations.map {
                 LocationPayload(
                     latitude: $0.coordinate.latitude,
                     longitude: $0.coordinate.longitude,
@@ -177,7 +177,7 @@ final class LocationService: NSObject, AssistantLocationProviding {
             }
             let owner = self.owner
             Task { @MainActor [weak owner] in
-                owner?.handleLocationUpdate(payload)
+                owner?.handleLocationUpdates(payloads)
             }
         }
 
@@ -386,25 +386,30 @@ final class LocationService: NSObject, AssistantLocationProviding {
         }
     }
 
-    private func handleLocationUpdate(_ payload: LocationPayload?) {
+    private func handleLocationUpdates(_ payloads: [LocationPayload]) {
         guard !locationContinuations.isEmpty else { return }
-        guard let payload,
-              CLLocationCoordinate2DIsValid(CLLocationCoordinate2D(latitude: payload.latitude, longitude: payload.longitude)),
-              payload.horizontalAccuracy.isFinite, payload.horizontalAccuracy >= 0,
-              payload.timestamp <= Date()
-        else {
-            handleLocationFailure(.invalidFix)
-            return
-        }
         guard manager.accuracyAuthorization == .fullAccuracy else { handleLocationFailure(.reducedAccuracy); return }
-        let fix = AssistantLocationObservation(localCaptureID: UUID().uuidString.lowercased(),
-            latitude: payload.latitude, longitude: payload.longitude,
-            horizontalAccuracy: payload.horizontalAccuracy, observedAt: payload.timestamp)
-        // Core Location may deliver its cache first. Keep each caller waiting for a measurement made after it asked.
-        let ready = locationContinuations.filter { payload.timestamp >= $0.requestedAt }
-        locationContinuations.removeAll { payload.timestamp >= $0.requestedAt }
-        if locationContinuations.isEmpty { stopOneShot() }
-        for item in ready { item.continuation.resume(returning: fix) }
+        let now = Date()
+        for payload in payloads.reversed() {
+            guard !locationContinuations.isEmpty else { break }
+            guard CLLocationCoordinate2DIsValid(CLLocationCoordinate2D(latitude: payload.latitude, longitude: payload.longitude)),
+                  payload.horizontalAccuracy.isFinite, payload.horizontalAccuracy >= 0 else {
+                continue
+            }
+            let delta = payload.timestamp.timeIntervalSince(now)
+            guard delta.isFinite, delta <= 2.0 else {
+                continue
+            }
+            let observedAt = delta > 0 ? now : payload.timestamp
+            let fix = AssistantLocationObservation(localCaptureID: UUID().uuidString.lowercased(),
+                latitude: payload.latitude, longitude: payload.longitude,
+                horizontalAccuracy: payload.horizontalAccuracy, observedAt: observedAt)
+            // Core Location may deliver its cache first. Keep each caller waiting for a measurement made after it asked.
+            let ready = locationContinuations.filter { observedAt >= $0.requestedAt }
+            locationContinuations.removeAll { observedAt >= $0.requestedAt }
+            if locationContinuations.isEmpty { stopOneShot() }
+            for item in ready { item.continuation.resume(returning: fix) }
+        }
     }
 
     private func handleLocationFailure(_ reason: AssistantLocationUnavailableReason) {

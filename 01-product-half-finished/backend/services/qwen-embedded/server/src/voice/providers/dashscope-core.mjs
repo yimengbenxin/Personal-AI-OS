@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: core
+ * responsibility: Configure DashScope realtime sessions and vision embedding requests.
+ * invariants: Audio uses 16 kHz input and 24 kHz output and embedding responses are byte limited.
+ * forbidden: Do not bypass the Beijing region requirement for vision embeddings.
+ * entry_usage: Build the provider with createDashscopeProvider using config, URL and instruction dependencies.
+ */
 // Modified source derived from QwenAudio/qwen-audio-agent f6dd0e3703d58e4941159c1be89447f3fcb5063a: explicit host dependencies and lifecycle boundaries.
 import { PERMISSION_DECISIONS } from '../../../../shared/permission-decisions.mjs'
 import { dashScopeDialectProfile } from '../../../../shared/realtime-model-catalog.mjs'

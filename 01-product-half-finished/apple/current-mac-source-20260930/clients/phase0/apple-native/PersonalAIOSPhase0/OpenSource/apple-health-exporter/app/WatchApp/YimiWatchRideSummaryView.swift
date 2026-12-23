@@ -24,7 +24,7 @@ struct YimiWatchRideSummaryView: View {
                 }
                 Button("完成") { workout.resetAfterTerminalState() }.buttonStyle(.borderedProminent).tint(Yimi.klein)
             }.padding(.horizontal, 8)
-        }.navigationTitle("骑行完成")
+        }.navigationTitle(workout.snapshot.state == .failed ? "骑行未完成" : "骑行完成")
     }
 }
 

@@ -4,7 +4,7 @@ import type {ActivitySaved} from './activity.ts';
 import type {StoragePort} from './memory/storage-entry.ts';
 import {canonical,check} from './contracts.ts';
 import {inTransaction,openOwnerDatabase,openReadOnlySnapshot} from './memory/owner-db-entry.ts';
-import {WorkRecords} from './work-record.ts';
+import {WorkRecords} from './activity-journal-entry.ts';
 
 export interface ActivityReference {run_id?:string;receipt_id?:string;confirmation_id?:string;via_run_id?:string;via_receipt_id?:string}
 export interface ActivityJournalIdentity {event_id:string;principal:string;card_id:string;occurred_at?:string}
@@ -26,6 +26,25 @@ CREATE INDEX IF NOT EXISTS activity_card_sequence ON events(card_id,seq);
 CREATE TABLE IF NOT EXISTS work_records(
   principal TEXT NOT NULL,work_id TEXT NOT NULL,record TEXT NOT NULL,PRIMARY KEY(principal,work_id));
 CREATE INDEX IF NOT EXISTS work_record_identity ON work_records(work_id);
+CREATE INDEX IF NOT EXISTS work_record_kind ON work_records(principal, json_extract(record, '$.kind'));
+CREATE INDEX IF NOT EXISTS work_record_origin ON work_records(principal, json_extract(record, '$.origin_processed_event_id')) WHERE json_extract(record, '$.origin_processed_event_id') IS NOT NULL;
+CREATE INDEX IF NOT EXISTS work_record_run ON work_records(principal, json_extract(record, '$.run_id')) WHERE json_extract(record, '$.run_id') IS NOT NULL;
+CREATE INDEX IF NOT EXISTS work_record_session ON work_records(principal, json_extract(record, '$.session_id')) WHERE json_extract(record, '$.session_id') IS NOT NULL;
+CREATE INDEX IF NOT EXISTS work_record_parent ON work_records(principal, json_extract(record, '$.parent_work_id')) WHERE json_extract(record, '$.parent_work_id') IS NOT NULL;
+CREATE INDEX IF NOT EXISTS work_record_session_owner ON work_records(json_extract(record, '$.session_id')) WHERE json_extract(record, '$.kind') = 'session' AND json_extract(record, '$.session_id') IS NOT NULL;
+CREATE INDEX IF NOT EXISTS work_record_run_global ON work_records(json_extract(record, '$.run_id')) WHERE json_extract(record, '$.kind') = 'run' AND json_extract(record, '$.run_id') IS NOT NULL;
+CREATE INDEX IF NOT EXISTS work_record_scope ON work_records(principal, json_extract(record, '$.scope_session_id')) WHERE json_extract(record, '$.scope_session_id') IS NOT NULL;
+CREATE INDEX IF NOT EXISTS work_record_hook_profile ON work_records(json_extract(record, '$.hook_profile'), json_extract(record, '$.kind')) WHERE json_extract(record, '$.hook_profile') IS NOT NULL;
+CREATE INDEX IF NOT EXISTS work_record_run_admission ON work_records(json_extract(record, '$.kind'), work_id) WHERE json_extract(record, '$.kind') = 'run' AND json_extract(record, '$.payload_sha256') IS NOT NULL;
+CREATE INDEX IF NOT EXISTS work_record_run_summary ON work_records(json_extract(record, '$.kind'), work_id, principal, json_extract(record, '$.session_id'), json_extract(record, '$.origin_processed_event_id'), json_extract(record, '$.run_id'), COALESCE(json_extract(record, '$.native_binding.profile_home'), 'default')) WHERE json_extract(record, '$.kind') = 'run' AND json_extract(record, '$.run_id') IS NOT NULL AND json_extract(record, '$.native_binding') IS NOT NULL;
+CREATE INDEX IF NOT EXISTS work_record_run_cancel ON work_records(json_extract(record, '$.kind'), work_id) WHERE json_extract(record, '$.kind') = 'run' AND json_extract(record, '$.cancel_requested_at_ms') IS NOT NULL;
+CREATE INDEX IF NOT EXISTS work_record_child_stop ON work_records(json_extract(record, '$.child_stop_intent.stop_id'))
+  WHERE json_extract(record, '$.kind') = 'worker' AND json_extract(record, '$.child_stop_intent.stop_id') IS NOT NULL;
+CREATE INDEX IF NOT EXISTS work_record_amendment_pending ON work_records(work_id)
+  WHERE json_extract(record, '$.kind') = 'amendment' AND json_extract(record, '$.amendment_intent') IS NOT NULL AND json_extract(record, '$.amendment_disposed') IS NULL;
+CREATE TABLE IF NOT EXISTS work_record_payloads(
+  principal TEXT NOT NULL,work_id TEXT NOT NULL,payload_kind TEXT NOT NULL,payload TEXT NOT NULL,
+  PRIMARY KEY(principal,work_id,payload_kind));
 INSERT OR IGNORE INTO meta VALUES('work_records_schema','1');
 `;
 
@@ -36,18 +55,23 @@ export class ActivityJournal {
   private readonly storage:StoragePort;
   private readonly now:()=>number;
   private ready:Promise<void>|undefined;
+  private workReady:Promise<void>|undefined;
   private readonly copy:ReturnType<typeof openReadOnlySnapshot>|undefined;
   /** `read_only`: a reader beside the live gateway queries a private copy; it never runs DDL or touches the journal's files. */
   constructor(options:{directory:string;storage:StoragePort;now?:()=>number;read_only?:boolean}) {
     this.storage=options.storage;this.now=options.now??Date.now;
     this.copy=options.read_only?openReadOnlySnapshot(join(options.directory,'activity-journal.sqlite')):undefined;
     this.db=this.copy?.db??openOwnerDatabase(options.directory,'activity-journal.sqlite',DDL,'paios.activity-journal.v1','ACTIVITY_JOURNAL');
-    this.work=new WorkRecords(this.db);
+    this.work=new WorkRecords(this.db,options.read_only??false);
+  }
+  /** Import legacy work-record origins without coupling work_records callers to legacy activity-cards reads. */
+  initializeWork():Promise<void> {
+    return this.workReady??=this.work.importOrigins(this.storage).catch(error=>{this.workReady=undefined;throw error;});
   }
   /** Read legacy files before entering a synchronous transaction. No new writes pass this gate. */
   initialize():Promise<void> {
     return this.ready??=(async()=>{
-      await this.work.importOrigins(this.storage);
+      await this.initializeWork();
       const imported=!!this.db.prepare("SELECT 1 FROM meta WHERE key='legacy_import'").get();
       const exported=this.db.prepare("SELECT value FROM meta WHERE key='legacy_export'").get() as {value:string}|undefined;
       const seen=this.db.prepare("SELECT value FROM meta WHERE key='legacy_seen'").get() as {value:string}|undefined;

@@ -4,7 +4,7 @@ import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DataPacketKind, RoomEvent } from '@livekit/rtc-node';
-import { REALTIME_ASSISTANT_MAX_PACKET_BYTES } from '../src/realtime-public-control-assistant-bridge.ts';
+import { REALTIME_ASSISTANT_MAX_PACKET_BYTES } from '../src/persistent-public-execution-owner.ts';
 import { canonical, type ProcessedEvent } from '../../../services/personal-aios-integration/src/contracts.ts';
 import { PosixStorage } from '../../../services/personal-aios-integration/src/storage.ts';
 import { RawArchive } from '../../../services/personal-aios-integration/src/archive.ts';

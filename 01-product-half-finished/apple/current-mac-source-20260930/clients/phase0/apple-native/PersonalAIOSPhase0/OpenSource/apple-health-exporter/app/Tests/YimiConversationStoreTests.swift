@@ -346,4 +346,50 @@ extension YimiConversationStoreTests {
         XCTAssertEqual(timeline.items.map(\.id), ["front", "typed", "main-later"])
         XCTAssertEqual(YimiChatRow.build(timeline.chatItems).count, 3)
     }
+
+    func testCallEndWithoutDurationAndMissingTurnRoleStaySafeAcrossConsumers() throws {
+        let base = Date(timeIntervalSince1970: 2_000)
+        let owner = "owner-1"
+        let reply = YimiItem(id: "her-1", kind: .her, text: "真实回复", date: base, via: "call",
+            callID: "call-legacy", turn: 1, role: "assistant", ownerIdentity: owner)
+        // Mirrors a legacy-cached call-end item whose optional callDuration was stripped on round-trip.
+        let legacyEnd = YimiItem(id: "call-end:legacy-hash", kind: .her, text: "通话结束",
+            date: base.addingTimeInterval(30), via: "call", callID: "call-legacy",
+            turn: nil, role: nil, ownerIdentity: owner, callDuration: nil)
+        let missingFields = YimiItem(id: "call-line-nil", kind: .her, text: "缺字段字幕",
+            date: base.addingTimeInterval(5), via: "call", callID: "call-missing",
+            turn: nil, role: nil, ownerIdentity: owner)
+        let unknownRole = YimiItem(id: "call-line-other", kind: .her, text: "未知角色字幕",
+            date: base.addingTimeInterval(6), via: "call", callID: "call-missing",
+            turn: 0, role: "system", ownerIdentity: owner)
+        let dupA = YimiItem(id: "call-dup-a", kind: .call, text: "", date: base, via: "call", callID: "call-dup")
+        let dupB = YimiItem(id: "call-dup-b", kind: .call, text: "", date: base.addingTimeInterval(1), via: "call", callID: "call-dup")
+
+        XCTAssertTrue(legacyEnd.isCallEndMarker)
+        XCTAssertFalse(reply.isCallEndMarker)
+        XCTAssertFalse(YimiItem(id: "call-end:plain", kind: .her, text: "普通消息", date: base, via: "text").isCallEndMarker)
+
+        var timeline = YimiConversationTimeline()
+        timeline.upsert(reply)
+        timeline.upsert(legacyEnd)
+        XCTAssertEqual(timeline.callLines("call-legacy").map(\.id), ["her-1"])
+        XCTAssertEqual(timeline.latestAssistantItem(ownerIdentity: owner)?.id, "her-1")
+
+        let scope = WatchBindingScope(watch_device_id: "00000000-0000-4000-8000-000000000001", pair_version: "1")
+        let relayState = WatchRelaySources(ownerIdentity: owner, ownerPairingIdentity: owner,
+            items: timeline.items, question: nil, errands: [], care: nil, payments: [], serverReachable: true)
+            .state(revision: 1, scope: scope, currentOwner: { principal, _ in principal == owner })
+        XCTAssertEqual(relayState.latest?.card_id, "her-1")
+
+        let rows = YimiChatRow.build([reply, legacyEnd, missingFields, unknownRole, dupA, dupB])
+        guard case .call(let legacySection) = rows[0] else { return XCTFail("Expected legacy call section") }
+        XCTAssertEqual(legacySection.lines.map(\.id), ["her-1"])
+        XCTAssertEqual(legacySection.end?.id, "call-end:legacy-hash")
+        XCTAssertTrue(legacySection.accessibilityLabel(localDevice: "mac", live: false).contains("1句"))
+
+        guard case .call(let missingSection) = rows[1] else { return XCTFail("Expected missing-field call section") }
+        XCTAssertEqual(missingSection.lines.map(\.id), ["call-line-other", "call-line-nil"])
+        guard case .call(let dupSection) = rows[2] else { return XCTFail("Expected duplicate-callID section") }
+        XCTAssertEqual(dupSection.callID, "call-dup")
+    }
 }

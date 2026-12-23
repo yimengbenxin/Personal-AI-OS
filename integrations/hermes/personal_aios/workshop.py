@@ -3,13 +3,11 @@ import io
 import json
 import os
 import re
-import ssl
 import time
 import uuid
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import urlsplit
-from urllib.request import Request, HTTPSHandler, HTTPRedirectHandler, build_opener
+from urllib.request import Request, ProxyHandler, HTTPRedirectHandler, build_opener
 
 
 class _NoBuilderRedirect(HTTPRedirectHandler):
@@ -26,8 +24,14 @@ def builder_body_limit(path):
 
 def builder_config():
     return {'builder_url': os.environ.get('PAIOS_BUILDER_URL'),
-            'builder_token_file': os.environ.get('PAIOS_BUILDER_TOKEN_FILE', '/run/secrets/workshop-builder.key'),
-            'builder_ca_file': os.environ.get('PAIOS_BUILDER_CA_FILE', '/run/secrets/workshop-builder.crt')}
+            'builder_token_file': os.environ.get('PAIOS_BUILDER_TOKEN_FILE', '/run/builder-credentials/workshop-builder.key')}
+
+
+def _loopback_builder_url(value):
+    match = re.fullmatch(r'http://127\.0\.0\.1:([1-9][0-9]{0,4})/?', value) if isinstance(value, str) else None
+    if not match or int(match.group(1)) > 65535:
+        raise ValueError('The builder requires http://127.0.0.1:<port>')
+    return value.rstrip('/')
 
 
 def builder_request(path, body, config=None, timeout=660):
@@ -48,13 +52,11 @@ def builder_request(path, body, config=None, timeout=660):
     config = config if config is not None else builder_config()
     if not config.get('builder_url'):
         raise ValueError('Remote builder is not configured')
-    if urlsplit(config['builder_url']).scheme != 'https':
-        raise ValueError('The builder requires pinned HTTPS')
-    context = ssl.create_default_context(cafile=config['builder_ca_file'])
-    request = Request(config['builder_url'].rstrip('/') + path, payload,
+    base = _loopback_builder_url(config['builder_url'])
+    request = Request(base + path, payload,
         headers={'Content-Type': 'application/json',
                  'Authorization': 'Bearer ' + Path(config['builder_token_file']).read_text().strip()})
-    opener = build_opener(HTTPSHandler(context=context), _NoBuilderRedirect())
+    opener = build_opener(ProxyHandler({}), _NoBuilderRedirect())
     try:
         with opener.open(request, timeout=timeout) as response:
             payload = response.read()
@@ -146,7 +148,11 @@ def register(ctx, provider=None, registry=None):
                 'required': ['query'], 'additionalProperties': False}}, find)
 
     def hub(args, **kwargs):
-        action, value = args['action'], args['value']
+        action = args['action']
+        if action == 'build':
+            return json.dumps({'success': False, 'error_code': 'native_coding_enabled',
+                'error': '自造工具已改为原生编码流程：请直接通过 tool_search 加载 terminal/file/execute_code/skill_manage 在 /workshop/tools/<名>/ 编写、验证并保存技能。'}, ensure_ascii=False)
+        value = args['value']
         service = builder_config()
         if action == 'find':
             return find({'query': value}, **kwargs)
@@ -183,28 +189,28 @@ def register(ctx, provider=None, registry=None):
                 raise ValueError('Product rollback requires the current owner request')
             # Admission owns the utterance and attribution, including delegated tool calls and voice turns.
             request_id = uuid.uuid4().hex[:12]
-            (spool / 'rollback' / (request_id + '.json')).write_text(json.dumps(
-                {'request_id': request_id, 'reason': words, 'requested_at': time.time()}, ensure_ascii=False), encoding='utf-8')
+            target = spool / 'rollback' / f'{request_id}.json'
+            pending = target.with_name(f'.{request_id}.json.tmp')
+            with pending.open('w', encoding='utf-8') as handle:
+                json.dump({'request_id': request_id, 'reason': words, 'requested_at': time.time()}, handle, ensure_ascii=False)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(pending, target)
             publish_receipt(provider, 'release:rollback-request', status_receipt({'state': 'queued'}, 'rollback-' + request_id))
             return json.dumps({'request_id': 'rollback-' + request_id, 'status': 'queued'})
-        if action in {'repair', 'build'} and not service.get('builder_url'):
-            return json.dumps({'success': False, 'error_code': 'builder_not_configured', 'error': '还没有配置构建机'}, ensure_ascii=False)
         if action == 'repair':
+            if not service.get('builder_url'):
+                return json.dumps({'success': False, 'error_code': 'builder_not_configured', 'error': '还没有配置构建机'}, ensure_ascii=False)
             from .call_context import tool_context
             origin = tool_context(provider).get('origin')
             if origin is None:
-                raise ValueError('Product repairs require an admitted build origin; create a build task with paios_schedule first')
+                raise ValueError('Product repairs require an admitted build origin; create a build task with paios_scheduled_task first')
             return json.dumps(builder_request('/repair', {'input': value, 'origin': origin}, service, timeout=3600), ensure_ascii=False)
         from hermes_constants import get_hermes_home, set_hermes_home_override, reset_hermes_home_override
         from .tool_lifecycle import ToolLifecycle, _files
-        if registry is not None and action in {'build', 'test', 'promote', 'monitor', 'status', 'revert'} and (
+        if registry is not None and action in {'test', 'promote', 'monitor', 'status', 'revert'} and (
                 action not in {'test', 'promote'} or len(value) == 64):
             lifecycle = ToolLifecycle(None, registry=registry)
-            if action == 'build':
-                existing = lifecycle.status(args['name'])
-                candidate = builder_request('/capability-build', {'input': value, 'name': args['name'],
-                    'files': existing.get('files', {})}, service)
-                return json.dumps({**candidate, **lifecycle.stage(candidate['name'], candidate['files'])}, ensure_ascii=False)
             return json.dumps(getattr(lifecycle, action)(value), ensure_ascii=False)
         from .call_context import tool_context
         home = get_hermes_home()
@@ -217,31 +223,23 @@ def register(ctx, provider=None, registry=None):
                 return builder_request('/test', _files(root), service)
             finally:
                 reset_hermes_home_override(token)
+        if action == 'install':
+            candidate = builder_request('/hub', {'action': action, 'value': value}, service)
         token = set_hermes_home_override(binding['publication_home'])
         try:
             lifecycle = ToolLifecycle(verify)
-            if action in {'build', 'install'}:
-                files = _files(lifecycle._skill(args['name'])) if action == 'build' else {}
+            if action == 'install':
+                result = {**{key: candidate[key] for key in ('run_id', 'output') if key in candidate},
+                          **lifecycle.stage(candidate['name'], candidate['files'], expected_previous={})}
             else:
                 result = getattr(lifecycle, action)(value)
         finally:
             reset_hermes_home_override(token)
-        if action in {'build', 'install'}:
-            route, body = ('/build', {'input': value, 'name': args['name'], 'files': files}) if action == 'build' else (
-                '/hub', {'action': 'install', 'value': value})
-            candidate = builder_request(route, body, service)
-            token = set_hermes_home_override(binding['publication_home'])
-            try:
-                result = {**{key: candidate[key] for key in ('run_id', 'output') if key in candidate},
-                          **lifecycle.stage(candidate['name'], candidate['files'], expected_previous=files)}
-            finally:
-                reset_hermes_home_override(token)
         return json.dumps(result, ensure_ascii=False)
 
     ctx.register_tool('skills_hub', 'skills_hub', {
-        'name': 'skills_hub', 'description': 'Discover reusable skills; build a standard capability package with the isolated builder, then test and promote the checked candidate. Package registration validates manifests, secrets, receipts, effects and offline egress before direct publication. status and monitor read platform package evidence; revert restores the most recent package version without restarting Hermes. Legacy skill candidates retain their budget measurements and test flow. repair, release_decide, release_status and release_rollback use the separate protected product release flow.',
+        'name': 'skills_hub', 'description': 'Find, search, inspect or install Hub skills. Manage existing packages with approve, test, promote, monitor, status and revert. Use repair, release_status, release_decide and release_rollback only for protected product releases.',
         'parameters': {'type': 'object', 'properties': {
-            'action': {'type': 'string', 'enum': ['find', 'search', 'inspect', 'install', 'build', 'approve', 'test', 'promote', 'monitor', 'status', 'revert', 'repair', 'release_status', 'release_decide', 'release_rollback']},
-            'name': {'type': 'string', 'description': 'Bare reusable skill name for build.'},
-            'value': {'type': 'string', 'description': 'Search query, skill identifier, data-free build or repair request, pending_id for test/promote, skill name for status/revert, request_id for release_status, or a summary for release_rollback (owner words come from the admitted run).'}},
+            'action': {'type': 'string', 'enum': ['find', 'search', 'inspect', 'install', 'approve', 'test', 'promote', 'monitor', 'status', 'revert', 'repair', 'release_status', 'release_decide', 'release_rollback']},
+            'value': {'type': 'string', 'description': 'Search query, skill identifier, data-free repair request, pending_id for test/promote, skill name for status/revert, request_id for release_status, or a summary for release_rollback (owner words come from the admitted run).'}},
             'required': ['action', 'value'], 'additionalProperties': False}}, hub)

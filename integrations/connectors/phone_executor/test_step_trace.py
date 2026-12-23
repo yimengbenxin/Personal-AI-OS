@@ -112,7 +112,7 @@ class TraceRegression(unittest.IsolatedAsyncioTestCase):
             return {"success": False, "answer": "fixture failed"}
         with mock.patch.object(server, "_online", return_value=True), mock.patch.object(server, "_errand_task", errand):
             started = await server.phone_task("read fixture", principal_id="owner", self_check_of="failure-123",
-                effect={"kind": "read", "task_type": "read", "requested": True})
+                task_type="read")
             jid = started["job_id"]
             marker = json.loads(Path(self.folder.name, f"{jid}.running.json").read_text())
             self.assertEqual(marker["self_check_of"], "failure-123")

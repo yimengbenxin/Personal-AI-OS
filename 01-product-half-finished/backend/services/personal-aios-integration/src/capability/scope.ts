@@ -2,6 +2,11 @@ import {readFileSync} from 'node:fs';
 import type {EffectKind} from '../../../../../../capability/sdk/ts/receipt.ts';
 
 const policy=JSON.parse(readFileSync(new URL('../../../../../../capability/contracts/native-tool-scope.v1.json',import.meta.url),'utf8'));
+export const TOOL_EXPOSURE:Readonly<{
+  bridge_tools:readonly string[];listing:'off'|'auto';
+  scopes:Readonly<Record<'owner'|'build'|'guest'|'owner_uncertain'|'care',
+    {readonly mode:'direct'}|{readonly mode:'two_layer';readonly direct_core_tools:readonly string[];readonly deferred_core_tools:readonly string[]}>>;
+}>=Object.freeze(policy.tool_exposure);
 export const NATIVE_SCOPE_TOOLS:Readonly<Record<string,readonly string[]>>=Object.freeze(policy.restricted_tools);
 export const CONVERSATION_TOOLS:ReadonlySet<string>=new Set(policy.conversation_tools);
 export const CONVERSATION_TOOL_ACTIONS:Readonly<Record<string,readonly string[]>>=Object.freeze(policy.conversation_tool_actions??{});

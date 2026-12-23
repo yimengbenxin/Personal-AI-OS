@@ -162,7 +162,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
     async def job(self, intent=None):
         goal = '从当前页面继续：核对同一订单，只读，不下单、付款或修改订单。' if intent is None else (
             '从当前页面继续：沿同一订单付款，不重新下单。' if self.phone._cashier else '买一杯奶茶，到付款。')
-        started = await self.phone.phone_task(goal, payment_intent=intent, app='千问', principal_id='owner', effect={"kind": "external" if intent else "read", "task_type": "purchase_errand" if intent else "reconcile_order", "requested": True})
+        started = await self.phone.phone_task(goal, payment_intent=intent, app='千问', principal_id='owner', task_type="purchase_errand" if intent else "reconcile_order")
         return started['job_id'], self.phone._jobs[started['job_id']]['task']
 
     async def payment(self, terminal='paid'):

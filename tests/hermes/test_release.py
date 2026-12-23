@@ -3,12 +3,14 @@ import argparse
 from datetime import timedelta
 import fcntl
 from contextlib import contextmanager, nullcontext
+import io
 import json
 import os
 import signal
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -66,7 +68,7 @@ def test_start_surfaces_migration_failure_with_non_json_output(tmp_path, monkeyp
         if command[0] == 'run':
             raise failure
     with pytest.raises(subprocess.CalledProcessError) as caught:
-        release.start(SimpleNamespace(suffix=''), tmp_path, run, {})
+        release.start(SimpleNamespace(suffix=''), tmp_path, run, {}, migrate=True)
     assert caught.value is failure
 
 
@@ -336,6 +338,8 @@ def repo(tmp_path):
     (work / 'deploy/cloud').mkdir(parents=True)
     (work / 'deploy/cloud/build.sh').write_text('#!/bin/sh\n')
     (work / 'deploy/cloud/build.sh').chmod(0o755)
+    roles = json.loads((ROOT / 'deploy/cloud/release-contract.json').read_text())['service_roles']
+    (work / 'deploy/cloud/release-contract.json').write_text(json.dumps({'service_roles': roles}))
     (work / 'scripts/call-handoff-eval').mkdir(parents=True)
     (work / 'scripts/call-handoff-eval/eval.py').write_text('print(1)\n')
     (work / 'integrations').mkdir()
@@ -351,7 +355,7 @@ def repo(tmp_path):
 
 def test_source_equals_the_whole_docker_context_two_way_with_kinds(repo):
     target, receipt = release_source.materialize(repo.bare, repo.base, repo.releases)
-    assert receipt['build_inputs_equal'] and receipt['docker_inputs'] == 6
+    assert receipt['build_inputs_equal'] and receipt['docker_inputs'] == 7
     assert json.loads((target / '.release/source.json').read_text())['commit'] == repo.base
     # Ignored paths and release state never count.
     (target / 'integrations/node_modules').mkdir()
@@ -403,26 +407,124 @@ def test_suites_gate_on_new_failure_names_and_never_pass_an_unexplained_exit(tmp
     state.mkdir()
     release_build.write(state / 'build.json', {'images': {r: {'id': IMAGE[r]} for r in IMAGE}})
     baseline = tmp_path / 'baseline.json'
-    baseline.write_text(json.dumps({'suites': {'gateway': {'failures': ['known flaky']}}}))
+    baseline.write_text(json.dumps({'suites': {'gateway': {'failures': ['known flaky']}, 'memory': {'failures': ['retired suite']}}}))
     logs = {'gateway': (1, '✖ known flaky (12ms)\n✖ new break (3.1ms)\n'),
             'hermes': (1, 'FAILED tests/hermes/test_x.py::test_y - x\nERROR tests/hermes/test_z.py::test_fixture - missing\n'),
-            'native-gateway': (1, '✖ known flaky (12ms)\n'), 'native-integration': (0, ''),
-            'executor': (1, 'Traceback\n'), 'integration': (0, ''), 'platform-data': (0, '')}
+            'native-gateway': (1, '✖ known flaky (12ms)\n'),
+            'executor': (1, 'Traceback\n')}
     def fake_run(command, **options):
         workdir = command[command.index('-w') + 1]
         name = next(n for n, (_, path, cmd) in release_build.SUITES.items() if path == workdir and cmd == command[-1])
-        code, out = logs[name]
+        code, out = logs.get(name, (0, ''))
         return SimpleNamespace(returncode=code, stdout=out, stderr='')
     with patch.object(release_build, 'pytest_cache', return_value='vol'), \
             patch.object(release_build, 'suite_backend', side_effect=lambda image: nullcontext('backend')), \
             patch('subprocess.run', side_effect=fake_run):
         result = release_build.suites({'repo': '/source.git'}, tmp_path, baseline, model_source='fixture-models')
     assert not result['passed']
+    assert 'memory' not in result['suites']
     assert result['suites']['gateway']['new_failures'] == ['new break']
     assert result['suites']['hermes']['new_failures'] == ['tests/hermes/test_x.py::test_y', 'tests/hermes/test_z.py::test_fixture']
     assert result['suites']['native-gateway']['new_failures'] == []
     assert result['suites']['executor']['unexplained_failure']
     assert json.loads((state / 'suites.json').read_text())['passed'] is False
+
+
+def test_release_images_reads_build_or_env_and_rejects_unknown(tmp_path):
+    from_build = tmp_path / 'from-build'
+    (from_build / '.release').mkdir(parents=True)
+    release_build.write(from_build / '.release/build.json', {'images': {r: {'id': IMAGE[r]} for r in IMAGE}})
+    assert release_build.release_images(from_build) == {'gateway': IMAGE['gateway'], 'hermes': IMAGE['hermes']}
+
+    from_env = tmp_path / 'from-env'
+    (from_env / '.release').mkdir(parents=True)
+    (from_env / '.release/env').write_text(
+        f"# comment\n{release_migrations.image_variable('gateway')}={IMAGE['gateway']}\n"
+        f"{release_migrations.image_variable('hermes')}={IMAGE['hermes']}\n")
+    assert release_build.release_images(from_env) == {'gateway': IMAGE['gateway'], 'hermes': IMAGE['hermes']}
+
+    for name, setup in (
+        ('missing', lambda d: None),
+        ('mutable-env', lambda d: ((d / '.release').mkdir(),
+            (d / '.release/env').write_text(f"PAIOS_GATEWAY_IMAGE=paios-gateway:0.1.7\nPAIOS_HERMES_IMAGE={IMAGE['hermes']}\n"))),
+        ('partial-env', lambda d: ((d / '.release').mkdir(),
+            (d / '.release/env').write_text(f"PAIOS_GATEWAY_IMAGE={IMAGE['gateway']}\n"))),
+        ('bad-build', lambda d: ((d / '.release').mkdir(), release_build.write(d / '.release/build.json',
+            {'images': {'gateway': {'id': 'paios-gateway:tag'}, 'hermes': {'id': IMAGE['hermes']}}}))),
+    ):
+        bad = tmp_path / name
+        bad.mkdir()
+        setup(bad)
+        with pytest.raises(ValueError, match='RELEASE_IMAGES_UNKNOWN'):
+            release_build.release_images(bad)
+
+
+def test_baseline_reuses_measures_once_and_forbids_self_comparison(tmp_path):
+    current, target = tmp_path / 'releases/cur', tmp_path / 'releases/cand'
+    for rel in (current, target):
+        (rel / '.release').mkdir(parents=True)
+    (current / '.release/env').write_text(f"PAIOS_GATEWAY_IMAGE={IMAGE['gateway']}\nPAIOS_HERMES_IMAGE={IMAGE['hermes']}\n")
+    link = tmp_path / 'current'
+    point(tmp_path, 'current', current)
+
+    with pytest.raises(ValueError, match='SUITES_TARGET_IS_CURRENT'):
+        release_build.baseline({'repo': '/source.git'}, link, current, model_source='models')
+
+    def fake_run(command, **options):
+        workdir = command[command.index('-w') + 1]
+        name = next(n for n, (_, path, cmd) in release_build.SUITES.items() if path == workdir and cmd == command[-1])
+        return SimpleNamespace(returncode=1 if name == 'gateway' else 0,
+                               stdout='✖ known container issue (12ms)\n' if name == 'gateway' else '', stderr='')
+    with patch.object(release_build, 'pytest_cache', return_value='vol'), \
+            patch.object(release_build, 'suite_backend', side_effect=lambda image: nullcontext('backend')), \
+            patch('subprocess.run', side_effect=fake_run) as mocked:
+        measured = release_build.baseline({'repo': '/source.git'}, link, target, model_source='models')
+        assert measured == current.resolve() / '.release/suites.json'
+        saved = json.loads(measured.read_text())
+        assert saved['baseline'] is None and saved['images'] == {'gateway': IMAGE['gateway'], 'hermes': IMAGE['hermes']}
+        assert saved['suites']['gateway']['failures'] == ['known container issue']
+        first_calls = mocked.call_count
+        reused = release_build.baseline({'repo': '/source.git'}, link, target, model_source='models')
+        assert reused == measured and mocked.call_count == first_calls
+
+
+def test_candidate_staging_measures_missing_current_baseline_before_judging_candidate(tmp_path, repo, monkeypatch):
+    (repo.work / 'integrations/tool.py').write_text('x = 5\n')
+    git(repo.work, 'commit', '-q', '-am', 'repair')
+    request = tmp_path / 'requests/0123456789ab'
+    request.mkdir(parents=True)
+    (request / 'candidate.patch').write_text(git(repo.work, 'format-patch', '--binary', '--stdout', repo.base + '..HEAD') + '\n')
+    (request / 'request.json').write_text(json.dumps({'request_id': request.name, 'base': repo.base}))
+    old, _ = release_source.materialize(repo.bare, repo.base, repo.releases)
+    (old / '.release/env').write_text(f"PAIOS_GATEWAY_IMAGE={IMAGE['gateway']}\nPAIOS_HERMES_IMAGE={IMAGE['hermes']}\n")
+    point(tmp_path, 'current', old)
+    host = release.Host({'stage': 'staging', 'root': str(tmp_path), 'repo': str(repo.bare),
+                         'requests': str(request.parent), 'exchange': str(tmp_path / 'exchange')})
+    host.state = tmp_path
+    (tmp_path / 'exchange').mkdir()
+    release_build.write(tmp_path / 'exchange/production.json', {'commit': repo.base})
+    monkeypatch.setattr(release.release_parity, 'ensure', lambda selected, lock: {'commit': repo.base})
+    monkeypatch.setattr(host, 'refresh_base', lambda: None)
+    monkeypatch.setattr(host, 'model_source', lambda: 'fixture-models')
+    monkeypatch.setattr(release_build, 'build', lambda config, target: release_build.write(
+        target / '.release/build.json', {'images': {r: {'id': IMAGE[r]} for r in IMAGE}}))
+    seen = []
+    def fake_suites(config, target, base, *, model_source):
+        seen.append((Path(target).resolve(), Path(base).resolve() if base else None))
+        known = set(json.loads(Path(base).read_text())['suites']['gateway']['failures']) if base else set()
+        fails = ['preexisting failure']
+        value = {'passed': not (set(fails) - known), 'baseline': str(base) if base else None,
+                 'suites': {'gateway': {'failures': fails, 'new_failures': sorted(set(fails) - known)}}}
+        release_build.write(Path(target) / '.release/suites.json', value)
+        return value
+    monkeypatch.setattr(release_build, 'suites', fake_suites)
+    monkeypatch.setattr(release, 'stage', lambda selected, target, snap, lock: {'commit': host.commit(target), 'images': IMAGE})
+    monkeypatch.setattr(release.release_transfer, 'export', lambda *a: {'package': 'pkg', 'delta_bytes': 1, 'reused_bytes': 2})
+    result = release.candidate(host, request)
+    assert result['state'] == 'accepted' and result['steps']['suites'] == 'passed'
+    assert len(seen) == 2
+    assert seen[0] == (old.resolve(), None)
+    assert seen[1][1] == old.resolve() / '.release/suites.json'
 
 
 def test_hermes_suite_reads_backend_and_native_dependencies_from_the_gateway_candidate(tmp_path, monkeypatch):
@@ -485,13 +587,13 @@ def test_hermes_suite_reads_backend_and_native_dependencies_from_the_gateway_can
                 assert env['PAIOS_HERMES_PYTHON'] == env['PAIOS_NATIVE_TEST_PYTHON'] == '/opt/hermes/.venv/bin/python'
                 assert f'type=volume,src={volume},dst={release_build.BACKEND},volume-subpath=backend,readonly' in command
                 assert (volume / 'backend' / module).read_text() == 'candidate visual source'
-            if '/opt/paios-phone/bin/python' in command[-1]:
+            if name == 'executor':
                 assert f'type=volume,src={volume},dst={release_build.BACKEND},volume-subpath=backend,readonly' in command
                 assert (volume / 'backend' / module).read_text() == 'candidate visual source'
                 assert env['PAIOS_TEST_CJK_FONT'] == '/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc'
             else:
                 assert 'PAIOS_TEST_CJK_FONT' not in env
-            if command[command.index('-w') + 1] == '/opt/paios':
+            if name == 'hermes':
                 assert '/source.git:/opt/paios/.git:ro' in command
                 assert env['GIT_CONFIG_VALUE_0'] == '/opt/paios'
                 assert f'type=volume,src={volume},dst={release_build.BACKEND},volume-subpath=backend,readonly' in command
@@ -505,14 +607,14 @@ def test_hermes_suite_reads_backend_and_native_dependencies_from_the_gateway_can
                 return SimpleNamespace(returncode=1, stdout='FAILED tests/hermes/test_cloud_init.py::visual - fixture\n', stderr='')
             return SimpleNamespace(returncode=0, stdout='', stderr='')
         return SimpleNamespace(stdout='')
-    def cache(image, candidate):
+    def cache(image, candidate, mirrors):
         assert image == IMAGE['hermes'] and candidate == tmp_path
         return 'pytest'
     monkeypatch.setattr(release_build, 'pytest_cache', cache)
     monkeypatch.setattr(release_build.subprocess, 'run', run)
     result = release_build.suites({'repo': '/source.git'}, tmp_path, model_source='fixture-models')
     assert observed == ['candidate visual source', 'candidate native library']
-    assert checked == {'gateway', 'integration', 'platform-data', 'native-gateway', 'native-integration', 'hermes', 'executor'}
+    assert checked == set(release_build.SUITES)
     assert not result['passed'] and not volume.exists()
 
 
@@ -556,6 +658,7 @@ def test_failed_pytest_cache_install_is_removed_so_the_next_run_retries(tmp_path
 def test_release_suites_come_from_the_list_and_keep_their_commands():
     backend = '/opt/paios/01-product-half-finished/backend'
     node = 'node --test --test-concurrency=1 --test-reporter=spec'
+    python_test = 'PYTHONPATH=/opt/release-pytest:/opt/hermes:/opt/paios /opt/hermes/.venv/bin/python -m pytest -q -p no:cacheprovider'
     care = '^legacy care run tools retain native isolation across provider HTTP$'
     assert release_build.SUITES == {
         'gateway': ('gateway', backend + '/phase0/gateway', node + ' tests/!(mac-product-provision-config|self-mcp).test.ts'),
@@ -572,6 +675,14 @@ def test_release_suites_come_from_the_list_and_keep_their_commands():
         'hermes': ('hermes', '/opt/paios', 'PYTHONPATH=/opt/release-pytest:/opt/hermes /opt/hermes/.venv/bin/python -m pytest -q -p no:cacheprovider tests/hermes/'),
         'executor': ('hermes', '/opt/paios/integrations/connectors/phone_executor',
                      '/opt/paios-phone/bin/python -m unittest discover -p "test_*.py"'),
+        'realtime-core': ('gateway', backend + '/services/realtime-core', node + ' --experimental-strip-types tests/*.test.ts'),
+        'capability-node': ('gateway', '/opt/paios/capability/packages', node + ' */tests/*.test.ts'),
+        'call-handoff-eval': ('gateway', '/opt/paios/scripts/call-handoff-eval', node + ' *.test.mjs'),
+        'contracts': ('hermes', backend + '/phase0/contracts', python_test + ' --import-mode=importlib demo_v0*/tests/test_*.py'),
+        'deploy-cloud': ('hermes', '/opt/paios/deploy/cloud',
+                         python_test + ' test_*.py staging/test_*.py staging/exam/test_*.py openai-connect-relay/test_*.py'),
+        'capability-packages': ('hermes', '/opt/paios',
+                                '/opt/paios-phone/bin/python -m unittest capability/packages/*/tests/test_*.py'),
     }
     # A suite the list holds either runs in her suite stage or says why it does not.
     listed = release_build.LISTED
@@ -630,6 +741,40 @@ def test_accept_binds_build_suites_and_staging_to_one_image_set(tmp_path):
         release_build.accept(tmp_path, {**staged, 'regression_passed': False})
 
 
+def test_cmd_accept_promotes_local_suites_and_guards_staging_hosts(tmp_path, monkeypatch, capsys):
+    root = tmp_path / 'root'
+    cand = root / 'releases/cand'
+    state = cand / '.release'
+    state.mkdir(parents=True)
+    release_build.write(state / 'source.json', {'schema': 'paios.release-source.v1', 'commit': 'c' * 40})
+    release_build.write(state / 'build.json', {'commit': 'c' * 40, 'images': {r: {'id': IMAGE[r]} for r in IMAGE}})
+    release_build.write(state / 'suites.json', {'passed': True, 'images': {k: IMAGE[k] for k in ('gateway', 'hermes')}})
+    lock_dir = tmp_path / 'lock'
+    lock_dir.mkdir()
+    host = release.Host({'root': str(root), 'stage': 'production', 'project': 'single', 'profiles': ['single-host']})
+    monkeypatch.setattr(host, 'lock_path', lambda: lock_dir / 'release.lock')
+    release.cmd_accept(host, argparse.Namespace(release='cand'))
+    out = json.loads(capsys.readouterr().out)
+    assert out['stage'] == {'kind': 'local-suites'}
+    assert out['staged_images'] is None and out['snapshot'] is None and out['raw_media_verified'] is False
+    assert out['commit'] == 'c' * 40 and out['images'] == IMAGE
+    assert json.loads((state / 'accepted.json').read_text()) == out
+
+    # Staging hosts with snapshot_settings must refuse local accept before touching the lock.
+    staging_host = release.Host({'root': str(root), 'stage': 'staging', 'project': 'bj',
+                                 'profiles': ['staging'], 'snapshot_settings': '/etc/paios/staging.json'})
+    with pytest.raises(ValueError, match='ACCEPT_REQUIRES_STAGING'):
+        release.cmd_accept(staging_host, argparse.Namespace(release='cand'))
+
+    # Failed suites or drifted tested images are refused.
+    release_build.write(state / 'suites.json', {'passed': False, 'images': {k: IMAGE[k] for k in ('gateway', 'hermes')}})
+    with pytest.raises(ValueError, match='GATE_FAILED'):
+        release.cmd_accept(host, argparse.Namespace(release='cand'))
+    release_build.write(state / 'suites.json', {'passed': True, 'images': {'gateway': IMAGE['front'], 'hermes': IMAGE['hermes']}})
+    with pytest.raises(ValueError, match='CANDIDATE_DRIFT'):
+        release.cmd_accept(host, argparse.Namespace(release='cand'))
+
+
 def test_drain_asks_the_gateway_call_authority_and_ignores_presence_rooms_and_persisted_completions():
     calls = []
     resources = {'schema': 'paios.gateway.resources.v1', 'terminals': [{'resources': {'call': {'camera': 'idle'}}}]}
@@ -660,17 +805,21 @@ class Stack:
         self.root = tmp_path / 'paios'
         self.events, self.started = [], []
         if not existing:
+            contract = json.dumps({'service_roles': json.loads((ROOT / 'deploy/cloud/release-contract.json').read_text())['service_roles']})
             for name in ('old', 'cand'):
                 state = self.root / 'releases' / name / '.release'
                 state.mkdir(parents=True)
                 (state / 'env').write_text('PAIOS_SECRETS_DIR=/s\nPAIOS_GATEWAY_IMAGE=old\n')
+                cloud = self.root / 'releases' / name / 'deploy/cloud'
+                cloud.mkdir(parents=True, exist_ok=True)
+                (cloud / 'release-contract.json').write_text(contract)
             point(self.root, 'current', self.root / 'releases/old')
             release_build.write(self.root / 'releases/cand/.release/accepted.json', {'commit': 'c' * 40, 'images': IMAGE})
         self.host = release.Host({'stage': 'production', 'root': str(self.root), 'project': 'paios', 'profiles': ['production']})
         self.host.state = tmp_path / 'state'
         if not existing:
             self.host.state.mkdir()
-        def start(host, rel, run, receipt):
+        def start(host, rel, run, receipt, before_services=None, migrate=False):
             self.started.append(rel.name)
             if fail_start and rel.name == 'cand':
                 raise RuntimeError('CORE_POSTCHECK_FAILED')
@@ -682,7 +831,10 @@ class Stack:
         monkeypatch.setattr(release_checks, 'drain', lambda run, suffix='', **kwargs: {'passed': True})
         monkeypatch.setattr(release_checks, 'postcheck', lambda *a, **k: {'passed': True})
         monkeypatch.setattr(release_build, 'image_id', lambda ref: ref if loaded else 'sha256:' + '0' * 64)
-        definition = {'services': {'postgres': {'command': ['postgres', '-p', '5432'], 'environment': {'POSTGRES_USER': 'u', 'POSTGRES_DB': 'd'}}}}
+        monkeypatch.setattr(release.release_compose, 'image_id', lambda ref: ref if loaded else 'sha256:' + '0' * 64)
+        definition = {'services': {
+            'gateway': {'image': IMAGE['gateway']},
+            'postgres': {'command': ['postgres', '-p', '5432'], 'environment': {'POSTGRES_USER': 'u', 'POSTGRES_DB': 'd'}}}}
         monkeypatch.setattr(release.Host, 'definition', lambda host, rel: definition)
         monkeypatch.setattr(release.Host, 'runner', lambda host, rel: (lambda args, **o: self.events.append(args[0])))
 
@@ -698,10 +850,214 @@ def test_switch_prepares_rollback_before_any_change_and_arms_after_postcheck(tmp
     assert stack.events.index('prepare') < stack.events.index('stop') < stack.events.index('arm')
     assert receipt['watchdog'] == 'armed' and stack.started == ['cand']
     env = (stack.root / 'releases/cand/.release/env').read_text()
-    assert 'PAIOS_GATEWAY_IMAGE=' + IMAGE['gateway'] in env and 'PAIOS_SECRETS_DIR=/s' in env
+    assert ('PAIOS_GATEWAY_IMAGE=' + IMAGE['gateway'] in env and 'PAIOS_SECRETS_DIR=/s' in env
+            and 'PAIOS_RELEASE_ROOT=' + str(stack.root) in env)
     assert (stack.root / 'releases/cand/.release' / f"switch-{receipt['release_id']}.json").exists()
     events = [json.loads(line)['event'] for line in (stack.host.state / 'events.jsonl').read_text().splitlines()]
     assert events == ['switch_started', 'switch_passed']
+
+
+@pytest.fixture
+def images_request(tmp_path, monkeypatch, repo):
+    stack = Stack(tmp_path, monkeypatch)
+    stack.host.config['repo'] = str(repo.bare)
+    (stack.host.state / 'release.lock').touch()
+    current = stack.host.release('current')
+    secrets = tmp_path / 'secrets'
+    capability = tmp_path / 'secrets-capability'
+    for path in (secrets, capability):
+        path.mkdir(mode=0o700)
+        (path / 'original').write_bytes(b'fixture')
+    env = current / '.release/env'
+    env.write_text(f'PAIOS_SECRETS_DIR={secrets}\n' + '\n'.join(
+        f'PAIOS_{role.upper()}_IMAGE={image}' for role, image in IMAGE.items()) + '\n')
+    cloud = repo.work / 'deploy/cloud'
+    (cloud / 'Dockerfile.gateway').write_text('FROM scratch\nCOPY \\\n deploy/cloud/build.sh /build.sh\n')
+    (cloud / 'cloud.json').write_text('{"capability_packages": {}, "other": true}')
+    (cloud / 'compose.yaml').write_text('{"services":{"app":{"environment":{"FOO":"a"}}}}')
+    monkeypatch.setattr(stack.host, 'compose', lambda release: [
+        'docker', 'compose', '-f', str(release / 'deploy/cloud/compose.yaml'), '--env-file', str(env)])
+    run = subprocess.run
+    def compose_config(command, **options):
+        if command[:2] != ['docker', 'compose']:
+            return run(command, **options)
+        definition = json.loads(options['input'])
+        env_file = Path(command[command.index('--env-file') + 1])
+        mount = next((line.split('=', 1)[1] for line in env_file.read_text().splitlines()
+                      if line.startswith('PAIOS_WATCHDOG_STATE_DIR=')), '/watchdog-old')
+        definition['services']['release-watchdog'] = {'volumes': [mount + ':/watchdog:rw']}
+        return SimpleNamespace(returncode=0, stdout=json.dumps(definition))
+    monkeypatch.setattr(subprocess, 'run', compose_config)
+    git(repo.work, 'add', '.')
+    git(repo.work, 'commit', '-qm', 'host source')
+    base = git(repo.work, 'rev-parse', 'HEAD')
+    git(repo.bare, 'fetch', str(repo.work), 'HEAD:refs/heads/current')
+    release_build.write(current / '.release/source.json', {'commit': base})
+    release_build.write(current / '.release/accepted.json', {'commit': base, 'images': {**IMAGE, 'hermes': IMAGE['front']}})
+    bundle = tmp_path / 'source.bundle'
+
+    def request(files, **options):
+        for name, content in files.items():
+            (cloud / name).write_text(content)
+        git(repo.work, 'add', '.')
+        git(repo.work, 'commit', '-qm', 'candidate')
+        commit = git(repo.work, 'rev-parse', 'HEAD')
+        git(repo.work, 'bundle', 'create', str(bundle), git(repo.work, 'symbolic-ref', 'HEAD'), '^' + base)
+        return argparse.Namespace(**{**dict(commit=commit, bundle=bundle, rehearsal='fixture',
+                                           image=['gateway=' + 'sha256:' + 'f' * 64], env=[], secret=[],
+                                           accept_source=[], allow_remove=[], dry_run=False), **options})
+
+    return stack, current, env, capability, request
+
+
+@pytest.mark.parametrize('dry_run', [False, True])
+def test_images_accepts_rehearsed_bundle_with_live_images_and_isolated_secrets(images_request, monkeypatch, capfd, dry_run):
+    stack, current, env, capability, request = images_request
+    old_env = env.read_bytes()
+    secret = b'fixture-new'
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode='w') as stream:
+        entry = tarfile.TarInfo('rehearsal.key')
+        entry.size = len(secret)
+        stream.addfile(entry, io.BytesIO(secret))
+    archive.seek(0)
+    monkeypatch.setattr(sys, 'stdin', SimpleNamespace(buffer=archive))
+    if os.geteuid() != 0:
+        monkeypatch.setattr(os, 'fchown', lambda fd, uid, gid: None)
+    watchdog = release.watchdog_record
+    def arm_with_progress(host, lock, mode, *args):
+        if mode == 'arm':
+            os.write(1, b'{"event":"watchdog_armed"}\n')
+        return watchdog(host, lock, mode, *args)
+    monkeypatch.setattr(release, 'watchdog_record', arm_with_progress)
+    args = request({'build.sh': '#!/bin/sh\necho fixture\n', 'new.conf': 'value',
+                    'cloud.json': '{"capability_packages":{"gateway":["x"]},"other":true}'},
+                   env=['FIXTURE_SETTING=private-value'], secret=['rehearsal.key'],
+                   accept_source=['new.conf'], dry_run=dry_run)
+    refs = git(stack.host.config['repo'], 'show-ref')
+    assert release.cmd_images(stack.host, args) is None
+    out = capfd.readouterr().out
+    result = json.loads(out)
+    assert 'private-value' not in out and secret.decode() not in out
+    assert result['changed_roles'] == ['gateway'] and 'hermes' in result['inherited_roles']
+    assert result['config_changes'] == [{'service': 'cloud', 'field': 'capability_packages', 'kind': 'changed'}]
+    assert env.read_bytes() == old_env and not (capability / 'rehearsal.key').exists()
+    target = stack.host.releases / args.commit[:8]
+    if dry_run:
+        assert result['accepted']['images']['hermes'] == IMAGE['hermes'] and result['env_changes'] == ['FIXTURE_SETTING']
+        assert not target.exists() and git(stack.host.config['repo'], 'show-ref') == refs
+        assert stack.pointers() == (current.name, None) and not stack.events
+    else:
+        assert result['watchdog'] == 'armed' and stack.pointers() == (target.name, current.name)
+        accepted = json.loads((target / '.release/accepted.json').read_text())
+        assert accepted['images']['hermes'] == IMAGE['hermes'] and accepted['stage'] == {'kind': 'pc1-rehearsal', 'run': 'fixture'}
+        lines = release.read_env(target / '.release/env')
+        assert release.env_value(lines, 'FIXTURE_SETTING') == 'private-value'
+        copied = Path(release.env_value(lines, 'PAIOS_SECRETS_DIR'))
+        received = Path(str(copied) + '-capability') / 'rehearsal.key'
+        assert (copied / 'original').read_bytes() == received.with_name('original').read_bytes() == b'fixture'
+        assert received.read_bytes() == secret and received.stat().st_mode & 0o777 == 0o600
+        if os.geteuid() == 0:
+            assert received.stat().st_uid == 10000
+
+
+@pytest.mark.parametrize('dry_run', [False, True])
+def test_images_preserves_paios_refs_only_store(images_request, monkeypatch, capfd, dry_run):
+    stack, current, _env, _capability, request = images_request
+    bare = stack.host.config['repo']
+    base = git(bare, 'rev-parse', 'refs/heads/current')
+    git(bare, 'update-ref', 'refs/paios/incoming/heads/paios-release', base)
+    for ref in git(bare, 'for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/tags').splitlines():
+        if ref:
+            git(bare, 'update-ref', '-d', ref)
+    refs_before = git(bare, 'show-ref')
+    assert refs_before.splitlines() == [f'{base} refs/paios/incoming/heads/paios-release']
+    monkeypatch.setattr(sys, 'stdin', SimpleNamespace(buffer=io.BytesIO()))
+    if os.geteuid() != 0:
+        monkeypatch.setattr(os, 'fchown', lambda fd, uid, gid: None)
+    args = request({'build.sh': '#!/bin/sh\necho paios-refs\n'}, dry_run=dry_run)
+    assert release.cmd_images(stack.host, args) is None
+    result = json.loads(capfd.readouterr().out)
+    assert result['changed_roles'] == ['gateway']
+    target = stack.host.releases / args.commit[:8]
+    if dry_run:
+        assert not target.exists() and git(bare, 'show-ref') == refs_before
+        assert stack.pointers() == (current.name, None)
+    else:
+        assert stack.pointers() == (target.name, current.name)
+        assert any(line.startswith(args.commit + ' refs/paios/incoming/') for line in git(bare, 'show-ref').splitlines())
+
+
+@pytest.mark.parametrize('name,content,code,detail', [
+    ('unknown.conf', 'fixture', 'IMAGES_MODE_SOURCE_NOT_ALLOWED', 'deploy/cloud/unknown.conf'),
+    ('cloud.json', '{"other":false}', 'IMAGES_MODE_SOURCE_NOT_ALLOWED', 'deploy/cloud/cloud.json'),
+    ('compose.yaml', '{"services":{"app":{"environment":{"FOO":"a"},"image":"fixture"}}}',
+     'IMAGES_MODE_CHANGE_NOT_ALLOWED', 'app.image'),
+])
+def test_images_source_refusal_writes_nothing(images_request, capsys, name, content, code, detail):
+    stack, current, _, _, request = images_request
+    args = request({name: content})
+    refs = git(stack.host.config['repo'], 'show-ref')
+    assert release.cmd_images(stack.host, args) == 1
+    assert json.loads(capsys.readouterr().out) == {'failed': code, 'detail': detail}
+    assert not (stack.host.releases / args.commit[:8]).exists() and git(stack.host.config['repo'], 'show-ref') == refs
+
+
+def test_images_refuses_env_that_redirects_watchdog_state(images_request, capsys):
+    stack, current, _, _, request = images_request
+    args = request({'build.sh': '#!/bin/sh\necho fixture\n'}, env=['PAIOS_WATCHDOG_STATE_DIR=/watchdog-new'])
+    assert release.cmd_images(stack.host, args) == 1
+    assert json.loads(capsys.readouterr().out) == {
+        'failed': 'IMAGES_MODE_CHANGE_NOT_ALLOWED', 'detail': 'release-watchdog.volumes./watchdog'}
+    assert stack.pointers() == (current.name, None) and not (stack.host.releases / args.commit[:8]).exists()
+
+
+@pytest.mark.parametrize('name,code', [('other', 'IMAGES_MODE_SECRET_MISMATCH'), ('original', 'IMAGES_MODE_SECRET_EXISTS')])
+def test_images_refuses_mismatched_or_existing_secret(images_request, monkeypatch, capsys, name, code):
+    stack, current, _, capability, request = images_request
+    args = request({'build.sh': '#!/bin/sh\necho fixture\n'}, secret=['original'])
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode='w') as stream:
+        entry = tarfile.TarInfo(name)
+        entry.size = 1
+        stream.addfile(entry, io.BytesIO(b'x'))
+    archive.seek(0)
+    monkeypatch.setattr(sys, 'stdin', SimpleNamespace(buffer=archive))
+    assert release.cmd_images(stack.host, args) == 1
+    assert json.loads(capsys.readouterr().out)['failed'] == code
+    assert (capability / 'original').read_bytes() == b'fixture'
+    assert stack.pointers() == (current.name, None) and not (stack.host.releases / args.commit[:8]).exists()
+
+
+def test_images_compose_allows_only_named_removals_and_read_only_mounts():
+    old = {'services': {'app': {'environment': {'REMOVE': 'fixture'}, 'volumes': ['/old:/keep:ro']},
+                        'task-watchdog': {'init': False}}}
+    new = {'services': {'app': {'environment': {'ADD': 'fixture'}, 'volumes': ['/old:/keep:ro', '/new:/more:ro'],
+                                'cpus': 1}, 'task-watchdog': {}}}
+    with pytest.raises(ValueError, match=r'app\.environment\.REMOVE'):
+        release.release_images.compose_changes(old, new, [])
+    assert release.release_images.compose_changes(old, new, ['app.environment.REMOVE']) == [
+        {'service': 'app', 'field': 'cpus', 'kind': 'added'},
+        {'service': 'app', 'field': 'environment.ADD', 'kind': 'added'},
+        {'service': 'app', 'field': 'environment.REMOVE', 'kind': 'removed'},
+        {'service': 'app', 'field': 'volumes./more', 'kind': 'added'},
+        {'service': 'task-watchdog', 'field': 'init', 'kind': 'changed'},
+    ]
+    new['services']['app']['volumes'][-1] = '/new:/more:rw'
+    with pytest.raises(ValueError, match=r'app\.volumes\./more'):
+        release.release_images.compose_changes(old, new, ['app.environment.REMOVE'])
+
+
+def test_images_can_apply_same_receipt_after_drain_refusal(images_request, monkeypatch, capsys):
+    stack, current, _, _, request = images_request
+    args = request({'build.sh': '#!/bin/sh\necho fixture\n'})
+    with monkeypatch.context() as blocked:
+        blocked.setattr(release_checks, 'drain', lambda *a: {'passed': False})
+        assert release.cmd_images(stack.host, args) == 1
+        assert json.loads(capsys.readouterr().out)['failed'] == 'DRAIN_FAILED'
+    assert stack.pointers() == (current.name, None) and not stack.events
+    assert release.cmd_images(stack.host, args) is None
+    assert json.loads(capsys.readouterr().out)['watchdog'] == 'armed'
 
 
 def test_model_settings_preflight_failure_leaves_release_services_and_pointers_untouched(tmp_path, monkeypatch):
@@ -836,8 +1192,9 @@ def test_model_settings_rechecks_running_source_after_dump_and_before_stopping_w
     assert stack.pointers() == ('old', None) and stack.started == []
 
 
-@pytest.mark.parametrize('fail_preflight', [False, True])
-def test_model_settings_uses_running_release_dependencies_until_switch_finishes(tmp_path, monkeypatch, fail_preflight):
+@pytest.mark.parametrize('operation', ['prepare', 'rollback'])
+@pytest.mark.parametrize('failure', [None, 'reader', 'image'])
+def test_model_settings_uses_the_selected_release_gateway_volume(tmp_path, monkeypatch, operation, failure):
     current, candidate = tmp_path / 'old', tmp_path / 'candidate'
     source = candidate / 'deploy/cloud'
     source.mkdir(parents=True)
@@ -845,53 +1202,54 @@ def test_model_settings_uses_running_release_dependencies_until_switch_finishes(
     for name in ('model-settings-migrate.ts', 'model-settings-observe.ts'):
         (source / name).write_text('fixture')
     (current / 'deploy/cloud/model-settings-migrate.ts').write_text('fixture')
-    integration = '01-product-half-finished/backend/services/personal-aios-integration'
-    previous = current / integration
-    previous.mkdir(parents=True)
-    (previous / 'probe.mjs').write_text("import 'fixture-dependency';\n")
-    dependency = tmp_path / 'running/node_modules/fixture-dependency'
-    dependency.mkdir(parents=True)
-    (dependency / 'package.json').write_text('{"name":"fixture-dependency","main":"index.js"}')
-    (dependency / 'index.js').write_text('module.exports = true;\n')
-    process = subprocess.run
-    viewed = []
-
-    def old_run(args, **options):
-        if args[0] == 'ps':
-            return SimpleNamespace(stdout='running-gateway\n')
-        return SimpleNamespace(stdout='{"config":{}}')
+    docker_calls, reader_calls = [], []
+    image_error = subprocess.CalledProcessError(125, ['docker', 'run'], stderr='No such image')
 
     def docker(command, **options):
-        assert command[:2] == ['docker', 'cp'] and command[2].startswith('running-gateway:')
-        import shutil
-        shutil.copytree(dependency.parent, command[3])
-        return SimpleNamespace(returncode=0)
+        assert options['check']
+        docker_calls.append(command)
+        if command[1] == 'run' and failure == 'image':
+            raise image_error
 
     def candidate_run(args, **options):
-        target = '/opt/paios-previous/' + integration + ':ro'
-        mount = next((value[:-len(':' + target)] for value in args if value.endswith(':' + target)), str(previous))
-        viewed.append(Path(mount))
-        process(['node', str(Path(mount) / 'probe.mjs')], check=True, capture_output=True, text=True)
-        if fail_preflight:
+        volume = docker_calls[0][-1]
+        assert len(docker_calls) == 2
+        assert [args[i + 1] for i, arg in enumerate(args) if arg == '-v'] == [volume + ':/opt/paios-previous:ro']
+        reader_calls.append(args)
+        if failure == 'reader':
             raise subprocess.CalledProcessError(1, args, stderr='synthetic preflight failure')
         return SimpleNamespace(stdout='{"applied":false}')
 
     monkeypatch.setattr(release_model_settings.subprocess, 'run', docker)
-    host = SimpleNamespace(suffix='', runner=lambda value: old_run if value == current else candidate_run,
-                           commit=lambda value: 'c' * 40,
-                           definition=lambda value: {'services': {'gateway': {'volumes': []}, 'hermes': {'volumes': []}}})
-    if fail_preflight:
-        with pytest.raises(RuntimeError, match='MODEL_SETTINGS_PREFLIGHT_FAILED'):
-            release_model_settings.prepare(host, current, candidate, {})
+    runners = {current: lambda *args, **options: SimpleNamespace(stdout='{"consumers":"authority","config":{}}'), candidate: candidate_run}
+    host = SimpleNamespace(suffix='-staging', commit=lambda value: 'c' * 40, runner=runners.__getitem__,
+                           definition=lambda value: {'services': {
+                               'gateway-staging': {'image': value.name + '-gateway', 'volumes': []},
+                               'hermes-staging': {'volumes': []}}})
+    expectation = {None: nullcontext(), 'reader': pytest.raises(RuntimeError, match='MODEL_SETTINGS_PREFLIGHT_FAILED'),
+                   'image': pytest.raises(subprocess.CalledProcessError)}
+    with expectation[failure] as caught:
+        if operation == 'rollback':
+            release_model_settings.check_rollback(host, candidate, current, {})
+        else:
+            action = release_model_settings.prepare(host, current, candidate, {})
+            try:
+                action.verify_before_stop()
+                action()
+            finally:
+                action.cleanup()
+    if failure == 'image':
+        assert caught.value is image_error
+        assert not reader_calls
+    elif operation == 'prepare' and failure is None:
+        assert len(reader_calls) == 3
     else:
-        action = release_model_settings.prepare(host, current, candidate, {})
-        try:
-            action.verify_before_stop()
-            action()
-            assert len(viewed) == 3 and all(path == viewed[0] for path in viewed)
-        finally:
-            action.cleanup()
-    assert not viewed[0].exists()
+        assert len(reader_calls) == 1
+    volume = docker_calls[0][-1]
+    assert docker_calls == [['docker', 'volume', 'create', volume],
+                            ['docker', 'run', '--rm', '--network', 'none', '--pull', 'never',
+                             '-v', volume + ':/opt/paios', '--entrypoint', '/bin/true', 'old-gateway'],
+                            ['docker', 'volume', 'rm', volume]]
 
 
 def test_model_settings_stop_preflight_recaptures_gateway_phone_inputs_and_binds_candidate_commit(tmp_path, monkeypatch):
@@ -902,14 +1260,11 @@ def test_model_settings_stop_preflight_recaptures_gateway_phone_inputs_and_binds
     state.mkdir()
     for name in ('model-settings-migrate.ts', 'model-settings-observe.ts', 'model-settings-observe.py'):
         (source / name).write_text('fixture source')
-    integration = current / '01-product-half-finished/backend/services/personal-aios-integration'
-    integration.mkdir(parents=True)
-    monkeypatch.setattr(release_model_settings.subprocess, 'run',
-                        lambda command, **options: Path(command[-1]).mkdir())
+    monkeypatch.setattr(release_model_settings.subprocess, 'run', lambda *args, **options: None)
     # A stale self-declared installed-client file is never an input (N16-DELTA-D-RR3-P0-01/P1-02).
     (state / 'model-settings-installed.json').write_text('{"roles": [{"model_id": "never-installed-fixture"}]}')
     secret_path = '/keys/fixture-secret-path-do-not-leak'
-    gateway = {'schema': 'paios.running-model-settings.v1', 'snapshot': {'roles': []},
+    gateway = {'schema': 'paios.running-model-settings.v1', 'consumers': 'legacy', 'snapshot': {'roles': []},
                'config': {'voice_frontend': {'key_file': secret_path}}}
     phone = {'phone': {'source_file': '/etc/paios/mobilerun.yaml', 'profiles': {
         'manager': {'model': 'captured-route-value-do-not-leak', 'key_file': secret_path}}}}
@@ -918,8 +1273,6 @@ def test_model_settings_stop_preflight_recaptures_gateway_phone_inputs_and_binds
 
     def old_run(args, **options):
         nonlocal gateway_reads, hermes_reads
-        if args[0] == 'ps':
-            return SimpleNamespace(stdout='running-gateway\n')
         if 'gateway' in args:
             gateway_reads += 1
             return SimpleNamespace(stdout=json.dumps(gateway))
@@ -939,7 +1292,7 @@ def test_model_settings_stop_preflight_recaptures_gateway_phone_inputs_and_binds
     mount = {'type': 'bind', 'source': str(tmp_path / 'secrets'), 'target': '/keys'}
     host = SimpleNamespace(suffix='', runner=lambda release: old_run if release == current else candidate_run,
                            commit=lambda release: 'c' * 40,
-                           definition=lambda release: {'services': {'gateway': {'volumes': [mount]},
+                           definition=lambda release: {'services': {'gateway': {'image': IMAGE['gateway'], 'volumes': [mount]},
                                                                   'hermes': {'volumes': [mount]}}})
     receipt = {}
     action = release_model_settings.prepare(host, current, candidate, receipt)
@@ -1010,8 +1363,11 @@ def test_owner_hold_retires_old_watchdog_before_full_postcheck(tmp_path, monkeyp
                    'State': {'Running': True, 'OOMKilled': False}, 'Image': images.get(name, IMAGE['watchdog']),
                    'RestartCount': 0}
             for name in ('gateway', 'hermes', 'postgres', 'livekit', 'front', 'workshop', 'workshop-link', 'release-watchdog')}
-    definition = {'services': {'release-watchdog': {}, 'postgres': {
-        'command': ['postgres', '-p', '5432'], 'environment': {'POSTGRES_USER': 'u', 'POSTGRES_DB': 'd'}}}}
+    definition = {'services': {
+        'gateway': {'image': IMAGE['gateway']}, 'hermes': {'image': IMAGE['hermes']},
+        'workshop': {'image': IMAGE['workshop']}, 'workshop-link': {'image': IMAGE['workshop']},
+        'release-watchdog': {'image': IMAGE['watchdog']}, 'postgres': {
+            'command': ['postgres', '-p', '5432'], 'environment': {'POSTGRES_USER': 'u', 'POSTGRES_DB': 'd'}}}}
     (stack.host.state / 'release.json').write_text('{"armed": true}')
     monkeypatch.setattr(release.Host, 'definition', lambda host, rel: definition)
     def run(args, **kwargs):
@@ -1112,6 +1468,196 @@ def test_manual_rollback_swaps_back_and_forth(tmp_path, monkeypatch):
     assert stack.pointers() == ('old', 'cand') and stack.started == ['cand', 'old']
 
 
+def test_service_roles_drives_release_lists_and_rejects_undeclared_service(tmp_path, monkeypatch):
+    rel = tmp_path / 'rel'
+    (rel / 'deploy/cloud/.build').mkdir(parents=True)
+    (rel / 'deploy/cloud/.build/production.json').write_text('{}')
+    contract = {'service_roles': dict(json.loads((ROOT / 'deploy/cloud/release-contract.json').read_text())['service_roles'])}
+    contract['service_roles']['extra-worker'] = 'unit:workshop'
+    (rel / 'deploy/cloud/release-contract.json').write_text(json.dumps(contract))
+    services = {
+        'gateway': {'image': IMAGE['gateway']}, 'hermes': {'depends_on': {'gateway': {}}, 'image': IMAGE['hermes']},
+        'workshop': {'image': IMAGE['workshop']}, 'workshop-link': {'image': IMAGE['workshop']},
+        'extra-worker': {'image': IMAGE['workshop']},
+        'postgres': {'image': 'postgres'}, 'livekit': {'image': 'livekit'}, 'front': {'image': 'front'},
+    }
+    host = SimpleNamespace(suffix='', stage='production', config={'profiles': ['production']},
+                           release=lambda name: rel, definition=lambda target: {'services': services})
+    calls = []
+    def run(args, **kwargs):
+        calls.append(args)
+        if args == ['ps', '-a', '-q']:
+            return SimpleNamespace(stdout='\n'.join(services))
+        return SimpleNamespace(stdout='')
+    release.release_compose.stop_writers(host, run)
+    assert 'extra-worker' in next(c for c in calls if c[0] == 'stop')
+    expected = release.expected_images({'images': IMAGE}, rel, services)
+    assert expected['extra-worker'] == IMAGE['workshop']
+    monkeypatch.setattr(release_checks, 'wait_health', lambda *a: {})
+    monkeypatch.setattr(release_checks, 'native_ready', lambda *a: {'official_native_ready': True})
+    monkeypatch.setattr(release_checks, 'postcheck', lambda *a, **k: {'passed': True})
+    calls.clear()
+    release.start(host, rel, run, {})
+    assert any(c[0] == 'up' and 'extra-worker' in c for c in calls)
+    rows = [{'Config': {'Labels': {'com.docker.compose.service': name}},
+             'State': {'Running': True, 'OOMKilled': False}, 'Image': expected.get(name, 'steady'),
+             'RestartCount': 0} for name in services if name != 'extra-worker']
+    monkeypatch.undo()
+    monkeypatch.setattr(release_checks.subprocess, 'run', lambda args, **k: SimpleNamespace(stdout=json.dumps(rows)))
+    checked = release_checks.postcheck(run, '', expected=expected, release=rel, services=services)
+    assert not checked['passed'] and 'extra-worker' in checked['missing']
+    del contract['service_roles']['extra-worker']
+    (rel / 'deploy/cloud/release-contract.json').write_text(json.dumps(contract))
+    with pytest.raises(ValueError, match=r'^RELEASE_SERVICE_ROLE_INVALID: extra-worker$'):
+        release.release_compose.stop_writers(host, run)
+
+
+def test_switch_retires_removed_units_before_postcheck_and_rollback_restores_them(tmp_path, monkeypatch):
+    real_postcheck, real_start = release_checks.postcheck, release.start
+    stack = Stack(tmp_path, monkeypatch)
+    old, cand = stack.root / 'releases/old', stack.root / 'releases/cand'
+    base_roles = json.loads((ROOT / 'deploy/cloud/release-contract.json').read_text())['service_roles']
+    removed = ['builder-sandbox', 'builder-sandbox-link', 'workshop-builder']
+    (old / 'deploy/cloud/release-contract.json').write_text(json.dumps({'service_roles': {
+        **base_roles, 'workshop-builder': 'unit:hermes', 'builder-sandbox': 'unit:workshop', 'builder-sandbox-link': 'unit:workshop'}}))
+    for rel in (old, cand):
+        build = rel / 'deploy/cloud/.build'
+        build.mkdir(parents=True, exist_ok=True)
+        (build / 'production.json').write_text('{}')
+    old_img = {role: 'sha256:' + c * 64 for role, c in zip(('gateway', 'hermes', 'workshop'), '123')}
+    steady = {'postgres': {'command': ['postgres', '-p', '5432'], 'environment': {'POSTGRES_USER': 'u', 'POSTGRES_DB': 'd'}},
+              'livekit': {'image': 'livekit'}, 'front': {'image': 'front'}}
+    cand_services = {**steady, 'gateway': {'image': IMAGE['gateway']},
+                     'hermes': {'image': IMAGE['hermes'], 'depends_on': {'gateway': {}}},
+                     'workshop': {'image': IMAGE['workshop']}, 'workshop-link': {'image': IMAGE['workshop']}}
+    old_services = {**steady, 'gateway': {'image': old_img['gateway']},
+                    'hermes': {'image': old_img['hermes'], 'depends_on': {'gateway': {}}},
+                    'workshop': {'image': old_img['workshop']}, 'workshop-link': {'image': old_img['workshop']},
+                    'workshop-builder': {'image': old_img['hermes']},
+                    'builder-sandbox': {'image': old_img['workshop']}, 'builder-sandbox-link': {'image': old_img['workshop']}}
+    services_by_rel = {'old': old_services, 'cand': cand_services}
+    row = lambda name, image, running=True: {'Config': {'Labels': {'com.docker.compose.service': name}},
+                                             'State': {'Running': running, 'OOMKilled': False}, 'Image': image, 'RestartCount': 0}
+    rows = {name: row(name, spec.get('image', 'steady')) for name, spec in old_services.items()}
+    calls = []
+
+    def runner(host, rel):
+        defined = services_by_rel[rel.name]
+        def run(args, **kwargs):
+            calls.append((rel.name, list(args)))
+            if args == ['ps', '-a', '-q']:
+                return SimpleNamespace(stdout='\n'.join(rows))
+            if args[0] == 'stop':
+                for name in args:
+                    if name in rows:
+                        rows[name]['State']['Running'] = False
+            elif args[:2] == ['rm', '-f']:
+                assert '-v' not in args
+                for name in args[2:]:
+                    rows.pop(name, None)
+            elif args[0] == 'up':
+                for name in args[1:]:
+                    if name in defined:
+                        rows[name] = row(name, defined[name].get('image', 'steady'))
+            return SimpleNamespace(stdout='')
+        return run
+
+    def spy_postcheck(*args, **kwargs):
+        if not kwargs.get('core_only'):
+            calls.append(('postcheck', ['full']))
+        return real_postcheck(*args, **kwargs)
+
+    monkeypatch.setattr(release.Host, 'definition', lambda host, rel: {'services': services_by_rel[rel.name]})
+    monkeypatch.setattr(release.Host, 'runner', runner)
+    monkeypatch.setattr(release, 'stop_writers', release.release_compose.stop_writers)
+    monkeypatch.setattr(release, 'start', real_start)
+    monkeypatch.setattr(release_checks, 'wait_health', lambda *a: {'gateway_health_seconds': 0})
+    monkeypatch.setattr(release_checks, 'native_ready', lambda *a: {'official_native_ready': True})
+    monkeypatch.setattr(release_checks, 'postcheck', spy_postcheck)
+    monkeypatch.setattr(release_checks.subprocess, 'run', lambda args, **kwargs:
+                        SimpleNamespace(stdout=json.dumps([rows[name] for name in args[2:]])))
+
+    with (tmp_path / 'lock').open('a') as lock:
+        receipt = release.switch(stack.host, cand, lock)
+
+    stop_cmd = next(args for rel, args in calls if rel == 'old' and args[0] == 'stop')
+    rm_idx = next(i for i, (rel, args) in enumerate(calls) if rel == 'old' and args[:2] == ['rm', '-f'])
+    assert set(removed) <= set(stop_cmd) and calls[rm_idx] == ('old', ['rm', '-f', *removed])
+    assert rm_idx < calls.index(('postcheck', ['full']))
+    assert receipt['postcheck']['passed'] is True and receipt['retired_units'] == removed
+    assert not (set(removed) & set(rows))
+
+    # Counterfactual: if the 3 stopped old units remained in Docker rows, real postcheck would fail.
+    stale = {**rows, **{name: row(name, old_services[name]['image'], running=False) for name in removed}}
+    monkeypatch.setattr(release_checks.subprocess, 'run', lambda args, **kwargs:
+                        SimpleNamespace(stdout=json.dumps([stale[name] for name in args[2:]])))
+    failed = real_postcheck(lambda args, **kw: SimpleNamespace(stdout='\n'.join(stale) if args == ['ps', '-a', '-q'] else ''),
+                            '', expected=release.expected_images({'images': IMAGE}, cand, cand_services, ''),
+                            release=cand, services=cand_services)
+    assert not failed['passed'] and sorted(r['service'] for r in failed['services'] if not r['ok']) == removed
+
+    # Rollback afterwards recreates old's units (including the 3 builder units) via up -d.
+    calls.clear()
+    monkeypatch.setattr(release_checks.subprocess, 'run', lambda args, **kwargs:
+                        SimpleNamespace(stdout=json.dumps([rows[name] for name in args[2:]])))
+    rolled = release.rollback(stack.host, 'manual')
+    assert stack.pointers() == ('old', 'cand') and 'retired_units' not in rolled
+    assert not any(args[:2] == ['rm', '-f'] for _, args in calls)
+    recreated = {name for rel, args in calls if rel == 'old' and args[:2] == ['up', '-d'] for name in args if name in old_services}
+    assert set(removed) | {'gateway', 'hermes', 'workshop', 'workshop-link'} <= recreated
+    assert all(rows[name]['State']['Running'] for name in removed)
+
+
+def test_rollback_retires_candidate_only_added_units_after_pointer_swap(tmp_path, monkeypatch):
+    stack = Stack(tmp_path, monkeypatch)
+    old, cand = stack.root / 'releases/old', stack.root / 'releases/cand'
+    base_roles = json.loads((ROOT / 'deploy/cloud/release-contract.json').read_text())['service_roles']
+    (cand / 'deploy/cloud/release-contract.json').write_text(
+        json.dumps({'service_roles': {**base_roles, 'extra-worker': 'unit:workshop'}}))
+    point(stack.root, 'current', cand)
+    point(stack.root, 'previous', old)
+    old_services = {'gateway': {'image': IMAGE['gateway']}, 'hermes': {'image': IMAGE['hermes']},
+                    'postgres': {'image': 'postgres'}}
+    cand_services = {**old_services, 'extra-worker': {'image': IMAGE['workshop']}}
+    events = []
+    real_move_pair = release.move_pair
+    monkeypatch.setattr(release.Host, 'definition',
+                        lambda host, rel: {'services': cand_services if rel.name == 'cand' else old_services})
+    monkeypatch.setattr(release.Host, 'runner',
+                        lambda host, rel: (lambda args, **kw: events.append((rel.name, list(args))) or SimpleNamespace(stdout='')))
+    monkeypatch.setattr(release, 'stop_writers', release.release_compose.stop_writers)
+    monkeypatch.setattr(release, 'move_pair',
+                        lambda root, after, **kw: events.append(('move_pair', Path(after[0]).name)) or real_move_pair(root, after, **kw))
+    monkeypatch.setattr(release, 'start', lambda host, rel, run, receipt: events.append(('start', rel.name)))
+
+    receipt = release.rollback(stack.host, 'manual')
+
+    assert stack.pointers() == ('old', 'cand')
+    assert receipt['retired_units'] == ['extra-worker']
+    stop_idx = next(i for i, e in enumerate(events) if e[0] == 'cand' and e[1][0] == 'stop')
+    assert 'extra-worker' in events[stop_idx][1]
+    move_idx = events.index(('move_pair', 'old'))
+    rm_idx = events.index(('cand', ['rm', '-f', 'extra-worker']))
+    start_idx = events.index(('start', 'old'))
+    assert stop_idx < move_idx < rm_idx < start_idx
+
+
+def test_manual_rollback_with_missing_image_changes_nothing(tmp_path, monkeypatch):
+    stack = Stack(tmp_path, monkeypatch, loaded=False)
+    point(stack.root, 'current', stack.root / 'releases/cand')
+    point(stack.root, 'previous', stack.root / 'releases/old')
+    called = []
+    monkeypatch.setattr(release_model_settings, 'check_rollback', lambda *a: called.append('reader-check'))
+    monkeypatch.setattr(release, 'stop_writers', lambda *a: called.append('stop'))
+    monkeypatch.setattr(release, 'restore_front', lambda *a: called.append('front'))
+    monkeypatch.setattr(release, 'move_pair', lambda *a, **k: called.append('flip'))
+    monkeypatch.setattr(release, 'start', lambda *a: called.append('start'))
+    with pytest.raises(ValueError, match=r'^ROLLBACK_IMAGE_NOT_LOADED: gateway$'):
+        release.rollback(stack.host, 'manual')
+    assert stack.pointers() == ('cand', 'old')
+    assert called == [] and stack.events == [] and stack.started == []
+
+
 def test_manual_rollback_checks_n15_reader_before_stop_and_pointer_swap(tmp_path, monkeypatch):
     stack = Stack(tmp_path, monkeypatch)
     point(stack.root, 'current', stack.root / 'releases/cand')
@@ -1168,7 +1714,7 @@ def test_availability_rollbacks_are_never_blocked_by_model_differences(tmp_path,
     assert (stack.host.state / 'notices' / 'rollback-model-differences-cand.json').is_file()
 
 
-def test_rollback_check_feeds_the_recorded_target_consumers_to_the_verifier(tmp_path):
+def test_rollback_check_feeds_the_recorded_target_consumers_to_the_verifier(tmp_path, monkeypatch):
     source, target = tmp_path / 'n16', tmp_path / 'n15'
     (source / 'deploy/cloud').mkdir(parents=True)
     (source / 'deploy/cloud/model-settings-migrate.ts').write_text('fixture')
@@ -1179,7 +1725,9 @@ def test_rollback_check_feeds_the_recorded_target_consumers_to_the_verifier(tmp_
     def run(args, **options):
         calls.append((args, options['input']))
         return SimpleNamespace(stdout=json.dumps({'reader_projection_version': 1, 'differences': THOROUGH_DIFFERENCE if options['input'] else []}))
-    host = SimpleNamespace(suffix='', runner=lambda release: run)
+    monkeypatch.setattr(release_model_settings.subprocess, 'run', lambda *args, **options: None)
+    host = SimpleNamespace(suffix='', runner=lambda release: run,
+                           definition=lambda release: {'services': {'gateway': {'image': IMAGE['gateway']}}})
     release_model_settings.consumers_record(source).write_text(json.dumps({'previous_release': str(tmp_path / 'other'), **consumers}))
     assert release_model_settings.check_rollback(host, source, target, {}) == []
     assert '--consumers-stdin' not in calls[-1][0] and calls[-1][1] == ''
@@ -1197,10 +1745,11 @@ def test_watchdog_rollback_checks_n15_reader_before_stop_and_pointer_swap(tmp_pa
     point(stack.root, 'previous', previous)
     record = {'schema': 2, 'release_id': 'watchdogfixture', 'root': str(stack.root),
               'candidate_release': str(candidate), 'previous_release': str(previous), 'project': 'paios',
-              'profile': 'production', 'services': [{'service': 'gateway', 'variable': 'PAIOS_GATEWAY_IMAGE',
+              'profile': 'production', 'profiles': ['production'], 'services': [{'service': 'gateway', 'variable': 'PAIOS_GATEWAY_IMAGE',
                 'candidate': IMAGE['gateway'], 'previous': IMAGE['gateway']}],
               'previous_compose': str(previous / '.release/watchdog-watchdogfixture.compose.json'),
               'previous_compose_sha256': 'a' * 64}
+    Path(record['previous_compose']).write_text(json.dumps({'services': {'gateway': {'image': IMAGE['gateway']}}}))
     watchdog_root = tmp_path / 'watchdog'
     watchdog_root.mkdir()
     watchdog_platform.atomic_json(watchdog_root / 'release.json', record)
@@ -1226,6 +1775,23 @@ def test_watchdog_rollback_checks_n15_reader_before_stop_and_pointer_swap(tmp_pa
     assert stack.pointers() == ('old', 'cand')
     assert events.index('reader-check') < events.index('stop') < events.index('project')
     assert events.index('project') < events.index('front') < events.index('flip') < events.index('start')
+
+
+def test_notice_and_watchdog_record_work_without_owner(tmp_path, monkeypatch):
+    host = release.Host({'stage': 'production', 'root': str(tmp_path), 'project': 'paios-fresh',
+                         'profiles': ['single-host'], 'timing': str(tmp_path / 'timing.json')})
+    host.state = tmp_path / 'state'
+    host.state.mkdir()
+    release.notice(host, 'release-shipped', 'r-1', 'done', commit='a' * 40)
+    assert not list((host.state / 'notices').glob('*.json')) if (host.state / 'notices').exists() else True
+    events = [json.loads(line) for line in (host.state / 'events.jsonl').read_text().splitlines()]
+    assert events[-1]['event'] == 'notice_skipped_no_owner' and events[-1]['release_id'] == 'r-1'
+    seen = []
+    monkeypatch.setattr(release.subprocess, 'run', lambda cmd, **kw: seen.append(cmd))
+    with (host.state / 'release.lock').open('a') as lock:
+        release.watchdog_record(host, lock, 'prepare', 'r-1', tmp_path / 'cand', tmp_path / 'prev')
+    assert '--principal-id' not in seen[0] and '--device-id' not in seen[0]
+    assert seen[0][-2:] == ['--compose-profile', 'single-host']
 
 
 def test_operators_get_busy_while_the_release_lock_is_held_and_the_agent_queues(tmp_path):
@@ -1285,6 +1851,7 @@ def test_interrupted_request_resumes_its_commit_and_completed_receipts(tmp_path,
     (request / 'candidate.patch').write_text(git(repo.work, 'format-patch', '--binary', '--stdout', repo.base + '..HEAD') + '\n')
     (request / 'request.json').write_text(json.dumps({'request_id': request.name, 'base': repo.base}))
     old, _ = release_source.materialize(repo.bare, repo.base, repo.releases)
+    release_build.write(old / '.release/suites.json', {'passed': True, 'suites': {}})
     point(tmp_path, 'current', old)
     host = release.Host({'stage': 'staging', 'root': str(tmp_path), 'project': 'p', 'profiles': ['staging'],
                          'repo': str(repo.bare), 'requests': str(request.parent), 'exchange': str(tmp_path / 'exchange')})
@@ -1378,7 +1945,7 @@ if '--keep' in args:
                PAIOS_PUBLIC_API_URL='https://bj.example.invalid:9443', PAIOS_LEGACY_PUBLIC_API_URLS='')
     for name in ('one', 'two'):
         root = tmp_path / name
-        for relative in ('deploy/cloud/prepare-build.py', 'deploy/cloud/staging_config.py', 'deploy/cloud/cloud.json', 'deploy/cloud/front.conf.in',
+        for relative in ('deploy/cloud/prepare-build.py', 'deploy/cloud/release_migrations.py', 'deploy/cloud/staging_config.py', 'deploy/cloud/cloud.json', 'deploy/cloud/front.conf.in',
                          'deploy/cloud/paios_roaming_guard.js.in', 'deploy/cloud/paios-staging-snapshot.timer',
                          'integrations/hermes/personal_aios/producer.lock.json'):
             (root / relative).parent.mkdir(parents=True, exist_ok=True)
@@ -1471,7 +2038,7 @@ def test_switch_and_manual_rollback_keep_configured_workshop_client(tmp_path, mo
     calls = []
     monkeypatch.setattr(release.Host, 'runner', runner)
     monkeypatch.setattr(subprocess, 'run', lambda command, **kw: calls.append(command))
-    monkeypatch.setattr(release, 'start', lambda host, target, run, receipt: run(['up', '-d', 'hermes']))
+    monkeypatch.setattr(release, 'start', lambda host, target, run, receipt, **kwargs: run(['up', '-d', 'hermes']))
     with (tmp_path / 'lock').open('a') as lock:
         release.switch(stack.host, stack.root / 'releases/cand', lock)
     release.rollback(stack.host, 'manual')
@@ -1484,7 +2051,7 @@ def test_switch_and_manual_rollback_keep_configured_workshop_client(tmp_path, mo
         assert files == expected
     overlay = (ROOT / 'deploy/cloud/compose.workshop-client.yaml').read_text()
     assert 'PAIOS_BUILDER_URL:' in overlay and '/run/secrets/workshop-builder.key:ro' in overlay
-    assert '/run/secrets/workshop-builder.crt:ro' in overlay
+    assert 'PAIOS_BUILDER_CA_FILE' not in overlay and '/run/secrets/workshop-builder.crt' not in overlay
 
 
 @pytest.mark.parametrize('location', ['temporary', 'containerd', 'buildkit'])
@@ -1673,3 +2240,64 @@ def test_prune_never_retires_a_previous_release_an_armed_watchdog_would_roll_bac
     with pytest.raises(ValueError, match='^RELEASE_WATCHDOG_ARMED_ON_PREVIOUS$'):
         release.cmd_prune(host, retire(True))
     assert (host.root / 'previous').is_symlink() and rows['previous'][0].is_dir() and removed == []
+
+
+def test_cmd_rollback_recovers_open_watchdog_pointer_intent_and_checks_dual_gateway_ports(tmp_path, monkeypatch, capsys):
+    stack = Stack(tmp_path, monkeypatch)
+    cand, old = stack.root / 'releases/cand', stack.root / 'releases/old'
+    point(stack.root, 'current', cand)
+    point(stack.root, 'previous', old)
+    pointer_file = stack.root / '.release-pointers.json'
+    pointer_file.write_text(json.dumps({
+        'schema': 'paios.release-pointers.v1', 'root': str(stack.root.resolve()), 'state': 'intent',
+        'generation': 'gen-wd-1', 'before': [str(cand.resolve()), str(old.resolve())],
+        'after': [str(old.resolve()), str(cand.resolve())],
+        'context': {'operation': 'watchdog', 'release_id': 'drill-1'}}))
+    release.cmd_rollback(stack.host, SimpleNamespace(emergency=True, model_differences_ok=None))
+    out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert out['to'] == str(old.resolve()) and stack.pointers() == ('old', 'cand')
+    assert json.loads(pointer_file.read_text())['state'] == 'done'
+
+    # Interrupted watchdog rollback (pointers already swapped, state='services') finishes forward without reversing.
+    point(stack.root, 'current', old)
+    point(stack.root, 'previous', cand)
+    pointer_file.write_text(json.dumps({
+        'schema': 'paios.release-pointers.v1', 'root': str(stack.root.resolve()), 'state': 'services',
+        'generation': 'gen-wd-2', 'before': [str(cand.resolve()), str(old.resolve())],
+        'after': [str(old.resolve()), str(cand.resolve())],
+        'context': {'operation': 'watchdog', 'release_id': 'drill-2'}}))
+    stopped = []
+    monkeypatch.setattr(release, 'stop_writers', lambda *a: stopped.append(a))
+    release.cmd_rollback(stack.host, SimpleNamespace(emergency=True, model_differences_ok=None))
+    out2 = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert out2['to'] == str(old.resolve()) and stack.pointers() == ('old', 'cand')
+    assert stopped == [] and json.loads(pointer_file.read_text())['state'] == 'done'
+
+    # Interrupted manual rollback after pointer swap stays 'services' and retries forward instead of reversing.
+    point(stack.root, 'current', cand)
+    point(stack.root, 'previous', old)
+    real_start = release.start
+    monkeypatch.setattr(release, 'start', lambda *a, **k: (_ for _ in ()).throw(RuntimeError('startup boom')))
+    with pytest.raises(RuntimeError, match='startup boom'):
+        release.cmd_rollback(stack.host, SimpleNamespace(emergency=True, model_differences_ok=None))
+    assert stack.pointers() == ('old', 'cand')
+    assert json.loads(pointer_file.read_text())['state'] == 'services'
+    monkeypatch.setattr(release, 'start', real_start)
+    release.cmd_rollback(stack.host, SimpleNamespace(emergency=True, model_differences_ok=None))
+    out3 = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert out3['to'] == str(old.resolve()) and stack.pointers() == ('old', 'cand')
+    assert json.loads(pointer_file.read_text())['state'] == 'done'
+
+    # Non-rollback pending intent (e.g. switch) continues to block manual rollback.
+    pointer_file.write_text(json.dumps({
+        'schema': 'paios.release-pointers.v1', 'root': str(stack.root.resolve()), 'state': 'services',
+        'generation': 'gen-sw-1', 'before': [str(old.resolve()), None],
+        'after': [str(cand.resolve()), str(old.resolve())],
+        'context': {'operation': 'switch'}}))
+    with pytest.raises(RuntimeError, match='RELEASE_POINTER_PAIR_PENDING'):
+        release.cmd_rollback(stack.host, SimpleNamespace(emergency=True, model_differences_ok=None))
+
+    # wait_health probes both PAIOS_INTEGRATION_PORT/health and PAIOS_GATEWAY_PORT/healthz.
+    probed = []
+    release_checks.wait_health(lambda args, **kw: probed.append(args[-1]), attempts=1)
+    assert 'PAIOS_INTEGRATION_PORT' in probed[0] and 'PAIOS_GATEWAY_PORT' in probed[0]

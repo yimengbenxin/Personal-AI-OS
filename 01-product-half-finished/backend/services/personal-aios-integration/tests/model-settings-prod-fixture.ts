@@ -75,7 +75,7 @@ export const readFixtureKey=(path:string)=>path.endsWith('fake-siliconflow-key')
 
 export function runningInput(authority:ModelSettingsAuthority,root:string,projections:{brain:unknown;build:unknown}) {
   const state=authority.read(),saved=authority.readRevision(state.desired);
-  return {schema:'paios.running-model-settings.v1',environment_id:authority.environment_id,expected_revision:state.desired,
+  return {schema:'paios.running-model-settings.v1',consumers:'legacy',environment_id:authority.environment_id,expected_revision:state.desired,
     snapshot:saved.snapshot,versions:saved.versions,local_states:authority.localStates(),
     projections,legacy_projections:projections,...n15Consumers(root)};
 }

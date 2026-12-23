@@ -23,8 +23,10 @@ final class DesktopPairingStore: RealtimeDevicePairingStoring, E2EERecipientKeyS
         recipients = recipientStore
         pairingData = try pairings.loadPairingData()
         if let pairingData {
-            guard try RealtimeDevicePairing.decode(pairingData).deviceType == "mac" else { throw RealtimeDevicePairingError.invalidPairing }
+            let decoded = try RealtimeDevicePairing.decode(pairingData)
+            guard decoded.deviceType == "mac" else { throw RealtimeDevicePairingError.invalidPairing }
             recipient = try recipients.loadOrCreateRecipientPrivateKey()
+            RealtimePairingSessionIdentity.shared.authenticate(decoded)
         }
     }
 
@@ -38,20 +40,27 @@ final class DesktopPairingStore: RealtimeDevicePairingStoring, E2EERecipientKeyS
         }
     }
     func replacePairingData(_ data: Data) throws {
-        try lock.withLock {
-            guard try RealtimeDevicePairing.decode(data).deviceType == "mac" else { throw RealtimeDevicePairingError.invalidPairing }
+        let decoded = try lock.withLock {
+            let decoded = try RealtimeDevicePairing.decode(data)
+            guard decoded.deviceType == "mac" else { throw RealtimeDevicePairingError.invalidPairing }
             try pairings.replacePairingData(data)
             pairingData = data
+            return decoded
         }
+        RealtimePairingSessionIdentity.shared.authenticate(decoded)
     }
     func replacePairingData(_ data: Data, ifCurrent expected: Data) throws -> Bool {
-        try lock.withLock {
-            guard pairingData == expected else { return false }
-            guard try RealtimeDevicePairing.decode(data).deviceType == "mac" else { throw RealtimeDevicePairingError.invalidPairing }
+        let decoded: RealtimeDevicePairing? = try lock.withLock {
+            guard pairingData == expected else { return nil }
+            let decoded = try RealtimeDevicePairing.decode(data)
+            guard decoded.deviceType == "mac" else { throw RealtimeDevicePairingError.invalidPairing }
             try pairings.replacePairingData(data)
             pairingData = data
-            return true
+            return decoded
         }
+        guard let decoded else { return false }
+        RealtimePairingSessionIdentity.shared.authenticate(decoded)
+        return true
     }
     func clear() throws {
         try lock.withLock {
@@ -60,6 +69,7 @@ final class DesktopPairingStore: RealtimeDevicePairingStoring, E2EERecipientKeyS
             recipient = nil
             try recipients.removeRecipientPrivateKey()
         }
+        RealtimePairingSessionIdentity.shared.invalidate()
     }
 }
 
@@ -78,7 +88,9 @@ enum DesktopPairingError: LocalizedError {
 @MainActor
 final class DesktopPairingController: ObservableObject {
     @Published private(set) var pairing: RealtimeDevicePairing?
-    @Published private(set) var isPairing = false
+    @Published private(set) var isQRPairing = false
+    @Published private(set) var isManualPairing = false
+    var isPairing: Bool { isQRPairing || isManualPairing }
     @Published private(set) var qrData: Data?
     @Published private(set) var qrExpiresAt: Date?
     @Published private(set) var qrStatus: String?
@@ -86,8 +98,23 @@ final class DesktopPairingController: ObservableObject {
     @Published private(set) var errorMessage: String?
     let computerName = String((Host.current().localizedName ?? "Mac").unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }.prefix(64))
     let store: DesktopPairingStore
-    private let session: URLSession
+    let session: URLSession
     private let ownerUnlockEnabled: Bool
+
+    nonisolated private static func defaultPackagedOrigin() -> String {
+        Bundle.main.url(forResource: "client-endpoints", withExtension: "json", subdirectory: "Contracts") != nil
+            ? RealtimeAPIOriginMigration.canonicalOrigin : ""
+    }
+
+    nonisolated static func resolvedQRPairingOrigin(stored: String, packaged: String = defaultPackagedOrigin()) -> String? {
+        let trimmedStored = stored.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedStored.isEmpty { return trimmedStored }
+        let trimmedPackaged = packaged.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPackaged.isEmpty,
+              let host = URL(string: trimmedPackaged)?.host?.lowercased(),
+              !host.isEmpty, !host.hasSuffix(".invalid"), host != "invalid" else { return nil }
+        return trimmedPackaged
+    }
 
     init(store: DesktopPairingStore, session: URLSession = ProductionRealtimePublicControlProvider.makeSession(), ownerUnlockEnabled: Bool = false) throws {
         self.store = store
@@ -149,10 +176,11 @@ final class DesktopPairingController: ObservableObject {
     }
 
     func pair(code: String) async {
-        guard !isPairing, pairing == nil else { return }
-        isPairing = true
+        guard !isManualPairing, pairing == nil else { return }
+        cancelQRPairing()
+        isManualPairing = true
         errorMessage = nil
-        defer { isPairing = false }
+        defer { isManualPairing = false }
         do {
             let data = Data(code.utf8)
             guard data.count <= 4096,
@@ -199,28 +227,28 @@ final class DesktopPairingController: ObservableObject {
 extension DesktopPairingController {
     /// Called from a view task: cancellation hides the QR and stops polling.
     func beginQRPairing(origin: String) async {
-        guard !isPairing, pairing == nil else { return }
+        guard !isManualPairing, !isQRPairing, pairing == nil else { return }
         let generation = UUID()
         qrGeneration = generation
-        isPairing = true; errorMessage = nil; qrStatus = "正在生成二维码"
+        isQRPairing = true; errorMessage = nil; qrStatus = "正在生成二维码"
         defer {
             if qrGeneration == generation {
-                isPairing = false; qrData = nil; qrExpiresAt = nil
+                isQRPairing = false; qrData = nil; qrExpiresAt = nil
             }
         }
         do {
             let publicKey = try RealtimeE2EERecipientKeyManager(store: store).registrationExport()
             let request = try await RealtimeMacPairingAPI.create(origin: origin, registration: Self.registration(publicKey: publicKey, label: computerName, ownerUnlockEnabled: ownerUnlockEnabled), session: session)
             try Task.checkCancellation()
-            guard qrGeneration == generation else { return }
+            guard qrGeneration == generation, !isManualPairing else { return }
             qrData = request.qr.data; qrExpiresAt = request.qr.expiresAt
             qrStatus = "等待 iPhone 确认这台 Mac"
             while request.qr.expiresAt > Date() {
                 try Task.checkCancellation()
-                guard qrGeneration == generation else { return }
+                guard qrGeneration == generation, !isManualPairing else { return }
                 if let data = try await RealtimeMacPairingAPI.exchange(request, session: session) {
                     try Task.checkCancellation()
-                    guard qrGeneration == generation, pairing == nil else { return }
+                    guard qrGeneration == generation, !isManualPairing, pairing == nil else { return }
                     let artifact = try RealtimeDevicePairing.decode(data)
                     guard artifact.origin == origin, artifact.deviceType == "mac",
                           Set(artifact.capabilities ?? []) == Set(Self.registration(publicKey: publicKey, ownerUnlockEnabled: ownerUnlockEnabled)["capabilities"] as? [String] ?? []),
@@ -241,6 +269,6 @@ extension DesktopPairingController {
 
     func cancelQRPairing() {
         qrGeneration = UUID()
-        qrData = nil; qrExpiresAt = nil; qrStatus = "已取消"; isPairing = false
+        qrData = nil; qrExpiresAt = nil; qrStatus = "已取消"; isQRPairing = false
     }
 }

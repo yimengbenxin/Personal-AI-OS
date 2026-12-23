@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: core
+ * responsibility: Project camera frames and encode rotated JPEG previews.
+ * invariants: Worker replies match request IDs and closing stops new work.
+ * forbidden: Do not assume every frame fits the JPEG budget.
+ * entry_usage: Use createCameraTransforms() for a stream or encodeCameraFrame(frame, rotation) for one frame.
+ */
 import {fork,type ChildProcess} from 'node:child_process';
 import {getPriority,setPriority} from 'node:os';
 import {fileURLToPath} from 'node:url';
@@ -30,6 +37,7 @@ async function jpeg(frame:VideoFrame,rotation:number){
 // RTC's FFI initializer owns a process-wide callback. A process keeps conversion isolated from live room events.
 if(process.argv.includes('--paios-camera-transform')){
   sharp.cache(false);sharp.concurrency(1);
+  const reply=(message:Response)=>{if(process.connected)process.send!(message,()=>{});};
   process.on('message',(message:Request)=>{void(async()=>{
     const {id,operation,rotation}=message,value=message.frame,frame=new VideoFrame(value.data,value.width,value.height,value.type);
     try{
@@ -37,15 +45,16 @@ if(process.argv.includes('--paios-camera-transform')){
       if(operation==='encode'){const value=await jpeg(frame,rotation);response={id,...(value?{jpeg:value}:{})};}
       else{const planar=frame.type===VideoBufferType.I420?frame:frame.convert(VideoBufferType.I420);
         response={id,grid:lumaGrid(planar.data,planar.width,planar.height),...(planar===frame?{}:{data:planar.data})};}
-      process.send!(response);
-    }catch(error){process.send!({id,error:error instanceof Error?error.message:String(error)});}
+      reply(response);
+    }catch(error){reply({id,error:error instanceof Error?error.message:String(error)});}
   })();});
   process.on('disconnect',()=>process.exit(0));
 }
-export function createCameraTransforms(){
+export function createCameraTransforms(options: { closeTimeoutMs?: number } = {}){
+  const closeTimeoutMs = options.closeTimeoutMs ?? 2_000;
   const projections=new WeakMap<VideoFrame,Promise<CameraProjection>>();
   const jobs=new Map<number,{resolve(value:Response):void;reject(error:unknown):void}>();
-  let child:ChildProcess|undefined,sequence=0,failure:unknown,closed=false;
+  let child:ChildProcess|undefined,sequence=0,failure:unknown,closed=false,closing:Promise<void>|undefined;
   const fail=(error:unknown)=>{failure=error;for(const job of jobs.values())job.reject(error);jobs.clear();};
   const request=(operation:Request['operation'],frame:VideoFrame,rotation=0):Promise<Response>=>{
     if(closed)return Promise.reject(new Error('CALL_CAMERA_TRANSFORM_CLOSED'));
@@ -69,11 +78,37 @@ export function createCameraTransforms(){
     }return projected;},
     encode:async(frame:VideoFrame,rotation:number)=>(await request('encode',frame,rotation)).jpeg,
     snapshot:()=>({pending:jobs.size,pid:child?.pid}),
-    async close(){closed=true;fail(new Error('CALL_CAMERA_TRANSFORM_CLOSED'));const current=child;
-      if(!current||!current.pid||current.exitCode!==null||current.signalCode!==null)return;
+    close(){
+      if(closing)return closing;
+      closed=true;fail(new Error('CALL_CAMERA_TRANSFORM_CLOSED'));const current=child;
+      if(!current||!current.pid||current.exitCode!==null||current.signalCode!==null)return closing=Promise.resolve();
       // Native RTC children exit after IPC disconnect without emitting close; all payloads are already drained.
-      const exited=new Promise<void>(resolve=>current.once('exit',()=>resolve()));
-      if(current.connected)current.disconnect();await exited;},
+      return closing=new Promise<void>(resolve=>{
+        let settled=false;
+        let hardTimer:ReturnType<typeof setTimeout>|undefined;
+        const finish=()=>{
+          if(settled)return;
+          settled=true;
+          clearTimeout(timeout);
+          if(hardTimer!==undefined)clearTimeout(hardTimer);
+          current.off('exit',finish);
+          current.off('close',finish);
+          resolve();
+        };
+        const timeout=setTimeout(()=>{
+          if(current.exitCode===null&&current.signalCode===null){
+            try{current.kill('SIGKILL');}catch{/* already gone */}
+          }
+          hardTimer=setTimeout(finish,250);
+          hardTimer.unref();
+        },closeTimeoutMs);
+        timeout.unref();
+        current.once('exit',finish);
+        current.once('close',finish);
+        if(current.connected)current.disconnect();
+        else try{current.kill('SIGTERM');}catch{/* already gone */}
+        if(current.exitCode!==null||current.signalCode!==null)finish();
+      });},
   };
 }
 export async function encodeCameraFrame(frame:VideoFrame,rotation:number){

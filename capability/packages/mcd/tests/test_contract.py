@@ -41,7 +41,7 @@ class Contract(unittest.TestCase):
     def test_order_cannot_be_forwarded_even_if_schema_is_bypassed(self):
         with patch.object(server, 'remote') as remote:
             self.assertEqual(self.host.call('create-order', {})['status']['state'], 'failed')
-            with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent) as folder:
+            with tempfile.TemporaryDirectory() as folder:
                 token = Path(folder) / 'fixture'
                 token.write_text('synthetic')
                 with patch.dict(os.environ, {'MCD_MCP_TOKEN':str(token)}, clear=True):
@@ -70,7 +70,7 @@ class Contract(unittest.TestCase):
                 result = {'content':[{'type':'text','text':text}]}
             return httpx.Response(200, json={'jsonrpc':'2.0','id':message['id'],'result':result})
         client_class = httpx.AsyncClient
-        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent) as folder:
+        with tempfile.TemporaryDirectory() as folder:
             token = Path(folder) / 'fixture'
             token.write_text('synthetic')
             with patch.dict(os.environ, {'MCD_MCP_TOKEN':str(token)}, clear=True), \
@@ -93,7 +93,7 @@ class Contract(unittest.TestCase):
     def test_create_once_preserves_yuan_and_platform_ref_and_never_prints_link(self):
         response = {'success':True, 'data':{'orderId':'order-1', 'payH5Url':'https://example.invalid/pay',
                     'orderDetail':{'realTotalAmount':'22.00'}}}
-        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent) as folder:
+        with tempfile.TemporaryDirectory() as folder:
             token = Path(folder) / 'fixture'; token.write_text('synthetic')
             with patch.dict(os.environ, {'MCD_MCP_TOKEN':str(token)}, clear=True), \
                  patch.object(server, 'remote', return_value=response) as remote:
@@ -148,6 +148,45 @@ class Contract(unittest.TestCase):
         schema = json.loads((self.root / 'capability/contracts/receipt.v1.schema.json').read_text())
         for result in (quote, order, unpaid, paid):
             jsonschema.validate(result, schema)
+
+    def test_auth_and_pre_order_errors_do_not_claim_unconfirmed_order(self):
+        from capability.sdk.python.streamable_http import McpToolResultError
+        schema = json.loads((self.root / 'capability/contracts/receipt.v1.schema.json').read_text())
+        with tempfile.TemporaryDirectory() as folder:
+            token = Path(folder) / 'fixture'
+            token.write_text('tok-1')
+            with patch.dict(os.environ, {'MCD_MCP_TOKEN': str(token)}, clear=True):
+                auth_err = McpToolResultError({'isError': True, 'content': [{'type': 'text', 'text': 'token expired tok-1'}]})
+                with patch.object(server, 'remote', side_effect=auth_err):
+                    q_wait = self.host.call('order-list', {})
+                    o_wait = self.host.call('prepare-order', {}, 'pi-1', 'ref-1')
+                arg_err = McpToolResultError({'isError': True, 'content': [{'type': 'text', 'text': 'invalid storeCode'}]})
+                with patch.object(server, 'remote', side_effect=arg_err):
+                    o_fail = self.host.call('prepare-order', {}, 'pi-1', 'ref-1')
+                with patch.object(server, 'remote', side_effect=TimeoutError('stream stalled')):
+                    o_unknown = self.host.call('prepare-order', {}, 'pi-1', 'ref-1')
+                with patch.object(server, 'remote', return_value={'success': False, 'message': 'token expired tok-1'}):
+                    q_biz_wait = self.host.call('order-list', {})
+                    o_biz_wait = self.host.call('prepare-order', {}, 'pi-1', 'ref-1')
+                with patch.object(server, 'remote', return_value={'success': False, 'message': '商品售罄 tok-1'}):
+                    o_biz_fail = self.host.call('prepare-order', {}, 'pi-1', 'ref-1')
+                with patch.object(server, 'remote', return_value={'success': True, 'data': {}}):
+                    o_no_id = self.host.call('prepare-order', {}, 'pi-1', 'ref-1')
+        for item in (q_wait, o_wait, q_biz_wait, o_biz_wait):
+            self.assertEqual(item['status'], {'state': 'waiting', 'reason_code': 'CREDENTIAL_EXPIRED'})
+            self.assertEqual(item['next']['waiting_on'], 'owner')
+            self.assertNotIn('tok-1', json.dumps(item))
+            jsonschema.validate(item, schema)
+        self.assertEqual(o_fail['status'], {'state': 'failed', 'reason_code': 'MCD_REQUEST_FAILED'})
+        self.assertEqual(o_biz_fail['status'], {'state': 'failed', 'reason_code': 'MCD_REQUEST_FAILED'})
+        self.assertNotIn('tok-1', json.dumps(o_biz_fail))
+        self.assertIn('[REDACTED]', o_biz_fail['content'][0]['text'])
+        for uncertain in (o_unknown, o_no_id):
+            self.assertEqual(uncertain['status'], {'state': 'unknown', 'reason_code': 'MCD_ORDER_UNCONFIRMED'})
+            self.assertEqual(uncertain['next']['retry'], 'forbidden')
+            jsonschema.validate(uncertain, schema)
+        jsonschema.validate(o_fail, schema)
+        jsonschema.validate(o_biz_fail, schema)
 
 
 if __name__ == '__main__':

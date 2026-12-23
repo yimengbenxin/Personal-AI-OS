@@ -542,9 +542,24 @@ export class RealtimeAuthorityRepository implements T11BRealtimeAuthorityReposit
   }
 
   /** Uses the caller's managed transaction. Does not borrow or release a pool client. */
-  async readCurrentBindingInTransaction(client: PoolClient, lookup: CurrentBindingLookup) {
+  async readCurrentBindingInTransaction(
+    client: PoolClient,
+    lookup: CurrentBindingLookup,
+    options?: { readonly readOnly?: boolean },
+  ) {
     if (!isManagedTransactionClient(client)) throw new TypeError("managed transaction client is required");
-    return this.readCurrentBindingForT11B(client, lookup);
+    return this.readCurrentBindingForT11B(client, lookup, options);
+  }
+
+  /** Lock-free MVCC snapshot read for high-frequency read-only authentication paths. */
+  async readCurrentBindingReadOnly(
+    lookup: CurrentBindingLookup,
+  ): Promise<RealtimeCurrentBindingProjection | undefined> {
+    return withTransaction(
+      this.pool,
+      (client) => this.readCurrentBindingForT11B(client, lookup, { readOnly: true }),
+      { isolation: "REPEATABLE READ", readOnly: true },
+    );
   }
 
   private createT11BTransaction(
@@ -580,6 +595,7 @@ export class RealtimeAuthorityRepository implements T11BRealtimeAuthorityReposit
   private async readCurrentBindingForT11B(
     client: PoolClient,
     lookup: CurrentBindingLookup,
+    options: { readonly readOnly?: boolean } = {},
   ): Promise<RealtimeCurrentBindingProjection | undefined> {
     let predicate: string;
     let parameter: string;
@@ -592,14 +608,20 @@ export class RealtimeAuthorityRepository implements T11BRealtimeAuthorityReposit
       assertUuid(parameter);
       predicate = "s.continuity_id = $1 AND s.state = 'active' AND s.continuity_state = 'active'";
     }
-    // Lock before taking the joined snapshot: waiting inside the join can pair a
-    // newly committed session with the lease version visible before that wait.
-    const locked = await client.query<{ session_ref_id: string }>(
-      `SELECT s.session_ref_id FROM realtime_sessions AS s WHERE ${predicate} FOR UPDATE`,
-      [parameter],
-    );
-    if (locked.rows.length === 0) return undefined;
-    if (locked.rows.length !== 1) throw new RealtimeAuthorityConflictError();
+    let queryPredicate = predicate;
+    let queryParameter = parameter;
+    if (!options.readOnly) {
+      // Lock before taking the joined snapshot: waiting inside the join can pair a
+      // newly committed session with the lease version visible before that wait.
+      const locked = await client.query<{ session_ref_id: string }>(
+        `SELECT s.session_ref_id FROM realtime_sessions AS s WHERE ${predicate} FOR UPDATE`,
+        [parameter],
+      );
+      if (locked.rows.length === 0) return undefined;
+      if (locked.rows.length !== 1) throw new RealtimeAuthorityConflictError();
+      queryPredicate = "s.session_ref_id = $1";
+      queryParameter = locked.rows[0]!.session_ref_id;
+    }
     const result = await client.query(
       [
         "SELECT",
@@ -620,10 +642,10 @@ export class RealtimeAuthorityRepository implements T11BRealtimeAuthorityReposit
         "l.policy_decision_ref AS l_policy_decision_ref",
         "FROM realtime_sessions AS s",
         "LEFT JOIN device_leases AS l ON l.lease_ref_id::text = s.active_device_lease_ref->>'ref_id'",
-        "WHERE s.session_ref_id = $1",
-        "FOR UPDATE OF s",
+        `WHERE ${queryPredicate}`,
+        ...(options.readOnly ? [] : ["FOR UPDATE OF s"]),
       ].join(" "),
-      [locked.rows[0]!.session_ref_id],
+      [queryParameter],
     );
     if (result.rows.length === 0) return undefined;
     if (result.rows.length !== 1) throw new RealtimeAuthorityConflictError();

@@ -7,7 +7,7 @@ struct ToolContract {
     let tools: [Value]
     let byName: [String: Value]
     init() throws {
-        tools = try ["desktop-tools.v1", "presentation-tools.v1"].flatMap { name in
+        tools = try ["desktop-tools.v1", "presentation-tools.v1", "sky-harness-tools.v1"].flatMap { name in
             let manifest = try Self.resource(name)
             guard let tools = manifest.objectValue?["tools"]?.arrayValue else { throw InvalidParams() }
             return tools
@@ -23,8 +23,8 @@ struct ToolContract {
         return tool
     }
     func validate(_ name: String, _ arguments: [String: Value]) throws {
-        // Presentation input admission belongs to the authenticated platform gateway.
-        if name.hasPrefix("presentation_") { return }
+        // Private RPC input admission belongs to the authenticated platform gateway.
+        if name.hasPrefix("presentation_") || name.hasPrefix("sky_harness_") { return }
         let schema = try tool(name)["inputSchema"]!
         var publicArguments = arguments
         if name == "save_from_workshop" { publicArguments.removeValue(forKey: "_transfer") }

@@ -1,8 +1,17 @@
+# AI_NATIVE_SPEC
+# role: core
+# responsibility: Run selected release forward migrations and declared rollback projections while keeping Compose as the sole container authority.
+# invariants: Records structured migration receipts from container stdout, validates release-contract.json service roles, and grants RW legacy mount only to declared rollback projections.
+# forbidden: Do not mount legacy home writable during forward migrations or invent undeclared service roles.
+# entry_usage: Imported by release.py, release_build.py, release_checks.py, release_compose.py, release_watchdog.py, and staging_snapshot_restore.py.
 """Run the selected release's migrations; Compose remains the only container authority."""
 import json
 from pathlib import Path
+import re
 import subprocess
 import uuid
+
+SERVICE_ROLE_RE = re.compile(r'^(?:unit:[a-z][a-z-]*|steady|job)$')
 
 
 def recorded(run, args, receipt, field):
@@ -43,6 +52,53 @@ def project_rollback(host, source, target, receipt):
 def release_contract(release):
     path = Path(release) / 'deploy/cloud/release-contract.json'
     return json.loads(path.read_text()) if path.is_file() else {}
+
+
+def conditional_off(contract, env):
+    """Packages disabled by single-host switches; empty outside single-host or when unmapped."""
+    if env.get('PAIOS_DEPLOYMENT') != 'single-host':
+        return set()
+    return {name for name, flag in contract.get('conditional_capability_packages', {}).items()
+            if env.get(flag) != '1'}
+
+
+def service_roles(release, services=None):
+    """Read and validate declared service roles from release-contract.json; never guess missing entries."""
+    roles = release_contract(release).get('service_roles')
+    if not isinstance(roles, dict) or not roles:
+        missing = sorted(services)[0] if services else 'release-contract'
+        raise ValueError('RELEASE_SERVICE_ROLE_INVALID: ' + str(missing))
+    for name, role in roles.items():
+        if not isinstance(name, str) or not isinstance(role, str) or not SERVICE_ROLE_RE.fullmatch(role):
+            raise ValueError('RELEASE_SERVICE_ROLE_INVALID: ' + str(name))
+    if services is None:
+        return dict(roles)
+    result = {}
+    for service in services:
+        if service not in roles:
+            raise ValueError('RELEASE_SERVICE_ROLE_INVALID: ' + str(service))
+        result[service] = roles[service]
+    return result
+
+
+def unit_roles(release, services, suffix=None):
+    """Return {service: image_role} for every unit:<role> service in services (optionally filtered to one stage)."""
+    return {name: role.split(':', 1)[1] for name, role in service_roles(release, services).items()
+            if role.startswith('unit:') and (suffix is None or name.endswith('-staging') == (suffix == '-staging'))}
+
+
+def image_variable(role):
+    return 'PAIOS_' + role.upper().replace('-', '_') + '_IMAGE'
+
+
+def image_roles(release, suffix=''):
+    """Return the stage's unique release image roles (unit roles plus watchdog when declared)."""
+    roles = service_roles(release)
+    stage = {name: role for name, role in roles.items() if name.endswith('-staging') == (suffix == '-staging')}
+    names = list(dict.fromkeys(role.split(':', 1)[1] for role in stage.values() if role.startswith('unit:')))
+    if 'release-watchdog' + suffix in stage and 'watchdog' not in names:
+        names.append('watchdog')
+    return tuple(names)
 
 
 def accepted_commit(release):
@@ -121,18 +177,19 @@ def timeline_observe(host, release, contract, *, backup=None, expected=None):
                '--mount', f"type={mount['type']},src={source},dst=/source,readonly"]
     if backup:
         command += ['--mount', f'type=bind,src={Path(backup).parent},dst=/backup']
-    script = ("import json,sqlite3;from pathlib import Path;from contextlib import closing\n"
+    import readonly_sqlite
+    script = ("import json\n" + Path(readonly_sqlite.__file__).read_text()
               + 'path=Path(' + repr('/source/' + relative) + ')\n'
               + 'timeline_enabled=' + repr(config['timeline_enabled']) + '\n'
               + 'expected=' + repr(expected if backup else None) + '\n'
               + 'backup=' + repr('/backup/' + Path(backup).name if backup else None) + '\n' + """
 # Only an intentionally omitted Timeline may have no store. Never skip a requested backup.
-artifacts = [path, *(path.with_name(path.name + suffix) for suffix in ('-wal', '-shm', '-journal'))]
+artifacts = [path, *sidecar_paths(path)]
 if not timeline_enabled and backup is None and not any(p.exists() or p.is_symlink() for p in artifacts):
     print('null')
     raise SystemExit(0)
 # Read without creating a missing store; backup includes committed WAL frames.
-with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as source:
+with closing(sqlite3.connect(path.as_uri() + readonly_query(path), uri=True)) as source:
     row = source.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
     if row is None or row[0] is None:
         raise RuntimeError('TIMELINE_SCHEMA_UNKNOWN')
@@ -142,8 +199,7 @@ with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as source:
     if backup is not None:
         # Exclusive creation protects the original recovery artifact on a repeated attempt.
         Path(backup).touch(mode=0o600, exist_ok=False)
-        with closing(sqlite3.connect(backup)) as destination:
-            source.backup(destination)
+        backup_readonly_sqlite(path, Path(backup), live=False)
 print(json.dumps(schema))
 """)
     try:

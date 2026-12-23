@@ -3,6 +3,7 @@
   "mcpServers": {
     "amap": {
       "type": "stdio",
+      "timeout": 60,
       "command": "python3",
       "args": [
         "server/server.py"

@@ -1,9 +1,12 @@
+import {scope as cleanupScope} from './support/harness.ts';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {promises as fs} from 'node:fs';
+import {DatabaseSync} from 'node:sqlite';
 import {tmpdir} from 'node:os';
 import {createServer} from 'node:http';
 import {join} from 'node:path';
+import {requestWorkId} from '../src/work-record.ts';
 import {PersonalAIOSRuntime,RunAdmission,HermesClient,deriveNativeProfileKey,type NativeRun,type ErrandResult,nativeSubmission,sourceClient} from './native-source-fixture.ts';
 import {PosixStorage} from '../src/storage.ts';
 import {RawArchive} from '../src/archive.ts';
@@ -33,7 +36,7 @@ async function fixture(t:TestContext,mode:'text'|'none'|'admitted'='text') {
  const archive=new RawArchive(storage,8192);
  const runtime=new PersonalAIOSRuntime({storage,archive,admission,native,output,sourceAuthority:authority,skill:'fixed',max_read_bytes:8192,automatic_output:{onError:e=>errors.push(e)}});
  let restarted:PersonalAIOSRuntime|undefined;
- t.after(async()=>{await restarted?.close();await runtime.close();await fs.rm(root,{recursive:true,force:true});});
+ cleanupScope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));cleanupScope(t).defer(async()=>{await restarted?.close();await runtime.close();});
  const source=await runtime.authenticate('fixture');
  const result:ErrandResult={principal_id:'owner',job_id:'job-0123456789ab',task:'Read the requested page',success:true,answer:'Finished',finished_at:new Date().toISOString()};
  const raw=(value:ErrandResult)=>({schema_version:EVENT_SCHEMA,event_id:`errand:${value.job_id}`,device_id:'phone',device_type:'phone' as const,captured_at:value.finished_at,source:{channel:'text'},media_type:'app_event' as const,mime:'application/json',representation:'uploaded_original' as const,payload:Buffer.from(JSON.stringify({kind:'errand_result',...value}))});
@@ -74,7 +77,7 @@ test('recovery after the replay window releases an unread child result from its 
   run_id:'run-1',session_id:'session',native_child_id:'snapshot-child'})));
  const restored=await f.restart(),received:string[]=[];let expired=0;
  restored.admission.setTerminalOwner(async(_entry,_native,undelivered,gate)=>({delivered:gate.then(()=>{if(undelivered)expired++;})}));
- t.after(await restored.watchCare(f.source,async()=>true,undefined,undefined,undefined,{
+ cleanupScope(t).defer(await restored.watchCare(f.source,async()=>true,undefined,undefined,undefined,{
   deliver:async result=>{
    received.push(result.job_id);
    const admitted=await restored.submitErrand({schema_version:EVENT_SCHEMA,event_id:`errand:${result.job_id}`,
@@ -432,7 +435,7 @@ test('OUT owns generation, publication and rendered ACK independently of model r
   progress:async()=>true,reply:async()=>true});
  assert.equal(await restarted.deliverErrand(f.result,e=>f.errors.push(e)),true);assert.equal(offers,0);
  assert.equal(timeline.at(-1),'rendered');const afterAck=timeline.length;
- const restored=new OutputAuthority(f.storage);t.after(()=>restored.close());
+ const restored=new OutputAuthority(f.storage);cleanupScope(t).defer(()=>restored.close());
  const read=await restored.inspectFinalized(ctx);
  assert.equal(read.result.delivery_status,'rendered');assert.equal(read.result.reply_text,sealed.result.reply_text);
  assert.equal((await restored.textPublication(ctx)).published_text_through_seq,chunk.seq);
@@ -443,7 +446,7 @@ test('OUT owns generation, publication and rendered ACK independently of model r
 test('generic model RPC validates public membership and propagates receipt storage failures',async t=>{
  const f=await fixture(t),first=await f.submit();await f.finish(first.processed_event.processed_event_id);
  const server=createPersonalAIOSServer(f.runtime,{internal_token:'report-context-internal-fixture',max_request_bytes:8192,request_timeout_ms:1000});
- await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>server.closeAndDrain());
+ await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));cleanupScope(t).defer(()=>server.closeAndDrain());
  const address=server.address();assert.ok(address&&typeof address!=='string');
  await f.submit({...f.result,job_id:'http-context'},'session-b');await f.secondBound;
  const submitted=nativeSubmission(f.native,'run-2');
@@ -560,7 +563,7 @@ async function ownerConstraintFixture(t:TestContext,source:'errand'|'delegate'|'
    response.setHeader('Content-Type','application/json');response.end(JSON.stringify({data:rows}));
  });
  await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
- t.after(async()=>{await new Promise<void>((resolve,reject)=>server.close(error=>error?reject(error):resolve()));});
+ cleanupScope(t).defer(async()=>{await new Promise<void>((resolve,reject)=>server.close(error=>error?reject(error):resolve()));});
  const address=server.address();assert.ok(address&&typeof address!=='string');
  const historyClient=new HermesClient(`http://127.0.0.1:${address.port}`,token,5000,1<<20,'/fixture');
  // Keep production messages()/HTTP decoding and scope checks; only the native source is a synthetic local server.
@@ -645,6 +648,9 @@ test('missing frozen owner admission stops selfcheck context before any transcri
  const f=await ownerConstraintFixture(t);
  await f.storage.replace!('d-session-bindings',digest({principal_id:'owner',processed_event_id:f.owner.processed_event.processed_event_id}),
    Buffer.from(JSON.stringify({session_id:'missing-owner-binding'})));
+ const db=new DatabaseSync(join(f.storage.root,'activity-journal','activity-journal.sqlite'));
+ db.prepare('DELETE FROM work_records WHERE principal=? AND work_id=?').run('owner',requestWorkId('owner',f.owner.processed_event.processed_event_id));
+ db.close();
  await assert.rejects(f.runtime.scheduledTask(f.request),(error:unknown)=>error instanceof ContractError&&error.code==='SELFCHECK_OWNER_BINDING_REQUIRED');
  assert.deepEqual(f.historySource.reads,[]);assert.equal(f.counts().creates,1);
 });
@@ -787,4 +793,23 @@ test('a source-bound errand continuation is evidence rather than new owner permi
  const result=await f.runtime.scheduledTask(f.request),app=result.processed_event.content.app_event as any;
  assert.deepEqual(app.request_context,[f.text,'Later owner constraint: never query again.']);
  assert.equal(app.request_context_complete,true);assert.equal(f.counts().creates,1);
+});
+
+test('P1-2: subscribeResult resolves resultKey, admission cache, and outputContext via assigned admission.session_id',async t=>{
+ const f=await fixture(t);
+ await f.runtime.submit({schema_version:EVENT_SCHEMA,event_id:'seed-caller-session',device_id:'phone',device_type:'phone',
+   captured_at:new Date().toISOString(),source:{channel:'text'},media_type:'text',mime:'text/plain;charset=utf-8',
+   representation:'uploaded_original',payload:Buffer.from('hello')},f.source,'caller-session',true);
+ await f.ready;
+ f.runs.get('run-1')!.status='completed';
+ const submitted=await f.submit(f.result,'assigned-session');
+ await f.secondBound;
+ await f.runtime.tool('paios_open_reply',{context:{run_id:'run-2',session_id:'assigned-session',tool_call_id:'open-errand'},args:{reply_mode:'text'}});
+ const received=Promise.withResolvers<Awaited<ReturnType<PersonalAIOSRuntime['result']>>>();
+ await f.runtime.subscribeResult(f.source,'caller-session',submitted.processed_event.processed_event_id,
+   async value=>received.resolve(value),error=>received.reject(error));
+ f.runs.get('run-2')!.status='completed';
+ const value=await received.promise;
+ assert.equal(value.admission.session_id,'assigned-session');
+ assert.equal(value.result.reply_text,'The errand finished.');
 });

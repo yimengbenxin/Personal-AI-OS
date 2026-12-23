@@ -36,6 +36,11 @@ import org.json.JSONObject
 import java.io.File
 import kotlin.math.roundToInt
 
+internal fun approveStartsCapture(state: HudState, cardId: String?, actionId: String?): Boolean =
+    state.cards.firstOrNull { it.id == cardId }?.actions?.firstOrNull { it.id == actionId }?.command?.let {
+        it.optString("operation") == "call_offer_answer" && it.optString("answer") == "accept"
+    } == true
+
 class MainActivity : BaseMirrorActivity<ActivityMainBinding>(), SensorEventListener {
     private val avatarView by lazy { AvatarPlaceholder(this, mBindingPair.left.lens, mBindingPair.right.lens) }
     private var navigationMirror: NavigationMirror? = null
@@ -52,7 +57,7 @@ class MainActivity : BaseMirrorActivity<ActivityMainBinding>(), SensorEventListe
     private var tracker: FixPosFocusTracker? = null
     private var scan: Job? = null
     private var scanRecognized = false
-    private var afterPermission = "CONNECT"
+    private var pendingAction: Triple<String, String?, String?>? = null
     private var rendered: String? = null
     private val companionRendered = linkedSetOf<String>()
     private var presented: HudScreen? = null
@@ -111,7 +116,7 @@ class MainActivity : BaseMirrorActivity<ActivityMainBinding>(), SensorEventListe
             } }
             launch { templeActionViewModel.state.collect(::temple) }
         } }
-        if (enrollment.companionEnabled) permit()
+        if (enrollment.companionEnabled) permit("CONNECT")
     }
     // pay_open arrives as our launch intent with "pay"; the first resume after Alipay sends pay_closed.
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent) }
@@ -125,7 +130,7 @@ class MainActivity : BaseMirrorActivity<ActivityMainBinding>(), SensorEventListe
         timer.removeCallbacks(draw); nextDraw = Long.MAX_VALUE
         super.onPause()
     }
-    override fun onDestroy() { Log.w("Yimi", "activity_destroy finishing=$isFinishing"); CompanionService.paying = false; timer.removeCallbacks(draw); navigationHeading.stop(); navigationMirror?.destroy(); super.onDestroy() }
+    override fun onDestroy() { Log.w("Yimi", "activity_destroy finishing=$isFinishing"); if (screen == HudScreen.Paying) send("PAY_CLOSED"); timer.removeCallbacks(draw); navigationHeading.stop(); navigationMirror?.destroy(); super.onDestroy() }
     override fun onBackPressed() { dispatch(HudGesture.DoubleClick) }
 
     private fun temple(action: TempleAction) {
@@ -161,14 +166,24 @@ class MainActivity : BaseMirrorActivity<ActivityMainBinding>(), SensorEventListe
             "SCAN" -> if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) enroll()
                 else requestPermissions(arrayOf(Manifest.permission.CAMERA), 3)
             "CANCEL_SCAN" -> scan?.cancel()
-            "TAP", "NAV" -> { afterPermission = "TAP"; permit() }
+            "TAP", "NAV" -> permit("TAP")
+            "AMBIENT_CONFIRM", "AMBIENT_RETRY", "VOICE_ENROL", "SUPPLEMENT_REQUEST" ->
+                permit(result.action, result.cardId, result.actionId)
+            "APPROVE" -> if (approveStartsCapture(state, result.cardId, result.actionId))
+                permit(result.action, result.cardId, result.actionId)
+                else send(result.action, result.cardId, result.actionId)
+            "RECORD" -> if (hud.recording) send("RECORD") else permit("RECORD")
+            "WAKE" -> if (hud.localWakeEnabled) send("WAKE") else permit("WAKE")
             // Our own task, explicit component plus action: when Alipay finishes, 依米 is in front again without reopening.
-            "PAY" -> try { render(); startActivity(Intent("com.eg.android.AlipayGGlasses.Scan")
-                .setClassName("com.eg.android.AlipayGGlasses", "com.alipay.InnerScanApi.GlassesTransparentActivity")) }
+            "PAY" -> {
+                send("PAY_OPEN")
+                try { render(); startActivity(Intent("com.eg.android.AlipayGGlasses.Scan")
+                    .setClassName("com.eg.android.AlipayGGlasses", "com.alipay.InnerScanApi.GlassesTransparentActivity")) }
                 catch (_: ActivityNotFoundException) {
                     send("PAY_CLOSED")
                     screen = HudScreen.Notice("这副眼镜没装支付宝", monotonicMillis() + 3000)
                 }
+            }
             "AMBIENT_ON", "AMBIENT_OFF" -> send("AMBIENT", detail = if (result.action == "AMBIENT_ON") "on" else "off")
             "AVATAR_ON", "AVATAR_OFF" -> send("AVATAR", detail = if (result.action == "AVATAR_ON") "on" else "off")
             "MAP_AGREE", "MAP_DECLINE" -> {
@@ -185,7 +200,6 @@ class MainActivity : BaseMirrorActivity<ActivityMainBinding>(), SensorEventListe
             null -> Unit
             else -> send(result.action, result.cardId, result.actionId)
         }
-        CompanionService.paying = screen == HudScreen.Paying
         schedule(0)
     }
     private fun updateNavigationMap(visible: HudState = visibleHud(hud, monotonicMillis(), ServerClock.shared.nowMillis()),
@@ -209,17 +223,21 @@ class MainActivity : BaseMirrorActivity<ActivityMainBinding>(), SensorEventListe
                 enrollment.exchange(payload, DEFAULT_GATEWAY)
                 CompanionService.state.value = CompanionService.state.value.copy(avatar = null)
                 hud = hud.copy(paired = true); screen = HudScreen.Paired(monotonicMillis() + 2000)
-                afterPermission = "CONNECT"; permit()
+                permit("CONNECT")
             } catch (_: TimeoutCancellationException) { screen = HudScreen.ScanFailed("没认出配对码，请靠近 iPhone 重新扫描") }
             catch (cancelled: CancellationException) { throw cancelled }
             catch (error: Exception) { screen = HudScreen.ScanFailed(error.message?.lineSequence()?.first() ?: "配对失败，请重新扫描") }
             finally { if (scan == currentCoroutineContext()[Job]) { scan = null; scanRecognized = false }; schedule(0) }
         }
     }
-    private fun permit() {
+    private fun permit(action: String, cardId: String? = null, detail: String? = null) {
+        pendingAction = Triple(action, cardId, detail)
         val missing = arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
             .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
-        if (missing.isEmpty()) send(afterPermission) else requestPermissions(missing.toTypedArray(), 1)
+        if (missing.isEmpty()) {
+            pendingAction = null
+            send(action, cardId, detail)
+        } else requestPermissions(missing.toTypedArray(), 1)
     }
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, permissions, results)
@@ -228,7 +246,10 @@ class MainActivity : BaseMirrorActivity<ActivityMainBinding>(), SensorEventListe
             else screen = HudScreen.ScanFailed("允许相机后才能扫描配对码")
         }
         if (code == 1) {
-            if (results.isNotEmpty() && results.all { it == PackageManager.PERMISSION_GRANTED }) send(afterPermission)
+            val pending = pendingAction
+            pendingAction = null
+            if (pending != null && results.isNotEmpty() && results.all { it == PackageManager.PERMISSION_GRANTED })
+                send(pending.first, pending.second, pending.third)
             else screen = HudScreen.Notice("允许麦克风和相机后，再单击和我说话", monotonicMillis() + 3000)
         }
         schedule(0)
@@ -548,7 +569,7 @@ class MainActivity : BaseMirrorActivity<ActivityMainBinding>(), SensorEventListe
                 is HudScreen.Consent -> {
                     centered(if (current.navigation) "开启高德街道图？" else if (current.avatar) "开启数字人？" else "打开随身记录？", 20, 20, ink, 30, true)
                     val text = if (current.navigation) "高德地图 SDK 会处理位置与设备信息，用于显示街道底图。隐私政策：lbs.amap.com/pages/privacy/。同意后开启街道图；也可只看路线。"
-                        else if (current.avatar) "开启数字人可能产生费用，按当前服务计费。确认后等待画面，当前通话与前方镜头继续。"
+                        else if (current.avatar) avatarConsentText(hud.avatarQuote)
                         else "开启后，眼镜会自动记录声音与第一视角画面，并上传保存。摘下眼镜也会继续随身记录。你随时可以从菜单关闭。"
                     place(lens, label(text, 18, ink, lines = if (current.navigation) 6 else 3), 30, 62, 580, big(if (current.navigation) 180 else 94))
                     val consentY = if (current.navigation) 280 else 170
@@ -604,7 +625,7 @@ class MainActivity : BaseMirrorActivity<ActivityMainBinding>(), SensorEventListe
                     val layout = moveLayout!!
                     layout.turnIcon?.let { rect ->
                         place(lens, ImageView(this@MainActivity).apply {
-                            setImageResource(turns.getValue(hud.nav!!.getString("maneuver")))
+                            setImageResource(turns[hud.nav?.optString("maneuver")] ?: R.drawable.ic_turn_straight)
                         }, rect.x, rect.y, rect.width, rect.height)
                     }
                     layout.heartIcon?.let { rect ->

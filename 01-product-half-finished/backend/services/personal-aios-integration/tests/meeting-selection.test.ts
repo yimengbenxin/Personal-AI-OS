@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {setImmediate} from 'node:timers/promises';
@@ -74,7 +75,7 @@ test('meeting reads accept the platform execution identity and reject unknown co
   const f=await meetingFixture(t),runtime=new MeetingRuntime({storage:f.storage,scopes:f.authority,observations:f.observations,
     capturePolicies:new CameraCapturePolicies(f.storage,f.now),archive:{} as any,connected:async()=>[],ownerFile:async()=>{throw Error('unused');},
     authorize:async()=> 'owner',capture:async()=>{},vision:f.ports.vision,discuss:async()=>{},processed:async()=>{throw Error('unused');},cancel:async()=>{}});
-  runtime.attach(f.ports.invoke);t.after(async()=>{await runtime.session.close();await f.service.close();});
+  runtime.attach(f.ports.invoke);scope(t).defer(async()=>{await runtime.session.close();await f.service.close();});
   const context={...f.context,principal_id:'owner',profile:'default',child_id:'child',task_id:'task',tool_name:'read_deck',
     lineage:['child'],source_lineage:[{processed_event_id:'processed:request',raw_ref:'l5:request'}],hook_call:{id:'hook'},native_call:{id:'call'}};
   const call={method:'invoke',tool:'read_deck',args:{target_id:f.target.target_id,context}};
@@ -93,7 +94,7 @@ test('the real selection path fences workspace, target and capture publication w
   const runtime=new MeetingRuntime({storage:f.storage,scopes:f.authority,observations:f.observations,capturePolicies:policies,archive:{} as any,
     connected:async()=>devices,ownerFile:async(_source,input)=>({content:{attachments:[{kind:'presentation',grant_id:input.attachment_grant_id,path:fileURLToPath(input.target.file_url)}]}} as any),
     authorize:async()=> 'owner',capture:async()=>{},vision:f.ports.vision,discuss:async()=>{},processed:async()=>{throw Error('unused');},cancel:async()=>{}});
-  t.after(()=>runtime.session.close());
+  scope(t).defer(()=>runtime.session.close());
   const paused=Promise.withResolvers<void>(),release=Promise.withResolvers<void>(),current=f.authority.sessions.current.bind(f.authority.sessions);
   const a={...f.workspace,target:{...f.target,target_id:'deck:a',target_device_id:'mac:a'},origin_processed_event_id:'processed:a'},
     b={...f.workspace,target:{...f.target,target_id:'deck:b',target_device_id:'mac:b'},origin_processed_event_id:'processed:b'};

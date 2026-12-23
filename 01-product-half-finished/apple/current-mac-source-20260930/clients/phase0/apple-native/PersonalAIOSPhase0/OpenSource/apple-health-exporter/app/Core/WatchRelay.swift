@@ -18,7 +18,7 @@ struct WatchRelaySources {
     func state(revision: UInt64, scope: WatchBindingScope?, currentOwner: (String?, String?) -> Bool) -> WatchYimiState {
         let link: WatchYimiLink = scope == nil ? .watch_unregistered : serverReachable ? .ok : .server_unreachable
         let current = scope != nil && currentOwner(ownerIdentity, ownerPairingIdentity)
-        let item = current ? items.last(where: { $0.kind == .her && $0.callDuration == nil }) : nil
+        let item = current ? items.last(where: { $0.kind == .her && !$0.isCallEndMarker }) : nil
         let latest = item.map { item in
             let message = AssistantNotificationMessage.assistantReply(identifier: item.id, text: item.text,
                 privacy: item.privacy, locked: true, active: false)
@@ -39,13 +39,114 @@ struct WatchRelaySources {
         }
         let care = (current ? care : nil).map { WatchYimiCare(care_id: $0.id, text: $0.text) }
         let count = current ? payments.filter { $0.state.canDecide }.count : 0
-        return WatchYimiState(version: 1, kind: "yimi_state", rev: revision, link: link, scope: scope,
+        let state = WatchYimiState(version: 1, kind: "yimi_state", rev: revision, link: link, scope: scope,
             latest: latest, question: question, errands: errands, care: care,
             payment_pending: WatchYimiPaymentPending(count: count,
                 summary: count == 0 ? "" : "有\(count)笔付款等你确认。" + AssistantNotificationCenter.watchPaymentReadOnlyBody),
             ride: current && (ride != nil || rideMetrics != nil) ? WatchYimiRide(
                 hr_zone: ride?.hr_zone, text: ride?.text, max_hr_bpm: ride?.max_hr_bpm, metrics: rideMetrics, feedback_at: ride?.at) : nil,
             history_epoch: historyEpoch)
+        return Self.fitWithinWireLimit(state)
+    }
+
+    private static func truncateUTF8(_ text: String, maxBytes: Int) -> String {
+        AssistantCentralTextWire.truncateUTF8(text, maxBytes: maxBytes)
+    }
+
+    private static func fitsWireLimit(_ state: WatchYimiState) -> Bool {
+        (try? JSONEncoder().encode(state).count).map { $0 <= WatchYimiState.maximumEncodedBytes } ?? false
+    }
+
+    private static func fitWithinWireLimit(_ state: WatchYimiState) -> WatchYimiState {
+        if fitsWireLimit(state) { return state }
+        func rebuilt(
+            latest: WatchYimiLatest? = nil, keepLatest: Bool = true,
+            question: WatchYimiQuestion? = nil, keepQuestion: Bool = true,
+            errands: [WatchYimiErrand]? = nil,
+            care: WatchYimiCare? = nil, keepCare: Bool = true,
+            ride: WatchYimiRide? = nil, keepRide: Bool = true
+        ) -> WatchYimiState {
+            WatchYimiState(
+                version: state.version, kind: state.kind, rev: state.rev, link: state.link, scope: state.scope,
+                latest: keepLatest ? (latest ?? state.latest) : nil,
+                question: keepQuestion ? (question ?? state.question) : nil,
+                errands: errands ?? state.errands,
+                care: keepCare ? (care ?? state.care) : nil,
+                payment_pending: state.payment_pending,
+                ride: keepRide ? (ride ?? state.ride) : nil,
+                history_epoch: state.history_epoch
+            )
+        }
+        func trimLatest(_ item: WatchYimiLatest?, maxBytes: Int) -> WatchYimiLatest? {
+            item.map { WatchYimiLatest(card_id: $0.card_id, title: $0.title,
+                lines: [String(truncateUTF8($0.lines.joined(separator: "\n"), maxBytes: maxBytes).prefix(600))],
+                created_at: $0.created_at, kind: $0.kind) }
+        }
+        func trimCare(_ item: WatchYimiCare?, maxBytes: Int) -> WatchYimiCare? {
+            item.map { WatchYimiCare(care_id: $0.care_id, text: truncateUTF8($0.text, maxBytes: maxBytes)) }
+        }
+        func trimRide(_ item: WatchYimiRide?, maxBytes: Int?) -> WatchYimiRide? {
+            item.map { ride in
+                WatchYimiRide(hr_zone: ride.hr_zone,
+                    text: maxBytes.flatMap { limit in ride.text.map { truncateUTF8($0, maxBytes: limit) } },
+                    max_hr_bpm: ride.max_hr_bpm, metrics: ride.metrics, feedback_at: ride.feedback_at)
+            }
+        }
+        func trimQuestion(_ item: WatchYimiQuestion?, questionBytes: Int, labelBytes: Int, lineBytes: Int, maxLines: Int) -> WatchYimiQuestion? {
+            item.map {
+                WatchYimiQuestion(card_id: $0.card_id,
+                    question: $0.question.map { truncateUTF8($0, maxBytes: questionBytes) },
+                    options: $0.options.map { opt in
+                        WatchYimiOption(id: opt.id, label: truncateUTF8(opt.label, maxBytes: labelBytes),
+                            lines: Array(opt.lines.prefix(maxLines)).map { truncateUTF8($0, maxBytes: lineBytes) },
+                            recommended: opt.recommended)
+                    },
+                    expires_at: $0.expires_at)
+            }
+        }
+        func trimErrands(_ items: [WatchYimiErrand], maxCount: Int, titleBytes: Int) -> [WatchYimiErrand] {
+            Array(items.prefix(maxCount)).map {
+                WatchYimiErrand(job_id: $0.job_id, title: truncateUTF8($0.title, maxBytes: titleBytes),
+                    step: $0.step, max_steps: $0.max_steps, state: $0.state, started_at: $0.started_at)
+            }
+        }
+
+        let stage1 = rebuilt(
+            latest: trimLatest(state.latest, maxBytes: 900),
+            question: trimQuestion(state.question, questionBytes: 300, labelBytes: 120, lineBytes: 150, maxLines: 2),
+            errands: trimErrands(state.errands, maxCount: 5, titleBytes: 180),
+            care: trimCare(state.care, maxBytes: 600),
+            ride: trimRide(state.ride, maxBytes: 300)
+        )
+        if fitsWireLimit(stage1) { return stage1 }
+
+        let stage2 = rebuilt(
+            latest: trimLatest(state.latest, maxBytes: 240),
+            question: trimQuestion(state.question, questionBytes: 120, labelBytes: 60, lineBytes: 60, maxLines: 1),
+            errands: trimErrands(state.errands, maxCount: 2, titleBytes: 80),
+            care: trimCare(state.care, maxBytes: 180),
+            ride: trimRide(state.ride, maxBytes: 120)
+        )
+        if fitsWireLimit(stage2) { return stage2 }
+
+        var stage3 = rebuilt(
+            latest: trimLatest(state.latest, maxBytes: 90),
+            question: trimQuestion(state.question, questionBytes: 60, labelBytes: 36, lineBytes: 0, maxLines: 0),
+            errands: trimErrands(state.errands, maxCount: 1, titleBytes: 48),
+            care: trimCare(state.care, maxBytes: 90),
+            ride: trimRide(state.ride, maxBytes: nil)
+        )
+        if fitsWireLimit(stage3) { return stage3 }
+        for drop in [
+            { stage3 = rebuilt(keepLatest: false, question: stage3.question, errands: stage3.errands, care: stage3.care, ride: stage3.ride) },
+            { stage3 = rebuilt(keepLatest: false, question: stage3.question, errands: [], care: stage3.care, ride: stage3.ride) },
+            { stage3 = rebuilt(keepLatest: false, question: stage3.question, errands: [], keepCare: false, ride: stage3.ride) },
+            { stage3 = rebuilt(keepLatest: false, keepQuestion: false, errands: [], keepCare: false, ride: stage3.ride) }
+        ] {
+            drop()
+            if fitsWireLimit(stage3) { return stage3 }
+        }
+        return stage3
     }
 
     private static func timestamp(_ date: Date) -> String {
@@ -135,7 +236,6 @@ final class WatchRelay {
         do { data = try state.encodedStrict() }
         catch {
             projected = nil; lastState = nil
-            try publish(nil, nil)
             throw error
         }
         // Persist before publication so relaunch never rolls the Watch's monotonic revision back.

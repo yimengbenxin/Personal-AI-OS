@@ -58,3 +58,18 @@ test('background GPS skips a full intermediate step beyond the route proximity t
   near(advanced.progress.segment_fraction,0.5);
   near(advanced.progress.remaining_m,50);
 });
+
+test('coarse projection with allowStepAdvance=false pins step and suppresses arrival while computing progress',()=>{
+  const route=plan([step(0,0,0.001),step(1,0.001,0.002,300)]);
+  const pinned=projectNavigation(route,{lat:0,lng:0.0015},0,false);
+  assert.equal(pinned.progress.step_index,0);
+  assert.equal(pinned.progress.route_segment_index,0);
+  near(pinned.progress.segment_fraction,1);
+  near(pinned.progress.distance_to_maneuver_m,0);
+  near(pinned.progress.remaining_m,200);
+  assert.equal(pinned.arrived,false);
+  const atDest=projectNavigation(route,{lat:0,lng:0.002},1,false);
+  assert.equal(atDest.progress.step_index,1);
+  assert.equal(atDest.arrived,false);
+  near(atDest.progress.remaining_m,0);
+});

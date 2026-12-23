@@ -87,7 +87,7 @@ test('durably replayed off-route without a live route cannot block later ride co
 function navigationWithNotificationFailure() {
   const failure=new Error('connection closed after durable acknowledgement'),sent:Record<string,unknown>[]=[],spoken:string[]=[];
   let acknowledgements=0;
-  const movement=new Movement({position:async()=>({lat:31,lng:121}),
+  const movement=new Movement({phone_ack_timeout_ms:20,position:async()=>({lat:31,lng:121}),
     navigation:{search:async()=>[],plan:async(_from,destination,mode)=>({mode,destination,total_m:100,total_s:20,
       steps:[{index:0,maneuver:'straight',instruction:'继续前行',distance_m:100,duration_s:20,polyline:[{lat:31,lng:121}],maneuver_location:{lat:31,lng:121}}]})},
     send:async(_principal,_terminal,body,current)=>{if(current?.()!==false)sent.push({terminal:_terminal,...body});},say:async(_principal,text)=>{spoken.push(text);},
@@ -159,7 +159,7 @@ test('pending ride commands replace, expire, cancel, and fence replay at deliver
 
 test('glasses navigation shares the pending slot; latest destination wins and either stop cancels',async()=>{
   let now=0,connected=false;const sent:Record<string,unknown>[]=[];
-  const movement=new Movement({now:()=>now,pending_ttl_ms:100,position:async()=>{if(!connected)throw new ContractError('PHONE_NOT_CONNECTED',409);return {lat:0,lng:0};},
+  const movement=new Movement({now:()=>now,pending_ttl_ms:100,phone_ack_timeout_ms:20,position:async()=>{if(!connected)throw new ContractError('PHONE_NOT_CONNECTED',409);return {lat:0,lng:0};},
     navigation:{search:async name=>[{name,lat:1,lng:1}],plan:async(_origin,destination,mode)=>({mode,destination,total_m:100,total_s:60,
       steps:[{index:0,maneuver:'straight',instruction:'前行',distance_m:100,duration_s:60,polyline:[{lat:1,lng:1}],maneuver_location:{lat:1,lng:1}}]})},
     event:async()=>{},say:async()=>{},send:async(_principal,_terminal,body,current)=>{if(_terminal==='glasses')return false;if(!connected)throw new ContractError('PHONE_NOT_CONNECTED',409);if(!current||current())sent.push(body);}});
@@ -216,7 +216,7 @@ test('replayed navigation expires during slow planning before any route publicat
 test('navigation route versions precede HUD, reconnect replays current route and GPS timestamps survive forwarding',async()=>{
   const now=Date.parse('2026-10-18T12:00:00.000Z'),sent:{terminal:string;body:Record<string,unknown>}[]=[];
   const maneuver_location={lat:31.001,lng:121.001};
-  const movement=new Movement({now:()=>now,position:async()=>({lat:31,lng:121}),event:async()=>{},say:async()=>{},
+  const movement=new Movement({now:()=>now,phone_ack_timeout_ms:20,position:async()=>({lat:31,lng:121}),event:async()=>{},say:async()=>{},
     navigation:{search:async name=>[{name,...maneuver_location}],plan:async(_origin,destination,mode)=>({mode,destination,total_m:100,total_s:60,
       steps:[{index:0,maneuver:'right',instruction:'右转',distance_m:100,duration_s:60,polyline:[{lat:31,lng:121},maneuver_location],maneuver_location}]})},
     send:async(_principal,terminal,body,current)=>{if(!current||current())sent.push({terminal,body});}});
@@ -235,4 +235,114 @@ test('navigation route versions precede HUD, reconnect replays current route and
   await movement.stopNavigation('owner');const count=sent.length;await movement.glassesConnected('owner');assert.equal(sent.length,count+1);
   const idle=sent.at(-1)!;assert.equal(idle.terminal,'glasses');assert.equal(idle.body.operation,'move_hud');
   assert.equal(idle.body.kind,'walk_nav');assert.equal(idle.body.nav,undefined);assert.equal(idle.body.ride,undefined);
+});
+
+test('nav_state started confirms phone_status without calling ports.event; glasses HUD precedes ACK and timeout/cancel clean waiters',async()=>{
+  const now=Date.parse('2026-10-18T12:00:00.000Z'),at=new Date(now).toISOString();
+  const originFix={datum:'wgs84' as const,latitude:31,longitude:121,accuracy_m:45,observed_at:at};
+  const sent:{terminal:string;body:Record<string,unknown>}[]=[],events:Record<string,unknown>[]=[];
+  const ports={now:()=>now,phone_ack_timeout_ms:60_000,
+    position:async()=>({lat:31,lng:121,location:originFix,last_fix_age_ms:0,freshness_bound_ms:120_000}),
+    navigation:{search:async(name:string)=>[{name,lat:31.002,lng:121}],plan:async(_o:{lat:number;lng:number},destination:{name:string;lat:number;lng:number},mode:'walking'|'bicycling')=>({
+      mode,destination,total_m:200,total_s:100,steps:[
+        {index:0,maneuver:'straight' as const,instruction:'直行',distance_m:100,duration_s:50,polyline:[{lat:31,lng:121},{lat:31.001,lng:121}],maneuver_location:{lat:31.001,lng:121}},
+        {index:1,maneuver:'arrive' as const,instruction:'到达',distance_m:100,duration_s:50,polyline:[{lat:31.001,lng:121},{lat:31.002,lng:121}],maneuver_location:{lat:31.002,lng:121}}]})},
+    send:async(_p:string,terminal:'phone'|'glasses',body:Record<string,unknown>,current?:()=>boolean)=>{if(!current||current())sent.push({terminal,body});},
+    event:async(_p:string,_id:string,_at:string,body:Record<string,unknown>)=>{events.push(body);},say:async()=>{}};
+  for(const bad of [-1,1.5,NaN])assert.throws(()=>new Movement({...ports,phone_ack_timeout_ms:bad}),{code:'MOVEMENT_PHONE_ACK_TIMEOUT_INVALID'});
+  assert.doesNotThrow(()=>new Movement({...ports,phone_ack_timeout_ms:0}));
+
+  const movement=new Movement(ports);
+  const pending=movement.navigate('owner',{destination:'公司',mode:'walking'}) as Promise<Record<string,unknown>>;
+  await new Promise(setImmediate);
+  // Glasses nav_route and initial move_hud (with real 45m accuracy) must be sent BEFORE phone confirms start.
+  const glassesOps=sent.filter(s=>s.terminal==='glasses').map(s=>s.body.operation);
+  assert.deepEqual(glassesOps,['nav_route','move_hud']);
+  assert.equal((sent.findLast(s=>s.body.operation==='move_hud')!.body.position as {accuracy_m:number}).accuracy_m,45);
+  const nav_id=sent.find(s=>s.terminal==='phone'&&s.body.operation==='nav_route')!.body.nav_id as string;
+  let acked=0;
+  await movement.navState('owner',{operation:'nav_state',nav_id,revision:1,state:'started',at},async()=>{acked++;});
+  const started=await pending;
+  assert.equal(started.phone_status,'started');
+  assert.equal(acked,1);
+  assert.equal(events.length,0);
+  assert.equal(movement.status('owner').navigation?.nav_id,nav_id);
+
+  // Stop, cancelled, and arrived each cancel an active waiter immediately without timer leak.
+  for(const cancel of ['stop','cancelled','arrived'] as const){
+    const m=new Movement(ports);
+    const p=m.navigate('owner',{destination:'公司',mode:'walking'}) as Promise<Record<string,unknown>>;
+    await new Promise(setImmediate);
+    const id=m.status('owner').navigation!.nav_id;
+    let settled=false;void p.then(()=>{settled=true;});
+    if(cancel==='stop')await m.stopNavigation('owner');
+    else await m.navState('owner',{operation:'nav_state',nav_id:id,state:cancel,at});
+    await new Promise(setImmediate);
+    assert.equal(settled,true,`${cancel} must cancel nav_ack immediately`);
+    assert.equal((await p).phone_status,'requested');
+  }
+
+  // Timeout falls back cleanly to phone_status: 'requested'.
+  const shortWait=new Movement({...ports,phone_ack_timeout_ms:20});
+  const timedOut=await shortWait.navigate('owner',{destination:'公司',mode:'walking'}) as Record<string,unknown>;
+  assert.equal(timedOut.phone_status,'requested');
+});
+
+test('backend location enforces 3-tier accuracy: 20-100m projects without step-skip/arrival/off_route; >100m is ignored',async()=>{
+  let now=Date.parse('2026-10-18T12:00:00.000Z');
+  const sent:{terminal:string;body:any}[]=[],events:Record<string,unknown>[]=[];
+  const movement=new Movement({now:()=>now,phone_ack_timeout_ms:0,position:async()=>({lat:0,lng:0}),
+    navigation:{search:async name=>[{name,lat:0,lng:0.002}],plan:async(_o,destination,mode)=>({
+      mode,destination,total_m:200,total_s:100,steps:[
+        {index:0,maneuver:'straight',instruction:'继续',distance_m:100,duration_s:50,polyline:[{lat:0,lng:0},{lat:0,lng:0.001}],maneuver_location:{lat:0,lng:0.001}},
+        {index:1,maneuver:'arrive',instruction:'到达',distance_m:100,duration_s:50,polyline:[{lat:0,lng:0.001},{lat:0,lng:0.002}],maneuver_location:{lat:0,lng:0.002}}]})},
+    send:async(_p,terminal,body,current)=>{if(!current||current())sent.push({terminal,body});},
+    event:async(_p,_id,_at,body)=>{events.push(body);},say:async()=>{}});
+  await movement.navigate('owner',{destination:'终点',mode:'walking'});
+  const fix=(lat:number,lng:number,accuracy_m:number)=>({datum:'wgs84' as const,latitude:lat,longitude:lng,accuracy_m,observed_at:new Date(now).toISOString()});
+
+  // 45m coarse fix on step 1 and at destination pins step_index=0, never arrives, and forwards move_hud with real accuracy_m=45.
+  now+=1000;await movement.location('owner',fix(0,0.0015,45));
+  let hud=sent.findLast(s=>s.body.operation==='move_hud')!.body;
+  assert.equal(hud.position.accuracy_m,45);assert.equal(hud.nav.step_index,0);
+  now+=1000;await movement.location('owner',fix(0,0.002,45));
+  assert.ok(movement.status('owner').navigation,'coarse fix at destination must not trigger arrived');
+  assert.equal(events.length,0);
+
+  // Two precise off-route fixes followed by one 45m coarse fix reset off_fixes, preventing premature off_route on next precise fix.
+  for(let i=0;i<2;i++){now+=1000;await movement.location('owner',fix(0.001,0,5));}
+  now+=1000;await movement.location('owner',fix(0.001,0,45));
+  now+=1000;await movement.location('owner',fix(0.001,0,5));
+  assert.equal(events.length,0,'coarse fix resets consecutive off_fixes');
+
+  // >100m, negative, and NaN fixes are ignored completely without updating HUD or off_fixes.
+  const hudCount=sent.filter(s=>s.body.operation==='move_hud').length;
+  for(const bad of [150,-1,Number.NaN]){now+=1000;await movement.location('owner',fix(0,0.002,bad));}
+  assert.equal(sent.filter(s=>s.body.operation==='move_hud').length,hudCount);
+  assert.ok(movement.status('owner').navigation);
+  // Two more precise off-route fixes (total 3 since coarse reset) now trigger off_route cleanly.
+  now+=1000;await movement.location('owner',fix(0.001,0,5));
+  now+=1000;await movement.location('owner',fix(0.001,0,5));
+  assert.equal(events.at(-1)?.kind,'nav_off_route');
+  // S5-P1-2: off_fixes was reset to 0 on trigger; a single subsequent off-route fix does not retrigger immediately.
+  const eventCount=events.length;
+  now+=1000;await movement.location('owner',fix(0.001,0,5));
+  assert.equal(events.length,eventCount,'off_fixes resets to 0 on off_route trigger');
+});
+
+test('S4-P0-3: navState arrival and cancellation push move_hud without nav to clear glasses HUD',async()=>{
+  for(const endState of ['arrived','cancelled'] as const){
+    const sent:Record<string,unknown>[]=[];
+    const movement=new Movement({phone_ack_timeout_ms:20,position:async()=>({lat:31,lng:121}),
+      navigation:{search:async()=>[],plan:async(_from,destination,mode)=>({mode,destination,total_m:100,total_s:20,
+        steps:[{index:0,maneuver:'straight',instruction:'继续前行',distance_m:100,duration_s:20,polyline:[{lat:31,lng:121}],maneuver_location:{lat:31,lng:121}}]})},
+      send:async(_principal,terminal,body,current)=>{if(current?.()!==false)sent.push({terminal,...body});},say:async()=>{},event:async()=>{}});
+    await movement.navigate('owner',{destination:'公司',mode:'walking',lat:31.01,lng:121.01});
+    const nav=movement.status('owner').navigation!;
+    const before=sent.filter(s=>s.terminal==='glasses'&&s.operation==='move_hud').length;
+    await movement.navState('owner',{operation:'nav_state',nav_id:nav.nav_id,state:endState,at:'2026-10-18T00:00:00.000Z'});
+    const huds=sent.filter(s=>s.terminal==='glasses'&&s.operation==='move_hud');
+    assert.equal(huds.length,before+1);
+    assert.equal('nav' in huds.at(-1)!,false,`${endState} must clear nav from glasses move_hud`);
+  }
 });

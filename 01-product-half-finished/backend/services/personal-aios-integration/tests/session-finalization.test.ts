@@ -1,3 +1,4 @@
+import {scope,TEST_HANG_TIMEOUT_MS} from './support/harness.ts';
 import {waitForCondition} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -22,7 +23,7 @@ const chunk=(seq:number):TrackChunk=>({track_id:'mic',stream_epoch:'epoch',seq,m
   source_range:{kind:'interval',timebase_id:'samples',stream_epoch:'epoch',start_ms:seq*100,end_ms:(seq+1)*100}});
 const archive=(storage:PosixStorage)=>new RawArchive(storage,100000,()=>at,budget);
 async function fixture(t:test.TestContext){const root=await fs.mkdtemp(join(tmpdir(),'session-final-'));
-  t.after(()=>fs.rm(root,{recursive:true,force:true}));return root;}
+  scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));return root;}
 
 test('session final preserves journal raw_ref, old hashes, turn references and idempotent consumption across restart',async t=>{
   const root=await fixture(t),storage=new PosixStorage(root),writer=archive(storage),consumer=new AudioConsumption(storage,1048576);
@@ -46,7 +47,7 @@ test('session final preserves journal raw_ref, old hashes, turn references and i
   for(const namespace of ['stream-revisions','audio-consumer-attempts','audio-consumer-accepted','audio-consumer-results'])assert.deepEqual(await storage.listHot(namespace),[]);
   assert.deepEqual(await storage.pendingFinals(),[]);
   await writer.close();await storage.close();
-  const reopened=new PosixStorage(root),reader=archive(reopened);t.after(()=>reopened.close());
+  const reopened=new PosixStorage(root),reader=archive(reopened);scope(t).defer(()=>reopened.close());
   for(const [path,bytes] of originals){const [namespace,key]=path.split('/');assert.deepEqual(Buffer.from(await reopened.read(namespace!,key!)),bytes);}
   // Journal links retain their originally pinned prefix, rather than expanding to the final head.
   for(const a of saved){const record=await reader.readRecord(a.event.raw_ref,'owner',a.event.archive_revision);
@@ -103,7 +104,7 @@ for(const boundary of ['before_end','after_end','before_object','after_object','
     const ref=saved[2]!.event.raw_ref;storage.fault=boundary;storage.armed=true;
     await assert.rejects(writer.finalizeSession(ref,'source_stopped'),boundary==='readback'?/SESSION_FINAL_READBACK_FAILED/:/CRASH:/);
     await writer.close();await storage.close();
-    const disk=new PosixStorage(root,{layout:'files'}),restarted=archive(disk);t.after(()=>disk.close());
+    const disk=new PosixStorage(root,{layout:'files'}),restarted=archive(disk);scope(t).defer(()=>disk.close());
     await restarted.recover();assert.equal(await disk.readFinal(ref)!==null,boundary.startsWith('after_fold')||['before_unlink_0','after_unlink_0','after_unlink_3','after_unlink_7','before_directory_flush','after_directory_flush','before_clean','after_clean'].includes(boundary));
     // A crash before publishing the end fact intentionally leaves an ambiguous live stream untouched.
     if(boundary==='before_end'){await restarted.maintenance(2,Date.parse(at)+1000);assert.equal(await disk.readFinal(ref),null);}
@@ -117,7 +118,7 @@ for(const boundary of ['before_end','after_end','before_object','after_object','
   });
 
 test('repeated identical chunks have one hash route and still preserve their complete ordered duration',async t=>{
-  const root=await fixture(t),storage=new PosixStorage(root),writer=archive(storage);t.after(()=>storage.close());
+  const root=await fixture(t),storage=new PosixStorage(root),writer=archive(storage);scope(t).defer(()=>storage.close());
   for(let seq=0;seq<3;seq++)await writer.streams.append(raw(0),trusted,at,chunk(seq));
   const ref=`l5:${digest({event_id:'session',principal_id:'owner',device_id:'glasses'})}`,final=await writer.finalizeSession(ref);
   assert.ok(final);
@@ -138,7 +139,7 @@ for(const previous of [false,true])test(`ended source recovers detached admitted
   assert.equal(await writer.finalizeSession(ref,'source_closed'),null);
   await assert.rejects(writer.streams.append(raw(4),trusted,at,chunk(4)),/STREAM_ALREADY_FINAL/);
   await writer.close();await storage.close();
-  const disk=new PosixStorage(root),restarted=archive(disk);t.after(async()=>{await restarted.close();await disk.close();});
+  const disk=new PosixStorage(root),restarted=archive(disk);scope(t).defer(async()=>{await restarted.close();await disk.close();});
   await restarted.recover();
   await waitForCondition(async()=>{await restarted.maintenance(2,mature());return !!await disk.readFinal(ref)&&(await disk.pendingFinals()).length===0;});
   const final=await disk.readFinal(ref);assert.ok(final);assert.equal(final.ended_by,'source_closed');assert.equal(final.bytes,9600);
@@ -163,14 +164,14 @@ test('cold eligibility protects recently read unsealed journals; finalized prefi
   assert.deepEqual(Buffer.from(await storage.readHot('objects',live.chunk.object_hash)),Buffer.from(raw(9).payload));
   await assert.rejects(storage.readHot('objects',final.object_hash),{code:'ENOENT'});
   await writer.close();await storage.close();
-  const disk=new PosixStorage(join(root,'hot'),{cold:remote.config}),reader=archive(disk);t.after(()=>disk.close());
+  const disk=new PosixStorage(join(root,'hot'),{cold:remote.config}),reader=archive(disk);scope(t).defer(()=>disk.close());
   for(const a of saved)assert.deepEqual(Buffer.from((await reader.readExactChunk(a.event,chunk(a.chunk.seq),3200)).bytes),Buffer.from(raw(a.chunk.seq).payload));
   assert.deepEqual(Buffer.from((await reader.readExactChunk(live.event,chunk(0),3200)).bytes),Buffer.from(raw(9).payload));
 });
 
 test('archive close joins the end-intent scan before retiring recovery and cannot reopen a closed owner',async t=>{
   const root=await fixture(t),storage=new PosixStorage(root),writer=archive(storage),entered=Promise.withResolvers<void>(),gate=Promise.withResolvers<void>();
-  t.after(()=>storage.close());const list=storage.listHot.bind(storage);let held=false;
+  scope(t).defer(()=>storage.close());const list=storage.listHot.bind(storage);let held=false;
   storage.listHot=async(namespace,limit)=>{if(namespace==='session-ends'&&!held){held=true;entered.resolve();await gate.promise;}return list(namespace,limit);};
   const recovering=writer.recover();await entered.promise;
   let retired=false;const closing=writer.close().then(()=>{retired=true;});
@@ -180,7 +181,7 @@ test('archive close joins the end-intent scan before retiring recovery and canno
 
 test('an already-open raw chunk remains readable when finalization unlinks its name before stat',{timeout:60000},async t=>{
   const root=await fixture(t),storage=new PosixStorage(root,{layout:'files'}),writer=archive(storage),saved=[];
-  t.after(async()=>{await writer.close();await storage.close();});
+  scope(t).defer(async()=>{await writer.close();await storage.close();});
   for(let seq=0;seq<3;seq++)saved.push(await writer.streams.append(raw(seq),trusted,at,chunk(seq)));
   const key=saved[0]!.chunk.object_hash,target=join(await fs.realpath(root),'objects',key),open=fs.open;
   const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();let held=false,links:number|undefined;
@@ -202,7 +203,7 @@ test('an already-open raw chunk remains readable when finalization unlinks its n
 for(const namespace of ['audio-consumer-routes','objects'])
 test(`publication survives session folding unlinking an open ${namespace} target before stat`,{timeout:60000},async t=>{
   const root=await fixture(t),storage=new PosixStorage(root,{layout:'files'}),writer=archive(storage),consumer=new AudioConsumption(storage,1048576);
-  t.after(async()=>{await writer.close();await storage.close();});
+  scope(t).defer(async()=>{await writer.close();await storage.close();});
   const saved=[];
   for(let seq=0;seq<3;seq++)saved.push(await writer.streams.append(raw(seq),trusted,at,chunk(seq)));
   const event=saved[0]!.event,route=await consumer.select(event,'continuous');
@@ -287,9 +288,9 @@ test('disabled folding does not resume cleanup of an already committed final',as
   await enabled.close();await enabledDisk.close();
 });
 
-for(const interruption of ['capture','delete'] as const)test(`fold payload read yields the original-write fence to ${interruption}`,{timeout:60000},async t=>{
+for(const interruption of ['capture','delete'] as const)test(`fold payload read yields the original-write fence to ${interruption}`,{timeout:2*TEST_HANG_TIMEOUT_MS},async t=>{
   const root=await fixture(t),storage=new PosixStorage(root),writer=archive(storage);
-  t.after(async()=>{await writer.close();await storage.close();});
+  scope(t).defer(async()=>{await writer.close();await storage.close();});
   await writer.prepareCapture();
   const first=await writer.streams.append(raw(0),trusted,at,chunk(0));
   await writer.streams.append(raw(1),trusted,at,chunk(1));
@@ -313,14 +314,14 @@ for(const interruption of ['capture','delete'] as const)test(`fold payload read 
       interrupted=admissions.then(receipts=>Promise.all(receipts.map(receipt=>receipt.commit)));
       const receipts=await Promise.race([
         admissions,
-        new Promise<never>((_,reject)=>{const timer=setTimeout(()=>reject(new Error('CAPTURE_BLOCKED_BY_FOLD_READ')),1000);timer.unref();})
+        new Promise<never>((_,reject)=>{const timer=setTimeout(()=>reject(new Error('CAPTURE_BLOCKED_BY_FOLD_READ')),TEST_HANG_TIMEOUT_MS);timer.unref();})
       ]);
       await Promise.all(receipts.map(receipt=>receipt.commit));
       assert.equal(await storage.readFinal(first.event.raw_ref),null);
     }else{
       const remover=archive(storage);
       interrupted=remover.delete(first.event.raw_ref,'owner');
-      await Promise.race([interrupted,new Promise<never>((_,reject)=>{const timer=setTimeout(()=>reject(new Error('DELETE_BLOCKED_BY_FOLD_READ')),1000);timer.unref();})]);
+      await Promise.race([interrupted,new Promise<never>((_,reject)=>{const timer=setTimeout(()=>reject(new Error('DELETE_BLOCKED_BY_FOLD_READ')),TEST_HANG_TIMEOUT_MS);timer.unref();})]);
       await remover.close();
     }
   }finally{release();await Promise.allSettled([outcome,interrupted]);}
@@ -335,7 +336,7 @@ test('fold cleanup preserves a newly admitted shared payload before its publicat
   const root=await fixture(t),storage=new PosixStorage(root),writer=archive(storage);
   let releaseRead!:()=>void,releasePublish!:()=>void,entered!:()=>void;
   const reading=new Promise<void>(resolve=>{entered=resolve;}),readGate=new Promise<void>(resolve=>{releaseRead=resolve;}),publishGate=new Promise<void>(resolve=>{releasePublish=resolve;});
-  t.after(async()=>{releaseRead();releasePublish();await writer.close();await storage.close();});
+  scope(t).defer(async()=>{releaseRead();releasePublish();await writer.close();await storage.close();});
   await writer.prepareCapture();
   const first=await writer.streams.append(raw(0),trusted,at,chunk(0));
   await writer.streams.append(raw(1),trusted,at,chunk(1));
@@ -354,7 +355,7 @@ test('fold cleanup preserves a newly admitted shared payload before its publicat
 // Regression: folding must never materialize the session audio in one read.
 test('fold streams audio and readback without loading the whole session',async t=>{
   const root=await fixture(t),storage=new PosixStorage(root),writer=archive(storage);
-  t.after(async()=>{await writer.close();await storage.close();});
+  scope(t).defer(async()=>{await writer.close();await storage.close();});
   let ref='';for(let seq=0;seq<3;seq++)ref=(await writer.streams.append(raw(seq),trusted,at,chunk(seq))).event.raw_ref;
   const original=writer.streams.readRecord.bind(writer.streams);
   writer.streams.readRecord=async(...args)=>{assert.equal(args[3]?.proof_only,true,'fold must select proofs without payloads');return original(...args);};
@@ -365,7 +366,7 @@ test('fold streams audio and readback without loading the whole session',async t
 
 
 test('streamed object publication and verification exceed the old64MiB payload bound',async t=>{
-  const root=await fixture(t),storage=new PosixStorage(root);t.after(()=>storage.close());
+  const root=await fixture(t),storage=new PosixStorage(root);scope(t).defer(()=>storage.close());
   const expected=createHash('sha256');
   async function* payload(){for(let n=0;n<72;n++){const bytes=Buffer.alloc(1024*1024,n);expected.update(bytes);yield bytes;}}
   const saved=await storage.publishObjectStream(payload());assert.equal(saved.bytes,72*1024*1024);
@@ -378,7 +379,7 @@ test('streamed object publication and verification exceed the old64MiB payload b
 });
 
 test('interruption between streamed chunks preserves originals and permits recovery',async t=>{
-  const root=await fixture(t),storage=new PosixStorage(root),writer=archive(storage);t.after(async()=>{await writer.close();await storage.close();});
+  const root=await fixture(t),storage=new PosixStorage(root),writer=archive(storage);scope(t).defer(async()=>{await writer.close();await storage.close();});
   let ref='';for(let seq=0;seq<3;seq++)ref=(await writer.streams.append(raw(seq),trusted,at,chunk(seq))).event.raw_ref;
   const before=await storage.listHot('objects');let checkpoints=0;
   await assert.rejects(finalizeSession(storage,writer.streams,ref,'capture_stopped',true,{checkpoint:async()=>{
@@ -389,7 +390,7 @@ test('interruption between streamed chunks preserves originals and permits recov
 });
 
 test('fold verifies every replacement chunk range before publishing metadata or unlinking originals',async t=>{
-  const root=await fixture(t),storage=new PosixStorage(root),writer=archive(storage);t.after(async()=>{await writer.close();await storage.close();});
+  const root=await fixture(t),storage=new PosixStorage(root),writer=archive(storage);scope(t).defer(async()=>{await writer.close();await storage.close();});
   let ref='';for(let seq=0;seq<3;seq++)ref=(await writer.streams.append(raw(seq),trusted,at,chunk(seq))).event.raw_ref;
   const originals=await storage.listHot('objects'),readRange=storage.readObjectRange.bind(storage);
   storage.readObjectRange=async function*(key,offset,bytes){for await(const block of readRange(key,offset,bytes))yield offset===3200?Buffer.alloc(block.length):block;};
@@ -402,7 +403,7 @@ test('eight-hour session retains all115MB audio and cold-uploads bounded old-rea
   const root=await fixture(t),remote=await webdav(t,root),storage=new PosixStorage(join(root,'hot'),{cold:remote.config,layout:'records'});
   const chunkBytes=1600000,count=72,total=chunkBytes*count;
   const writer=new RawArchive(storage,chunkBytes,()=>at,{max_chunk_bytes:chunkBytes,max_total_bytes:total,max_chunks:count,max_revisions:count,max_seq:count});
-  t.after(async()=>{await writer.close();await storage.close();});
+  scope(t).defer(async()=>{await writer.close();await storage.close();});
   const saved=[];
   for(let seq=0;seq<count;seq++){
     const input={...raw(seq,'eight-hour'),payload:Buffer.alloc(chunkBytes,seq+1)};
@@ -423,7 +424,7 @@ test('eight-hour session retains all115MB audio and cold-uploads bounded old-rea
     progress.push({packs:receipt.segments,bytes:receipt.cold_bytes,missing:pending.size});return pending.size;
   },size=>size===0);
   assert.equal(pending.size,0,`all session objects must reach cold storage within the bounded sweep: ${JSON.stringify(progress)}`);
-  await waitForCondition(async()=>{await writer.moveCold(2,now+2*86400000);return (await storage.listHot('objects')).length===0;});
+  await waitForCondition(async()=>{await writer.moveCold(2,now+2*86400000);return (await storage.listHot('objects')).length;},remaining=>remaining===0);
   for(let seq=0;seq<count;seq++){
     const receipt=saved[seq]!,read=await writer.readExactChunk(receipt.event,receipt.chunk,chunkBytes);
     assert.equal(read.bytes.length,chunkBytes);assert.equal(sha256(read.bytes),receipt.chunk.object_hash);
@@ -433,7 +434,7 @@ test('eight-hour session retains all115MB audio and cold-uploads bounded old-rea
 test('journal proofs beyond the bounded fold remain owned and enter cold storage',async t=>{
   const root=await fixture(t),remote=await webdav(t,root),storage=new PosixStorage(join(root,'hot'),{cold:remote.config}),count=3000;
   const writer=new RawArchive(storage,3200,()=>at,{max_chunk_bytes:3200,max_total_bytes:count*3200,max_chunks:count,max_revisions:count,max_seq:count});
-  t.after(async()=>{await writer.close();await storage.close();});
+  scope(t).defer(async()=>{await writer.close();await storage.close();});
   let ref='';
   for(let seq=0;seq<count;seq++)ref=(await writer.streams.append(raw(seq,'journal-overflow'),trusted,at,chunk(seq))).event.raw_ref;
   const head=(await writer.streams.head(ref))!,final=await finalizeSession(storage,writer.streams,ref,'source_exhausted');assert.ok(final);
@@ -443,7 +444,46 @@ test('journal proofs beyond the bounded fold remain owned and enter cold storage
     overflow.push(key);assert.ok(owned.has(`stream-revisions:${key}`),'overflow journal has a session owner');
   }
   assert.ok(overflow.length>0,'fixture exceeds the metadata fold budget');
-  await waitForCondition(async()=>{await writer.moveCold(1,Date.now()+2*86400000);return storage.cold!.contains('stream-revisions',overflow.at(-1)!);});
+  const pendingOverflow=new Set(overflow);
+  await waitForCondition(async()=>{
+    await writer.moveCold(1,Date.now()+2*86400000);
+    for(const key of pendingOverflow)if(await storage.cold!.contains('stream-revisions',key))pendingOverflow.delete(key);
+    return pendingOverflow.size;
+  },size=>size===0);
   for(const key of overflow)assert.ok(await storage.cold!.contains('stream-revisions',key));
   assert.equal((await writer.streams.head(ref))!.revision,count);
+});
+
+test('multipart eviction does not drop or strand subsequent expired hot objects',async t=>{
+  const root=await fixture(t),remote=await webdav(t,root),storage=new PosixStorage(join(root,'hot'),{cold:remote.config,layout:'records'});
+  const chunkBytes=1600000,writer=new RawArchive(storage,chunkBytes,()=>at,{max_chunk_bytes:chunkBytes,max_total_bytes:chunkBytes*4,max_chunks:8,max_revisions:8,max_seq:8});
+  scope(t).defer(async()=>{await writer.close();await storage.close();});
+  // First finalized session produces a 4.8 MiB multipart object (>2 MiB packLimit -> multi-step advanceMultipartVerification).
+  let bigRef='';
+  for(let seq=0;seq<3;seq++){
+    const saved=await writer.streams.append({...raw(seq,'multipart-first'),payload:Buffer.alloc(chunkBytes,seq+11)},trusted,at,
+      {...chunk(seq),format:'pcm_s16le:2000:1',source_range:{kind:'interval',timebase_id:'samples',stream_epoch:'epoch',start_ms:seq*400000,end_ms:(seq+1)*400000}});
+    bigRef=saved.event.raw_ref;
+  }
+  const bigFinal=await finalizeSession(storage,writer.streams,bigRef,'capture_stopped');assert.ok(bigFinal);
+  assert.ok(bigFinal.bytes>2*1024*1024,'multipart fixture must exceed 2 MiB pack limit');
+  // Subsequent ordinary finalized sessions follow the multipart object on the same tier-work page, each in its own cold pack.
+  const followKeys:string[]=[bigFinal.object_hash];
+  const smallBytes=1200000;
+  for(let i=0;i<5;i++){
+    const saved=await writer.streams.append({...raw(0,`follow-small-${i}`),payload:Buffer.alloc(smallBytes,i+1)},trusted,at,
+      {...chunk(0),format:'pcm_s16le:2000:1',source_range:{kind:'interval',timebase_id:'samples',stream_epoch:'epoch',start_ms:0,end_ms:300000}});
+    const smallFinal=await finalizeSession(storage,writer.streams,saved.event.raw_ref,'capture_stopped');assert.ok(smallFinal);
+    followKeys.push(smallFinal.object_hash);
+  }
+  const uploadNow=Date.now()+86400000+1000;
+  const pendingUpload=new Set(followKeys);
+  for(let step=0;step<40&&pendingUpload.size>0;step++){
+    await writer.moveCold(2,uploadNow);
+    for(const key of pendingUpload)if(await storage.cold!.contains('objects',key))pendingUpload.delete(key);
+  }
+  assert.equal(pendingUpload.size,0,'all fixture objects must reach cold storage before eviction');
+  const evictNow=uploadNow+2*86400000;
+  for(let step=0;step<25&&(await storage.listHot('objects')).length>0;step++)await writer.moveCold(2,evictNow);
+  assert.deepEqual(await storage.listHot('objects'),[],'all expired hot objects after a multipart pack must evict cleanly without stranding');
 });

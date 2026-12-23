@@ -24,6 +24,7 @@ final class WatchTalkClient: ObservableObject {
     private let transport: HTTPTransport
     private var task: Task<Void, Never>?
     private var foreground = true
+    private var dimmed = false
     private var generation = UUID()
     private var scope: WatchBindingScope?
     private var polling = false
@@ -39,7 +40,7 @@ final class WatchTalkClient: ObservableObject {
     }
 
     func startByUser() {
-        guard foreground, state.phase != .listening, state.phase != .thinking else { return }
+        guard foreground, !dimmed, state.phase != .listening, state.phase != .thinking else { return }
         guard let value = credential() else { state.recordingFailed(WatchTalkFailure.credential_missing.message, screen: .registration); refreshCredential(); return }
         task?.cancel()
         generation = UUID()
@@ -49,7 +50,7 @@ final class WatchTalkClient: ObservableObject {
         task = Task { [weak self] in
             guard let self else { return }
             let permitted = await recorder.requestPermission()
-            guard generation == run, foreground, state.phase == .listening, !Task.isCancelled else { return }
+            guard generation == run, foreground, !dimmed, state.phase == .listening, !Task.isCancelled else { return }
             guard credential()?.scope == scope else {
                 state.recordingFailed(WatchTalkFailure.credential_missing.message, screen: .registration)
                 refreshCredential(); return
@@ -68,8 +69,9 @@ final class WatchTalkClient: ObservableObject {
         recorder.finish(wristDown: wristDown)
         if state.phase == .listening { state.reset() }
     }
-    func setForeground(_ active: Bool) {
+    func setForeground(_ active: Bool, dimmed: Bool = false) {
         foreground = active
+        self.dimmed = dimmed
         if !active {
             finish(wristDown: true)
             if polling {
@@ -78,10 +80,15 @@ final class WatchTalkClient: ObservableObject {
                 polling = false
                 state.pausePoll()
             }
-        } else { pollIfNeeded() }
+        } else if dimmed {
+            finish(wristDown: true)
+            pollIfNeeded()
+        } else {
+            pollIfNeeded()
+        }
     }
     func retryByUser() {
-        guard foreground, let request = state.retryByUser() else { return }
+        guard foreground, !dimmed, let request = state.retryByUser() else { return }
         perform(request)
     }
     func cancel() { reset() }
@@ -100,6 +107,10 @@ final class WatchTalkClient: ObservableObject {
         guard state.phase == .listening, let scope else { return }
         switch result {
         case .success(let (bytes, duration)):
+            guard !bytes.isEmpty, bytes.count <= 1_000_000, (1...30_000).contains(duration) else {
+                state.recordingFailed(WatchTalkFailure.audio_invalid.message, screen: .microphone)
+                return
+            }
             let audio = WatchUtterance(id: UUID(), bytes: bytes, durationMilliseconds: duration, scope: scope)
             if let request = state.recorded(audio) { perform(request) }
         case .failure: state.recordingFailed("录音没能保存，请再点一次说话。")
@@ -141,6 +152,10 @@ final class WatchTalkClient: ObservableObject {
                     if reason.needsCredential { refreshCredential() }
                 case .unrecognized: state.transportFailed(screen: .server)
                 }
+            } catch WatchTalkHTTP.WireError.invalidAudio {
+                guard generation == run, self.scope == scope, !Task.isCancelled else { return }
+                polling = false
+                state.recordingFailed(WatchTalkFailure.audio_invalid.message, screen: .microphone)
             } catch {
                 guard generation == run, self.scope == scope, !Task.isCancelled else { return }
                 polling = false

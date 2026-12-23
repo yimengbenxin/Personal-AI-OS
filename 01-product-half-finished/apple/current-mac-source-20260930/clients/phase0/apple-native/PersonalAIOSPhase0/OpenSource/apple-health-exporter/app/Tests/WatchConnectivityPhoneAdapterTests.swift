@@ -1237,4 +1237,39 @@ final class WatchConnectivityPhoneAdapterTests: XCTestCase {
         XCTAssertEqual(stop.sequence, 2)
         XCTAssertEqual(stop.action, .stop)
     }
+
+    func testApplicationContextDeliversBothInstallationIdentityAndCyclingMetricWithoutOverwriting() async throws {
+        let sender = TestPhoneControlSender()
+        sender.isReachable = false
+        let metrics = MetricRecorder()
+        let observation = try WatchInstallationIdentityObservation(
+            version: 1,
+            kind: WatchInstallationIdentityObservation.currentKind,
+            localClientInstanceID: sender.installationIdentity,
+            localClientSource: "existing_watch_install_identity"
+        ).encodedStrict()
+        let metricData = try makeMetric(sequence: 7).encodedStrict()
+        let combined: [String: Any] = [
+            "payload": observation,
+            WatchCyclingMetricEnvelope.contextKey: metricData
+        ]
+        sender.receivedApplicationContext = combined
+        let adapter = WatchConnectivityPhoneAdapter(sender: sender, metricHandler: { await metrics.append($0) })
+        adapter.receiveApplicationContext(combined)
+        await adapter.waitForPendingDeliveries()
+        let received = await metrics.sequences
+        XCTAssertEqual(received, [7])
+#if os(iOS)
+        let reply = await adapter.requestInstallationIdentity(nonce: "11111111-1111-4111-8111-111111111111")
+        XCTAssertEqual(reply?.localClientInstanceID, sender.installationIdentity)
+
+        // Unknown external keys still fail closed.
+        let senderBad = TestPhoneControlSender()
+        senderBad.isReachable = false
+        senderBad.receivedApplicationContext = ["payload": observation, "unknown_key": Data([1])]
+        let adapterBad = WatchConnectivityPhoneAdapter(sender: senderBad)
+        let rejected = await adapterBad.requestInstallationIdentity(nonce: "22222222-2222-4222-8222-222222222222")
+        XCTAssertNil(rejected)
+#endif
+    }
 }

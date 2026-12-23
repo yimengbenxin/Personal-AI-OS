@@ -6,8 +6,18 @@ import XCTest
 @MainActor final class DesktopComposerDropTests: XCTestCase {
     private func fixture() throws -> (URL, FakeDesktopControl, DesktopComposer) {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let trashRoot = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock {
+            if FileManager.default.fileExists(atPath: trashRoot.path) {
+                try? FileManager.default.trashItem(at: trashRoot, resultingItemURL: nil)
+            }
+        }
         let control = FakeDesktopControl()
-        return (root, control, DesktopComposer(desktop: control, attachments: root))
+        let composer = DesktopComposer(desktop: control, attachments: root) { url in
+            try FileManager.default.createDirectory(at: trashRoot, withIntermediateDirectories: true)
+            try FileManager.default.moveItem(at: url, to: trashRoot.appendingPathComponent(UUID().uuidString + "-" + url.lastPathComponent))
+        }
+        return (root, control, composer)
     }
     func testLateImageAfterClearCreatesNoFileGrantOrDraft() async throws {
         let (root, control, composer) = try fixture()
@@ -81,13 +91,14 @@ import XCTest
         await fulfillment(of: [second.requested], timeout: 2)
         let original = Set(composer.files.map(\.id))
         XCTAssertEqual(original.count, 1)
-        composer.clear(); second.finish(Data([2]))
+        let clearTask = composer.clear(); second.finish(Data([2]))
+        await clearTask?.value
         for task in tasks { await task.value }
         XCTAssertTrue(composer.files.isEmpty)
         let grants = await control.grants()
-        XCTAssertEqual(Set(grants.map(\.id)), original, "late second provider must not create a new authorization")
+        XCTAssertTrue(grants.isEmpty, "clear() revokes already-granted unsent attachments while cancelling late providers")
         let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil)?.allObjects as? [URL] ?? []
-        XCTAssertEqual(files.filter { $0.pathExtension == "png" }.count, 1)
+        XCTAssertTrue(files.filter { $0.pathExtension == "png" }.isEmpty)
         XCTAssertNil(composer.error)
     }
     func testCurrentDropCompletesAndKeepsExistingDraft() async throws {

@@ -86,7 +86,7 @@ async def test_package_exposes_receipt_schemas_and_handles_all_error_classes(mon
     assert {tool.name for tool in tools} == set(POLICIES)
     for tool in tools:
         assert 'effect' not in tool.input_schema['properties']
-        assert 'owner_requested' in tool.input_schema['properties']
+        assert 'owner_requested' not in tool.input_schema['properties']
         assert tool.input_schema['additionalProperties'] is False
         assert tool.output_schema['$id'] == 'urn:yimi:capability:receipt:1'
     result = await server.call_tool('exec', {**CASES[0]['args'], 'owner_requested': True})

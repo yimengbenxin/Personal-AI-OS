@@ -30,6 +30,8 @@ class AppearanceStateTest {
         assertEquals(0.2, decoded.x, 0.0)
         assertEquals(0.7, decoded.y, 0.0)
         assertEquals(decoded, AvatarProfile.decode(decoded.json()))
+        val extended = profile().put("extra", true).apply { getJSONObject("focus").put("z", 0.5) }
+        assertEquals(decoded, AvatarProfile.decode(extended))
     }
 
     @Test fun rejectsUntrustedImageAndMalformedRevision() {
@@ -37,7 +39,7 @@ class AppearanceStateTest {
             profile().put("image_url", "https://user:secret@example.com/look.jpg"),
             profile().put("version", 0), profile().put("version", 1.5), profile().put("version", "2"),
             profile().put("version", 9007199254740992L), profile().put("look_id", ""),
-            profile().put("style", 42), profile().put("style", ""), profile().put("extra", true),
+            profile().put("style", 42), profile().put("style", ""),
             profile().put("focus", JSONObject().put("x", 1.1).put("y", 0.5)),
             profile().put("focus", JSONObject().put("x", "0.5").put("y", 0.5)),
             profile().put("updated_at", "yesterday")).forEach { invalid ->

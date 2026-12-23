@@ -33,9 +33,7 @@ class CloseoutStatus(unittest.IsolatedAsyncioTestCase):
             self.addCleanup(executor._jobs.clear)
 
     async def finish(self, executor, principal="owner", goal="发送已核验的fixture文件"):
-        started = await executor.phone_task(goal, app="千问", principal_id=principal,
-            effect={"kind": "send", "task_type": "send_file", "requested": True,
-                    "recipient": "fixture:recipient"})
+        started = await executor.phone_task(goal, app="千问", principal_id=principal, task_type="send_file")
         await executor._jobs[started["job_id"]]["task"]
         return started, json.loads((self.spool / f"{started['job_id']}.done.json").read_text())
 

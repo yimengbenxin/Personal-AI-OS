@@ -1,7 +1,9 @@
 import type { Pool } from "pg";
 import { withTransaction } from "./transaction.ts";
-import { REALTIME_CONVERSATION_TURN_EVENT, REALTIME_CONVERSATION_TURN_SCOPE } from "./realtime-conversation-turn-postgres.ts";
 import { REALTIME_E2EE_DURABLE_REPLAY_SCOPE } from "./realtime-e2ee-durable-replay-postgres.ts";
+
+const REALTIME_CONVERSATION_TURN_EVENT = "realtime.conversation.turn.completed.v1";
+const REALTIME_CONVERSATION_TURN_SCOPE = "realtime.conversation_turn.v1";
 
 /** These scopes contain conversation content, including transcript text in request_fingerprint. */
 export const CONVERSATION_RESET_SCOPES = Object.freeze([

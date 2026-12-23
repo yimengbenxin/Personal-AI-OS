@@ -106,6 +106,9 @@ export interface RealtimeAuthorityRepository {
     operation: string,
     work: (transaction: RealtimeAuthorityTransaction) => Promise<T>,
   ): Promise<T>;
+  readCurrentBindingReadOnly?(
+    lookup: CurrentBindingLookup,
+  ): Promise<RealtimeCurrentBindingProjection | undefined>;
 }
 
 /** T02/repository-issued identity refs and provider aliases. */

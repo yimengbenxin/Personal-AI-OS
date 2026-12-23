@@ -1,3 +1,4 @@
+import {scope, TEST_HANG_TIMEOUT_MS} from './support/harness.ts';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {promises as fs} from 'node:fs';
@@ -18,9 +19,9 @@ const trusted:TrustedContext={principal_id:'owner',device_id:'phone',device_type
 function file(payload:Uint8Array,event_id:string):RawEvent{return {schema_version:'paios.event.v1',event_id,device_id:'phone',device_type:'phone',
   captured_at:new Date().toISOString(),source:{channel:'upload'},media_type:'file',mime:'application/octet-stream',representation:'uploaded_original',payload};}
 
-test('local cold lifecycle copies, retains 48h and restores exact bytes',{timeout:60000},async t=>{
-  const root=await fs.mkdtemp(join(tmpdir(),'l5-lifecycle-')),dav=await webdav(t,root),stores:PosixStorage[]=[],archives:RawArchive[]=[];
-  t.after(async()=>{for(const archive of archives)await archive.close();for(const store of stores)await store.close();await fs.rm(root,{recursive:true,force:true});});
+test('local cold lifecycle copies, retains 48h and restores exact bytes',{timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
+  const root=await fs.mkdtemp(join(tmpdir(),'l5-lifecycle-'));scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));const dav=await webdav(t,root),stores:PosixStorage[]=[],archives:RawArchive[]=[];
+  scope(t).defer(async()=>{for(const archive of archives)await archive.close();for(const store of stores)await store.close();});
   // Advancing maintenance time ages retained files without bypassing the storage publication contract.
   const storage=new PosixStorage(join(root,'hot'),{cold:dav.config,layout:'files'}),archive=new RawArchive(storage,2*1024*1024);
   stores.push(storage);archives.push(archive);archive.setAlert(async()=>{});
@@ -40,7 +41,7 @@ test('local cold lifecycle copies, retains 48h and restores exact bytes',{timeou
   assert.deepEqual(await restarted.listHot('objects'),[],'a cold read does not silently rehydrate the hot tier');
 });
 
-test('exact child kill during PUT leaves no published cold location; restart retries the same pack and preserves hot bytes',{timeout:60000},async t=>{
+test('exact child kill during PUT leaves no published cold location; restart retries the same pack and preserves hot bytes',{timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
   const root=await fs.mkdtemp(join(tmpdir(),'l5-interrupted-')),hot=join(root,'hot'),remote=join(root,'cold');
   await fs.mkdir(remote);const password_file=join(root,'password');await fs.writeFile(password_file,'fixture');
   const uploadStarted=Promise.withResolvers<void>();let stalled=true,partial=0;
@@ -69,14 +70,14 @@ const store=new PosixStorage(${JSON.stringify(hot)},{cold:${JSON.stringify(confi
 const archive=new RawArchive(store,2097152);await archive.moveCold();await archive.close();await store.close();`;
   const child=spawn(process.execPath,['--input-type=module','-e',script],{stdio:['ignore','ignore','pipe']});
   let errors='';child.stderr.on('data',data=>{errors+=String(data);});
-  t.after(async()=>{if(child.exitCode===null&&child.signalCode===null){child.kill('SIGKILL');await once(child,'close');}
-    server.closeAllConnections();await new Promise<void>(done=>server.close(()=>done()));await fs.rm(root,{recursive:true,force:true});});
+  scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{if(child.exitCode===null&&child.signalCode===null){child.kill('SIGKILL');await once(child,'close');}
+    server.closeAllConnections();await new Promise<void>(done=>server.close(()=>done()));});
   const exited=once(child,'close');
   await Promise.race([uploadStarted.promise,exited.then(()=>{throw new Error(`child ended before PUT: ${errors}`);})]);
   assert.ok(partial>0);assert.ok(child.pid);child.kill('SIGKILL');
   assert.deepEqual(await exited,[null,'SIGKILL']);server.closeAllConnections();stalled=false;
   const reopened=new PosixStorage(hot,{cold:config}),retry=new RawArchive(reopened,2*1024*1024);
-  t.after(async()=>{await retry.close();await reopened.close();});
+  scope(t).defer(async()=>{await retry.close();await reopened.close();});
   assert.deepEqual(await reopened.cold!.locations(),[]);
   const pending=await reopened.cold!.packs();assert.equal(pending.length,1);
   assert.deepEqual(Buffer.from(await reopened.readHot('objects',sha256(original))),original);
@@ -89,9 +90,9 @@ const archive=new RawArchive(store,2097152);await archive.moveCold();await archi
 });
 
 test('forced bytes and inode pressure reaches archive notices before verified emergency eviction',async t=>{
-  const root=await fs.mkdtemp(join(tmpdir(),'l5-pressure-lifecycle-')),dav=await webdav(t,root);
+  const root=await fs.mkdtemp(join(tmpdir(),'l5-pressure-lifecycle-'));scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));const dav=await webdav(t,root);
   const storage=new PosixStorage(join(root,'hot'),{cold:dav.config,min_free_bytes:100,min_free_inodes:10}),archive=new RawArchive(storage,4096);
-  t.after(async()=>{await archive.close();await storage.close();await fs.rm(root,{recursive:true,force:true});});
+  scope(t).defer(async()=>{await archive.close();await storage.close();});
   const bytes=Buffer.from('hot-window original'),event=await archive.archive(file(bytes,'pressure'),trusted);
   await until(async()=>{await archive.moveCold();return storage.cold!.contains('objects',event.payload_sha256);});const notices:string[]=[];
   archive.setAlert(async reason=>{notices.push(reason);
@@ -111,8 +112,8 @@ test('forced bytes and inode pressure reaches archive notices before verified em
 });
 
 test('bounded backlog ticks resume across archive restart without stranding original references',async t=>{
-  const root=await fs.mkdtemp(join(tmpdir(),'l5-backlog-')),dav=await webdav(t,root),stores:PosixStorage[]=[],archives:RawArchive[]=[];
-  t.after(async()=>{for(const archive of archives)await archive.close();for(const store of stores)await store.close();await fs.rm(root,{recursive:true,force:true});});
+  const root=await fs.mkdtemp(join(tmpdir(),'l5-backlog-'));scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));const dav=await webdav(t,root),stores:PosixStorage[]=[],archives:RawArchive[]=[];
+  scope(t).defer(async()=>{for(const archive of archives)await archive.close();for(const store of stores)await store.close();});
   const storage=new PosixStorage(join(root,'hot'),{cold:dav.config}),archive=new RawArchive(storage,10*1024*1024);
   stores.push(storage);archives.push(archive);const events:ArchivedEvent[]=[];
   for(let n=0;n<3;n++)events.push(await archive.archive(file(Buffer.alloc(9*1024*1024,n+1),`backlog-${n}`),trusted));
@@ -133,9 +134,9 @@ test('bounded backlog ticks resume across archive restart without stranding orig
 });
 
 test('emergency sweep advances past cold-only packs instead of revisiting its first page forever',async t=>{
-  const root=await fs.mkdtemp(join(tmpdir(),'l5-emergency-cursor-')),dav=await webdav(t,root);
+  const root=await fs.mkdtemp(join(tmpdir(),'l5-emergency-cursor-'));scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));const dav=await webdav(t,root);
   const storage=new PosixStorage(join(root,'hot'),{cold:dav.config,min_free_bytes:100,min_free_inodes:10}),archive=new RawArchive(storage,4096);
-  t.after(async()=>{await archive.close();await storage.close();await fs.rm(root,{recursive:true,force:true});});
+  scope(t).defer(async()=>{await archive.close();await storage.close();});
   archive.setAlert(async()=>{});
   for(let n=0;n<10;n++){
     const bytes=Buffer.from(`cursor-original-${n}`),record={namespace:'objects',key:sha256(bytes),bytes};

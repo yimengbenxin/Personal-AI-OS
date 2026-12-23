@@ -189,7 +189,7 @@ try:
  assert not (build/'skills/workshop/fixture-hub').exists()
  if mode == 'remote':
   rejected('install', 'fixture/fixture-hub', 'WORKSHOP_PROFILE_BINDING_REQUIRED')
-  rejected('repair', 'fix the dropped reply', 'paios_schedule')
+  rejected('repair', 'fix the dropped reply', 'paios_scheduled_task')
  else:
   assert hub('repair', 'fix the dropped reply') == {
    'success': False, 'error_code': 'builder_not_configured', 'error': '还没有配置构建机'}

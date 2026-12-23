@@ -14,14 +14,29 @@ class ScmpArgCmp(ctypes.Structure):
                 ('datum_a', ctypes.c_uint64), ('datum_b', ctypes.c_uint64)]
 
 
-def drop_privileges():
+def require_drop_identity(drop_uid, drop_gid):
+    if os.geteuid() != 0 or not all(type(value) is int and value > 0 for value in (drop_uid, drop_gid)):
+        raise ValueError('privileged_sandbox_drop_uid_required')
+
+
+def drop_privileges(drop_uid=None, drop_gid=None):
     libc = ctypes.CDLL(None, use_errno=True)
-    # Locked no-root semantics prevent exec of a root-owned binary restoring capabilities.
-    if libc.prctl(28, 1 | 2 | 4 | 8, 0, 0, 0) or libc.prctl(38, 1, 0, 0, 0):
+    if drop_uid is not None or drop_gid is not None:
+        require_drop_identity(drop_uid, drop_gid)
+    # Only namespace root needs locked no-root semantics. Keep setuid fixups for a real UID drop.
+    elif libc.prctl(28, 1 | 2 | 4 | 8, 0, 0, 0) or libc.prctl(38, 1, 0, 0, 0):
         raise OSError('cannot restrict package privileges')
     for capability in range(41):
         if libc.prctl(24, capability, 0, 0, 0):
             raise OSError('cannot drop package capability')
+    if drop_uid is not None:
+        os.setgroups([])
+        os.setgid(drop_gid)
+        os.setuid(drop_uid)
+        if (os.getuid(), os.geteuid(), os.getgid(), os.getegid()) != (drop_uid, drop_uid, drop_gid, drop_gid):
+            raise OSError('cannot drop package identity')
+        if libc.prctl(38, 1, 0, 0, 0):
+            raise OSError('cannot restrict package privileges')
     seccomp = ctypes.CDLL('libseccomp.so.2')
     seccomp.seccomp_arch_native.restype = ctypes.c_uint32
     seccomp.seccomp_syscall_resolve_name.argtypes = [ctypes.c_char_p]
@@ -62,7 +77,24 @@ def drop_privileges():
     resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
 
 
-def trace(command, root, audit, secret_env=None):
+def _read_fd_link(pid, fd, drop_uid, drop_gid):
+    # procfs checks filesystem credentials even for an attached tracer without CAP_SYS_PTRACE.
+    if drop_uid is not None:
+        os.setegid(drop_gid)
+    try:
+        if drop_uid is not None:
+            os.seteuid(drop_uid)
+        try:
+            return os.readlink(f'/proc/{pid}/fd/{fd}')
+        except OSError:
+            return 'unresolved-fd'
+    finally:
+        if drop_uid is not None:
+            os.seteuid(0)
+            os.setegid(0)
+
+
+def trace(command, root, audit, secret_env=None, *, drop_uid=None, drop_gid=None):
     libc = ctypes.CDLL(None, use_errno=True)
     libc.ptrace.restype = ctypes.c_long
     seccomp = ctypes.CDLL('libseccomp.so.2')
@@ -105,7 +137,7 @@ def trace(command, root, audit, secret_env=None):
             os.kill(os.getpid(), signal.SIGSTOP)
             os.chroot(root)
             os.chdir('/work')
-            drop_privileges()
+            drop_privileges(drop_uid, drop_gid)
             os.execvpe(command[0], command, {
                 'PATH': '/opt/node/bin:/usr/local/bin:/usr/bin:/bin', 'HOME': '/work',
                 'PYTHONDONTWRITEBYTECODE': '1', 'PYTHONPATH': '/opt/yimi:/opt/deps',
@@ -160,10 +192,7 @@ def trace(command, root, audit, secret_env=None):
                     writes.add('mutation:' + string(pid, arguments[mutations[number]]))
                 # fd 0..2 are the MCP/log pipes; other writes include inherited sockets.
                 if number in fd_writes and a > 2:
-                    try:
-                        target = os.readlink(f'/proc/{pid}/fd/{a}')
-                    except OSError:
-                        target = 'unresolved-fd'
+                    target = _read_fd_link(pid, a, drop_uid, drop_gid)
                     if target != '/dev/null' and not target.startswith(('pipe:', 'socket:', 'anon_inode:')):
                         writes.add('fd:' + target)
                 if number in sockets and a != 1:

@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: infra
+ * responsibility: Route formal LiveKit messages between bound terminals and the runtime.
+ * invariants: Wire schemas and packet limits constrain ingress and responses.
+ * forbidden: Do not dispatch commands under a superseded bootstrap binding.
+ * entry_usage: Create the bridge with createFormalTextIngress(options) and supply its bootstrap and refresh callbacks.
+ */
 import { Ajv, type AnySchema, type ErrorObject, type ValidateFunction } from 'ajv';
 import addFormats from 'ajv-formats';
 import { readFileSync } from 'node:fs';
@@ -7,7 +14,7 @@ import { ConnectionQuality, DataPacketKind, RoomEvent } from '@livekit/rtc-node'
 import { consumeBoundedByteStream, PARTICIPANT_ACTIVE, PARTICIPANT_ACTIVE_EVENT } from './sdk-room.ts';
 import {REALTIME_READINESS_DEADLINE_MS,settleWithSignal,withinRealtimeReadiness} from './realtime-readiness.ts';
 import {createWireExtensions,type WireExtension,type WireBody} from './personal-aios-terminal-wire.ts';
-import { check, ContractError, digest, id, utc, runScope, EVENT_SCHEMA, type CaptureLocation, type ProcessedEvent, type RawEvent } from '../../../services/personal-aios-integration/src/contracts.ts';
+import { canonical, check, ContractError, digest, id, utc, runScope, EVENT_SCHEMA, type CaptureLocation, type ProcessedEvent, type RawEvent } from '../../../services/personal-aios-integration/src/contracts.ts';
 import {hasFirstPersonCamera,hasTerminalCapability,hasOwnerConfirmationSurface,type RegisteredDevice} from '../../../services/personal-aios-integration/src/source-authority.ts';
 import {terminalDisplayCard,type TerminalQuestion,type TerminalCallOffer,type TerminalPersonHint} from '../../../services/personal-aios-integration/src/terminal-cards.ts';
 import type { OutputAck } from '../../../services/personal-aios-integration/src/runtime-entry.ts';
@@ -94,6 +101,28 @@ function reservePacket(key:string,bytes:number,control:boolean,pcm=false):(()=>v
 }
 /** Text the bounded output packet can carry: whole characters, never a split surrogate pair. */
 const clip = (text: string, limit: number) => Array.from(text).slice(0, limit).join('');
+function fitCallTranscriptText(
+  envelope: Record<string, unknown> & { operation: 'call_transcript' },
+  text: string,
+  maxPacketBytes: number,
+  device: Pick<RegisteredDevice, 'device_type' | 'capabilities'>,
+): string {
+  const limit = Math.min(maxPacketBytes, wire.output_limit);
+  const framed = output('call_transcript', { ...envelope, text: '' });
+  const card = terminalDisplayCard(device, framed as typeof envelope);
+  const overhead = Buffer.byteLength(JSON.stringify(card ? output(card.operation, { ...card, ...replyPrivacy(envelope) }) : framed));
+  const budget = Math.max(0, limit - overhead);
+  if (text.length <= 4000 && Buffer.byteLength(JSON.stringify(text)) - 2 <= budget) return text;
+  let result = '', codeUnits = 0, usedBytes = 0;
+  for (const ch of text) {
+    const chBytes = Buffer.byteLength(JSON.stringify(ch)) - 2;
+    if (codeUnits + ch.length > 4000 || usedBytes + chBytes > budget) break;
+    result += ch;
+    codeUnits += ch.length;
+    usedBytes += chBytes;
+  }
+  return result;
+}
 // This marker comes from runtime source lineage, never assistant wording.
 const replyPrivacy=(result:object):{private?:'payment'}=>'private' in result&&result.private==='payment'?{private:'payment'}:{};
 const replyNotice=(result:object,text:string)=>({title:'依米',body:replyPrivacy(result).private?'依米：付款结果已更新，解锁依米查看。':text});
@@ -131,8 +160,9 @@ export function createFormalTextIngress(options: {participant: LiveKitCloudParti
     thinkingSettled?(call_id:string,processed_event_id:string):Promise<void>;
     context?(text:string):Promise<boolean>;
     request?(text:string,target:{call_id:string;identity:Exclude<CallIdentity,'pending'>;audio?:NonNullable<CallTurn['audio']>}):Promise<boolean>;
-    respond(text: string,target?:{call_id:string;identity:Exclude<CallIdentity,'pending'>;turn?:number;progress?:boolean;signal?:AbortSignal;message_id?:string;voice_confirmation?:Exclude<VoiceResultOrigin['voice_confirmation'],undefined>}): Promise<boolean>;
+    respond(text: string,target?:{call_id:string;identity:Exclude<CallIdentity,'pending'>;turn?:number;progress?:boolean;behind?:boolean;signal?:AbortSignal;message_id?:string;voice_confirmation?:Exclude<VoiceResultOrigin['voice_confirmation'],undefined>}): Promise<boolean>;
     identify?(call_id:string,identity:CallIdentity,context?:()=>Promise<string>):Promise<boolean>; pending?():string|undefined;
+    active?():string|undefined;
     trustCall?(scope:{principal_id:string;device_id:string},confirmed_at?:string):string|undefined;
     peerLost?(source:RegisteredDevice,continuity:string):void;rejoin?(source:RegisteredDevice,continuity:string):Promise<void>;
     isVideo?():boolean; attach(sink: CallSink): () => void};
@@ -162,8 +192,9 @@ export function createFormalTextIngress(options: {participant: LiveKitCloudParti
   };
   let generation = 0; let currentRoom: LiveKitCloudRoomPort | undefined; let detach: (() => void) | undefined;
   let connection:AbortController|undefined;
+  let refreshAttached: ((input: RealtimeBootstrapConnectedInput) => Promise<boolean>) | undefined;
   const changed=()=>new ContractError('FORMAL_TEXT_CONNECTION_CHANGED',409);
-  const invalidate = () => {generation++;connection?.abort(changed()); detach?.(); detach=undefined; currentRoom=undefined;};
+  const invalidate = () => {generation++;refreshAttached=undefined;connection?.abort(changed()); detach?.(); detach=undefined; currentRoom=undefined;};
   const setup = async (input: RealtimeBootstrapConnectedInput) => {
     check(!closed, 'FORMAL_TEXT_INGRESS_CLOSED', 503);
     invalidate(); const expectedGeneration = generation;
@@ -174,7 +205,8 @@ export function createFormalTextIngress(options: {participant: LiveKitCloudParti
     check(room?.on && room.localParticipant?.publishData && room.localParticipant.sendText && room.isConnected !== false, 'FORMAL_TEXT_ROOM_REQUIRED', 503);
     currentRoom = room;
     const current = () => !closed && generation === expectedGeneration && currentRoom === room && options.participant.roomPort === room;
-    const credential = options.authority.credentialForBootstrap(input);
+    let credential = options.authority.credentialForBootstrap(input);
+    const currentBindingKey = canonical(input.currentBinding);
     const device = await settleWithSignal(()=>track(options.runtime.authenticate(credential)),connectionSignal);
     if (!current()) return;
     const identity = input.currentBinding.credentialIdentity; const session = input.currentBinding.continuityId;
@@ -182,7 +214,8 @@ export function createFormalTextIngress(options: {participant: LiveKitCloudParti
     // Rejoin renews lifecycle metadata. Server-owned finalization retains the call's opening provenance.
     for(const context of retainedCalls)if(context.session===session&&context.source.principal_id===device.principal_id&&
       context.source.device_id===device.device_id&&context.source.device_type===device.device_type)context.source=device;
-    let attached = true,detachExtensions:(()=>void)|undefined;
+    let attached = true, roomDisconnected = false, detachExtensions: (() => void) | undefined;
+    const closingCalls = new Set<string>();
     const makePeer=()=>{const cancel=new AbortController();return {...Promise.withResolvers<void>(),cancel,signal:AbortSignal.any([connectionSignal,cancel.signal])};};
     let peerKnown=false,peer=makePeer(),flushing=true,publishing:Promise<unknown>=Promise.resolve();
     const outputFlights=new Map<Promise<unknown>,boolean>();
@@ -471,8 +504,10 @@ export function createFormalTextIngress(options: {participant: LiveKitCloudParti
           await options.voice_call?.thinkingSettled?.(t.call_id,d.processed_event_id);
           if(!text)return;
           // The completion owner delivers speech or offline text. This subscription only projects the result.
-          if(attached&&current())await publish({operation:'call_transcript',session_id:session,call_id:t.call_id,turn:t.turn,role:'main_agent',
-            text:text.slice(0,4000),final:true,...replyPrivacy(value.result)});
+          if(attached&&current()){
+            const envelope={operation:'call_transcript' as const,session_id:session,call_id:t.call_id,turn:t.turn,role:'main_agent',final:true,...replyPrivacy(value.result)};
+            await publish({...envelope,text:fitCallTranscriptText(envelope,text,options.max_packet_bytes,device)});
+          }
         },error=>{options.onError(error);track(options.voice_call?.thinkingStatus?.(t.call_id,'failed',d.processed_event_id)??Promise.resolve());},{on_admission:async({admission})=>{
           if(t.route!=='handoff'||progressStarted||!admission.run_id)return;
           progressStarted=true;
@@ -491,6 +526,17 @@ export function createFormalTextIngress(options: {participant: LiveKitCloudParti
     const wakeOpenings=new Set<string>();
     const voiceCallId=(id:string)=>id.startsWith('manual-')?id.slice(7):`ambient-${id}`;
     let liveCall=false,liveCallId:string|undefined,callIdentity:CallIdentity='pending';
+    const activePendingId=options.voice_call?.pending?.();
+    for(const context of retainedCalls){
+      if(context.session===session&&context.source.principal_id===device.principal_id&&
+        context.source.device_id===device.device_id&&context.source.device_type===device.device_type&&!context.sealing){
+        context.owner=expectedGeneration;calls.set(context.call_id,context);
+        if(activePendingId===context.call_id){
+          liveCallId=context.call_id;callIdentity=context.identity;
+          liveCall=options.voice_call?.active?.()===context.call_id;
+        }
+      }
+    }
     let detachCall:(()=>void)|undefined;
     const releaseCallSink=()=>{if(!attached&&!calls.size){detachCall?.();detachCall=undefined;}};
     detachCall=options.voice_call?.attach({
@@ -514,7 +560,24 @@ export function createFormalTextIngress(options: {participant: LiveKitCloudParti
         }
         if((state==='connecting'||state==='live')&&attached&&current()&&!calls.has(call_id)&&options.voice_call?.pending?.()===call_id){
           const context=retainedCall(call_id);if(context&&!context.sealing){context.owner=expectedGeneration;calls.set(call_id,context);}}
-        if(liveCallId!==call_id){liveCallId=call_id;callIdentity=extra?.mode==='manual'&&device.device_type==='phone'&&hasTerminalCapability(device,'owner_unlock')?'owner':'pending';}liveCall=state==='live';options.runtime.terminalChanged(device);if(attached&&current()){
+        if(state==='closing')closingCalls.add(call_id);
+        if(state==='closed'||state==='failed'){
+          closingCalls.delete(call_id);
+          if(liveCallId===call_id){liveCallId=undefined;callIdentity='pending';liveCall=false;}
+          else if(liveCallId===undefined)liveCall=false;
+        }else{
+          if(liveCallId!==call_id){liveCallId=call_id;callIdentity=extra?.mode==='manual'&&device.device_type==='phone'&&hasTerminalCapability(device,'owner_unlock')?'owner':'pending';}
+          liveCall=state==='live';
+        }
+        options.runtime.terminalChanged(device);
+        if(roomDisconnected){
+          if((state==='closed'||state==='failed')&&!options.voice_call?.pending?.()){
+            detachRoom();
+            if(current()){generation++;currentRoom=undefined;detach=undefined;}
+          }
+          return;
+        }
+        if(attached&&current()){
         const {avatar:_avatar,avatar_revision:_avatarRevision,media,intent:_intent,...baseExtra}=extra??{};
         const sending=publish({operation:'call_state',session_id:session,call_id,state,...baseExtra,...(state==='failed'?{reason:baseExtra.reason??'error',error_code:safeFailureCode(baseExtra.error_code,'VOICE_CALL_OPEN_FAILED')}:{}),...(_avatar===undefined&&media?{media}:{})});return track(sending.catch(error=>{options.onError(error);throw error;}));}},
       sealed:(call_id,reason,final_turn)=>{const context=calls.get(call_id);if(!context)return;
@@ -530,7 +593,8 @@ export function createFormalTextIngress(options: {participant: LiveKitCloudParti
         return context.sealing.finally(()=>{if(calls.get(call_id)===context)calls.delete(call_id);releaseCallSink();});},
       transcript:(call_id,turn,role,text,interrupted,identity)=>{const context=calls.get(call_id);if(context)context.turn=Math.max(context.turn,turn);if(attached&&current()){
         track((async()=>{const privacy=role==='assistant'?await options.runtime.replyPrivacy(device,session):{};
-          await publish({operation:'call_transcript',session_id:session,call_id,turn,role,text:text.slice(0,4000),final:true,...privacy,...(interrupted?{interrupted}:{})});})().catch(options.onError));}},
+          const envelope={operation:'call_transcript' as const,session_id:session,call_id,turn,role,final:true,...privacy,...(interrupted?{interrupted}:{})};
+          await publish({...envelope,text:fitCallTranscriptText(envelope,text,options.max_packet_bytes,device)});})().catch(options.onError));}},
       turn:async(t,audio)=>{const context=calls.get(t.call_id);if(!context||context.owner!==expectedGeneration)return;
         context.turn=Math.max(context.turn,t.turn);
         const requested=t.phase==='complete'?[...context.pending]:[];
@@ -591,8 +655,10 @@ export function createFormalTextIngress(options: {participant: LiveKitCloudParti
       const context=wake?.voice_session_id?knownCall(voiceCallId(wake.voice_session_id)):undefined;
       context?.refs.add(d.processed_event_id);
       if(wake?.voice_session_id)check(Number.isSafeInteger(wake.voice_turn),'AMBIENT_VOICE_TURN_REQUIRED',500);
-      if(wake?.voice_session_id&&heard&&attached&&current())await publish({operation:'call_transcript',session_id:session,
-        call_id:voiceCallId(wake.voice_session_id),turn:wake.voice_turn,role:'user',text:clip(heard,4000),final:true});
+      if(wake?.voice_session_id&&heard&&attached&&current()){
+        const envelope={operation:'call_transcript' as const,session_id:session,call_id:voiceCallId(wake.voice_session_id),turn:wake.voice_turn,role:'user',final:true};
+        await publish({...envelope,text:fitCallTranscriptText(envelope,heard,options.max_packet_bytes,source)});
+      }
       let unsubscribe:(()=>void)|undefined,settled=false;
       unsubscribe=await options.runtime.subscribeResult(source,session,d.processed_event_id,async value=>{
         const text=wake?.voice_session_id?value.result.say.trim():value.chunks.map(chunk=>chunk.text).join('').trim();
@@ -603,7 +669,10 @@ export function createFormalTextIngress(options: {participant: LiveKitCloudParti
         if(!text||!wake?.voice_session_id&&!value.chunks.some(chunk=>chunk.final))return;
         if(wake?.voice_session_id){
           const call_id=voiceCallId(wake.voice_session_id);
-          if(attached&&current())await publish({operation:'call_transcript',session_id:session,call_id,turn:wake.voice_turn,role:'main_agent',text:clip(text,4000),final:true,...replyPrivacy(value.result)});
+          if(attached&&current()){
+            const envelope={operation:'call_transcript' as const,session_id:session,call_id,turn:wake.voice_turn,role:'main_agent',final:true,...replyPrivacy(value.result)};
+            await publish({...envelope,text:fitCallTranscriptText(envelope,text,options.max_packet_bytes,source)});
+          }
           return;
         }
         if(attached&&current())await publish({operation:'ambient_reply',session_id:session,processed_event_id:d.processed_event_id,heard:clip(heard,500),text:clip(text,2000),...replyPrivacy(value.result)});
@@ -635,8 +704,8 @@ export function createFormalTextIngress(options: {participant: LiveKitCloudParti
       const gen=++voiceWatchGen;voiceWatched=true;shown='';
       const watch=options.runtime.watchVoiceConfirmations(source,async pending=>{
         if(gen!==voiceWatchGen||!(attached&&current()))return;
-        const confirmations=pending.slice(-16).map(({confirmation_id,event_id,expires_in_ms,text,kind,purpose,source_device_id,source_device_type,scope_confirmation})=>({confirmation_id,event_id,expires_in_ms,
-          ...(kind?{kind}:{}),...(purpose&&(purpose!=='send'||paymentVersion>=3)?{purpose}:{}),...(source_device_id?{source_device_id}:{}),...(source_device_type?{source_device_type}:{}),...(scope_confirmation?{scope_confirmation}:{}),...(text?{text}:{})}));
+        const confirmations=pending.slice(-16).map(({confirmation_id,event_id,expires_in_ms,text,kind,purpose,source_device_id,source_device_type})=>({confirmation_id,event_id,expires_in_ms,
+          ...(kind?{kind}:{}),...(purpose&&(purpose!=='send'||paymentVersion>=3)?{purpose}:{}),...(source_device_id?{source_device_id}:{}),...(source_device_type?{source_device_type}:{}),...(text?{text}:{})}));
         const ids=JSON.stringify(confirmations);
         if(ids===shown||gen!==voiceWatchGen||!(attached&&current()))return;
         shown=ids;await track(extensions.publish({operation:'voice_confirmations',session_id:session,confirmations},device,publish));
@@ -675,11 +744,12 @@ export function createFormalTextIngress(options: {participant: LiveKitCloudParti
         async(text,origin,messageId)=>{if(!(attached&&current()))return false;await authorized();
           if(origin){if(origin.device_id!==device.device_id)return false;
             const call_id=origin.call_id??(origin.voice_session_id?voiceCallId(origin.voice_session_id):liveCallId);
-            const thinking=!!call_id&&!!origin.message_id&&options.voice_call?.conversationMode?.(call_id)==='thinking';
+            const thinking=!origin.progress&&!!call_id&&!!origin.message_id&&options.voice_call?.conversationMode?.(call_id)==='thinking';
             const directResult=thinking&&knownCall(call_id!)?.refs.has(origin.message_id!);
             if(directResult)await publishResult(await options.runtime.result(await authorized(),session,origin.message_id!,{text_replay:'sealed'}));
             const speech=call_id&&origin.identity?options.voice_call?.respond(text,
-              {call_id,identity:origin.identity,...(origin.identity==='owner_uncertain'?{voice_confirmation:origin.voice_confirmation??null}:{}),...(origin.message_id?{message_id:origin.message_id}:{}),...(origin.turn===undefined?{}:{turn:origin.turn})})??Promise.resolve(false):Promise.resolve(false);
+              {call_id,identity:origin.identity,...(origin.identity==='owner_uncertain'?{voice_confirmation:origin.voice_confirmation??null}:{}),...(origin.message_id?{message_id:origin.message_id}:{}),...(origin.turn===undefined?{}:{turn:origin.turn}),
+                ...(origin.progress?{progress:origin.progress}:{}),...(origin.behind?{behind:origin.behind}:{})})??Promise.resolve(false):Promise.resolve(false);
             const spoken=await(thinking?speech.catch(async error=>{options.onError(error);await options.voice_call?.thinkingStatus?.(call_id!,'failed',origin.message_id);return false;}):speech);
             return directResult&&!spoken?'text':spoken;}
           if(!options.voice_call?.identify||!messageId||realtimeBusy())return false;
@@ -1263,9 +1333,24 @@ export function createFormalTextIngress(options: {participant: LiveKitCloudParti
     const off = (event: string, callback: (...args: readonly unknown[]) => void) => {
       if (room.off) room.off(event,callback); else room.removeListener?.(event,callback);
     };
+    const refreshThis = async (next: RealtimeBootstrapConnectedInput): Promise<boolean> => {
+      if (!attached || roomDisconnected || !current() || !next.enabledMedia.data) return false;
+      if (options.participant.roomPort !== room || canonical(next.currentBinding) !== currentBindingKey) return false;
+      const nextCredential = options.authority.credentialForBootstrap(next);
+      const nextDevice = await settleWithSignal(() => track(options.runtime.authenticate(nextCredential)), connectionSignal);
+      if (!attached || !current() || options.participant.roomPort !== room) return false;
+      credential = nextCredential;
+      for (const context of retainedCalls) {
+        if (context.session === session && context.source.principal_id === nextDevice.principal_id &&
+            context.source.device_id === nextDevice.device_id && context.source.device_type === nextDevice.device_type) {
+          context.source = nextDevice;
+        }
+      }
+      return true;
+    };
     const detachRoom = () => {
       if(!attached)return;
-      attached=false;stopPublication();detachExtensions?.();
+      attached=false;if(refreshAttached===refreshThis)refreshAttached=undefined;stopPublication();detachExtensions?.();
       localConnection.abort(changed());
       if(device.device_type==='phone'||device.device_type==='glasses')track(options.runtime.paymentDetach(device).catch(options.onError));
       peer.resolve();locationRequest?.finish();for(const stop of cameraReaders)stop();if(wire.camera_topic && room.unregisterByteStreamHandler)room.unregisterByteStreamHandler(wire.camera_topic); releaseCallSink(); unwatch();
@@ -1283,8 +1368,12 @@ export function createFormalTextIngress(options: {participant: LiveKitCloudParti
         previous.cancel.abort(changed());detachExtensions?.();detachExtensions=undefined;}
       if(device.device_type==='phone'||device.device_type==='glasses')track(options.runtime.paymentDetach(device).catch(options.onError));
     };
-    const disconnected = () => {if(options.voice_call?.pending?.()||liveCallId)lost();
-      else{detachRoom();if(current()){generation++;currentRoom=undefined;detach=undefined;}}};
+    const disconnected = () => {
+      roomDisconnected = true;
+      const pendingCall = options.voice_call?.pending?.();
+      if (pendingCall && !closingCalls.has(pendingCall)) lost();
+      else { detachRoom(); if (current()) { generation++; currentRoom = undefined; detach = undefined; } }
+    };
     // Transport recovery keeps the logical voice call. Stop paid video before waiting for final peer departure;
     // repeat the same idempotent state acknowledgement after recovery if the phone's off request/ACK was lost.
     const mediaOff=()=>{const id=options.voice_call?.pending?.();if(!attached||!current()||!id)return;
@@ -1315,14 +1404,15 @@ export function createFormalTextIngress(options: {participant: LiveKitCloudParti
     let readyFlight:Promise<void>|undefined;
     const connected=(remote:unknown)=>{
       if(!attached||!current()||(remote as {identity?:string})?.identity!==identity||(remote as {info?:{state?:number}}).info?.state!==PARTICIPANT_ACTIVE||peerKnown)return;
-      peerKnown=true;peer.resolve();const recipient=peer;
+      roomDisconnected=false;peerKnown=true;peer.resolve();const recipient=peer;
       readyFlight=ready(recipient).catch(async error=>{
         if(error instanceof ContractError&&error.code==='FORMAL_TEXT_CONNECTION_CHANGED'&&(!current()||peer!==recipient))return;
         if(current()&&peer===recipient){disconnected();void options.participant.disconnect().catch(options.onError);}throw error;
       });
       track(readyFlight.catch(options.onError));
     };
-    const reconnected=()=>{for(const remote of room.remoteParticipants?.values()??[])connected(remote);};
+    const reconnected=()=>{roomDisconnected=false;for(const remote of room.remoteParticipants?.values()??[])connected(remote);};
+    refreshAttached = refreshThis;
     detach = detachRoom;
     room.on(RoomEvent.DataReceived,listener);room.on(RoomEvent.Disconnected,disconnected);room.on(RoomEvent.ParticipantConnected,connected);room.on(PARTICIPANT_ACTIVE_EVENT,connected);
     room.on(RoomEvent.ParticipantDisconnected,peerLeft);
@@ -1337,10 +1427,20 @@ export function createFormalTextIngress(options: {participant: LiveKitCloudParti
     closeFlight=(async()=>{while(pending.size)await Promise.allSettled([...pending]);})(); return closeFlight;
   };
   // Retire old control callbacks before the host waits for replacement raw consumers to become ready.
-  return {beginBootstrap:invalidate,onBootstrapConnected: (input: RealtimeBootstrapConnectedInput) => {
+  const onBootstrapConnected = (input: RealtimeBootstrapConnectedInput) => {
     const expected=generation+1;
     return track(withinRealtimeReadiness(signal=>setup({...input,readinessSignal:signal}),input.readinessSignal).catch(error=>{
       if(generation===expected)invalidate();throw error;
     }));
-  },close};
+  };
+  const onCredentialRefreshed = (input: RealtimeBootstrapConnectedInput): Promise<void> => {
+    check(!closed, 'FORMAL_TEXT_INGRESS_CLOSED', 503);
+    const activeRefresh = refreshAttached;
+    if (!activeRefresh) return onBootstrapConnected(input);
+    return track(withinRealtimeReadiness(async signal => {
+      const refreshed = await settleWithSignal(() => activeRefresh({...input, readinessSignal: signal}), signal);
+      if (!refreshed) await onBootstrapConnected({...input, readinessSignal: signal});
+    }, input.readinessSignal));
+  };
+  return {beginBootstrap:invalidate,onBootstrapConnected,onCredentialRefreshed,close};
 }

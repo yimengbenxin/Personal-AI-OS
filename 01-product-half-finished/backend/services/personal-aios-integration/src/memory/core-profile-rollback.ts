@@ -54,11 +54,10 @@ export async function projectNativeMemoryForRollback(options: {
     await fs.chown(memories, parent.uid, parent.gid);
     await syncDirectory(sourceHome);
   }
-  const sourceDirectory = await fs.stat(memories);
   const before = await Promise.all(FILES.map(async file => {
     try {return {file, bytes: await fs.readFile(join(memories, file)), metadata: await fs.stat(join(memories, file)), existed: true};}
     catch (error) {if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      return {file, bytes: Buffer.alloc(0), metadata: {...sourceDirectory, mode: 0o600}, existed: false};}
+      return {file, bytes: Buffer.alloc(0), metadata: {...options.state_owner, mode: 0o600}, existed: false};}
   }));
   // Forward import never writes the legacy home. An incomplete re-upgrade can restart the old release
   // with those exact bytes; projecting its partial L3 set would discard native facts not yet imported.

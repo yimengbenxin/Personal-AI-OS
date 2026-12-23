@@ -10,7 +10,7 @@ APP="$APPLE/PersonalAIOSPhase0/OpenSource/apple-health-exporter/app"
 GLASSES=01-product-half-finished/glasses-android
 ```
 
-Use the versions below. Keep vendor license, copyright and notice files with downloaded artifacts. The project's Apache-2.0 license does not replace vendor terms. Missing local SDKs or wake models produce an error naming the corresponding acquisition step below.
+Use the versions below. Keep vendor license, copyright and notice files with downloaded artifacts. The project license does not replace vendor terms. Missing local SDKs or wake models produce an error naming the corresponding acquisition step below.
 
 ## A. AliyunARTC
 

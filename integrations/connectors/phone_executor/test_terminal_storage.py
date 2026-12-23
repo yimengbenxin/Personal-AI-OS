@@ -59,7 +59,7 @@ class TerminalStorage(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(status["jobs"][0]["storage_error"], "ERRAND_TERMINAL_STORAGE_FAILED")
             with mock.patch.object(server, "PHONE_PROVIDER", "agentbay"), mock.patch.object(server, "_start") as start:
                 retry = await server.phone_task("fixture read", app="千问", principal_id="owner", repeat=True,
-                    effect=dict(kind="read", task_type="read", requested=True))
+                    task_type="read")
             start.assert_not_called()
             self.assertEqual(retry["status"], "retryable")
         with mock.patch.object(server, "_errand_task", new=mock.AsyncMock()) as device:
@@ -103,7 +103,7 @@ class TerminalStorage(unittest.IsolatedAsyncioTestCase):
             await server.phone_status(principal_id="owner")
         with mock.patch.object(server, "PHONE_PROVIDER", "agentbay"), mock.patch.object(server, "_start") as start:
             result = await server.phone_task("fixture read", app="千问", principal_id="owner", repeat=True,
-                effect=dict(kind="read", task_type="read", requested=True))
+                task_type="read")
         start.assert_not_called()
         self.assertEqual(result["status"], "retryable")
 
@@ -157,6 +157,6 @@ class TerminalStorage(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(routes.RouteSession(data, 'com.aliyun.tongyi', 'purchase_errand').suggest({'com.aliyun.tongyi': '1'}))
         with mock.patch.object(server, 'PHONE_PROVIDER', 'agentbay'), mock.patch.object(server, '_start') as start:
             repeated = await server.phone_task(self.task['goal'], app='千问', principal_id='owner',
-                job_id=self.jid, repeat=True, effect=dict(kind='external', task_type='purchase_errand', requested=True))
+                job_id=self.jid, repeat=True, task_type='purchase_errand')
         self.assertEqual(repeated['status'], 'duplicate')
         start.assert_not_called()

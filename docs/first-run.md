@@ -1,18 +1,18 @@
 # 单机首次部署
 
-0.0.2 服务端以公开源码和 Compose 发布。服务器本地构建镜像；此版本不提供 GHCR 镜像。
-0.0.2 不提供预编译客户端。手机、Mac、手表和眼镜均需从源码构建，并按各工程的构建说明另行取得供应商 SDK 和模型。
+0.1.8 服务端以公开源码和 Compose 发布。服务器本地构建镜像；此版本不提供 GHCR 镜像。
+0.1.8 不提供预编译客户端。手机、Mac、手表和眼镜均需从源码构建，并按各工程的构建说明另行取得供应商 SDK 和模型。
 
 ## 主机与网络
 
 使用 Linux、Docker Engine、Buildx 和 Docker Compose 2.36 或更新版本。不要使用只有 `docker-compose` v1 的环境。
 启动命令要在 Linux 部署主机的 root 会话中执行，并需要 Docker daemon 访问权限。工坊准备器会为工坊分配一块独立的 1 GiB ext4 容量卷并写好挂载配置，因此主机还需要 Python 3、e2fsprogs、util-linux 和 systemd。
-建议至少 4 vCPU、8 GiB 内存、80 GiB 可用磁盘；本地构建建议 16 GiB 内存。容量是部署预算，实际占用随依赖、媒体和模型增长。
+建议至少 4 vCPU、10 GiB 内存（含本地能力包构建服务约 1.3 GiB 内存上限）、80 GiB 可用磁盘；本地构建建议 16 GiB 内存。容量是部署预算，实际占用随依赖、媒体和模型增长。
 构建需要访问容器镜像仓库、Debian APT、npm、PyPI、GitHub 和 Google Android 仓库。准备镜像提供 Node、Python、Git 和 OpenSSL；宿主除 Docker 工具链外，还需要上面列出的工坊卷工具。
 构建代理使用进程的 `HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY`（也支持小写名称）。启动命令将它们传入构建和准备容器。Docker 客户端保持默认、不自动注入运行代理的配置；运行时的模型代理按服务单独配置。本地 RTC 信令需要直连。
 
 默认 `localhost` 供本机验证。远程客户端需要把 `PAIOS_PUBLIC_HOST` 改为可达的 DNS 名或 IPv4，把 `PAIOS_PUBLIC_IPV4` 改为该主机地址。
-放行 TCP 8443（HTTPS/WSS）、TCP 7881 和 UDP 7882（实时媒体）。TURN 默认关闭；启用时按 `.env` 中的端口和 relay 范围放行。
+放行 TCP 9443（HTTPS/WSS）、TCP 7881 和 UDP 7882（实时媒体）。TURN 默认关闭；启用时按 `.env` 中的端口和 relay 范围放行。
 数据库、Hermes、个人集成和工坊不需要公网端口。
 
 ## 从公开源码启动
@@ -27,18 +27,19 @@ chmod 600 deploy/cloud/.env
 sh deploy/cloud/build.sh --up
 ```
 
-执行用户必须是部署主机的 root，并能访问 Docker daemon。准备容器会在工作树内创建 `deploy/cloud/.build`、`deploy/cloud/.local/secrets` 和 `deploy/cloud/.local/tls`；公开仓库的 `.gitignore` 已排除这些目录。
-准备容器以 root 运行，只把新生成的运行文件交给容器 UID 10000。不要把这些目录加入 Git。
+执行用户必须是部署主机的 root，并能访问 Docker daemon。首次在源码检出目录执行 `build.sh --up` 时，脚本不会从检出目录启动任何容器，而是先在 `PAIOS_RELEASE_ROOT`（默认 `/srv/paios/release`）下建立受管发布布局：`repo/`（本机裸仓库）、`releases/<commit8>/`、`current` 符号链接、`front-live/`、`watchdog-timing.json`、`hermes-native/` 以及 `/etc/paios/release.json`，再转去执行 `/srv/paios/release/current/deploy/cloud/build.sh --up --env-file /srv/paios/release/current/.release/env`。
+准备容器在绝对路径 `PAIOS_SECRETS_DIR`（默认 `/srv/paios/secrets`）和 `PAIOS_TLS_DIR`（默认 `/srv/paios/tls`）中生成凭据和证书，并把新生成的运行文件交给容器 UID 10000；各版本的渲染配置写在各自发布目录的 `deploy/cloud/.build` 中。不要把密钥目录或 `.env` 加入 Git。
 
-该命令构建既有 Gateway、Hermes、Front 和工坊镜像，然后启动数据库、运行迁移、创建实例身份，最后启动七个核心服务。
-核心默认支持文字对话。默认配置不要求本地声纹、音频和视觉模型，不连接云手机、Mac 中继、冷存储、数字人或预发。
-实例身份与客户端身份分别由现有策略存储和配对数据库维护。启动不会创建一个虚构的已配对设备。
+该命令构建既有 Gateway、Hermes、Front、工坊和看门狗镜像，把五个角色的不可变 `sha256:` 镜像 ID 写回 `current/.release/env`，把前端配置复制到 `front-live/`，生成 `task-watchdog` 凭据，启动数据库、运行迁移、创建实例身份，最后启动单机档服务（核心服务、本地能力包构建服务、`task-watchdog` 和 `release-watchdog`）。
+核心默认支持文字对话和本地构建能力包。默认配置不要求本地声纹、音频和视觉模型，不连接云手机、Mac 中继、冷存储、数字人或预发。
+实例身份与客户端身份分别由现有策略存储和配对数据库维护。启动不会创建一个虚构的已配对设备；即使未配对主人，`release-watchdog` 也会在升级时自动布防和回退。
 
 检查状态：
 
 ```sh
-cd deploy/cloud
-docker compose --env-file .env --env-file .build/production.public.env \
+cd /srv/paios/release/current/deploy/cloud
+docker compose --env-file /srv/paios/release/current/.release/env \
+  --env-file .build/production.public.env \
   -f compose.yaml -f compose.single-host.yaml ps
 ```
 
@@ -58,7 +59,7 @@ Realtime 和 TTS 的模型与音色从 authority 的生效设置读取；组件�
 ## TLS
 
 没有证书时，准备器为配置的 host/IP 生成带 SAN 的自签证书。默认有效期为 365 天。
-将 `.local/tls/fullchain.pem` 导入客户端信任，或在首次启动前把自己的证书与私钥放入同名路径。
+将 `/srv/paios/tls/fullchain.pem`（即 `$PAIOS_TLS_DIR/fullchain.pem`）导入客户端信任，或在首次启动前把自己的证书与私钥放入同名路径。
 证书和私钥必须同时存在；准备器不替换已有证书。正式公网客户端建议使用可信证书。
 已有 `deploy/cloud/acme/` 提供域名证书获取和续期；它还需要自己的 DNS、域名验证及 ACME 配置。
 自签证书不等于已完成各 Apple 或 Android 客户端的系统信任配置。
@@ -68,8 +69,9 @@ Realtime 和 TTS 的模型与音色从 authority 的生效设置读取；组件�
 真实客户端先按对应客户端说明构建，导出注册文件。把注册文件放入实例数据卷后，使用现有工具配对：
 
 ```sh
-# 在 deploy/cloud 目录，可在当前 shell 定义一次，后面的命令复用它。
-compose() { docker compose --env-file .env --env-file .build/production.public.env \
+# 在 /srv/paios/release/current/deploy/cloud 目录，可在当前 shell 定义一次，后面的命令复用它。
+compose() { docker compose --env-file /srv/paios/release/current/.release/env \
+  --env-file .build/production.public.env \
   -f compose.yaml -f compose.single-host.yaml "$@"; }
 compose exec gateway node \
   01-product-half-finished/backend/phase0/gateway/tools/mac-product-provision.ts pair \
@@ -104,8 +106,8 @@ docker run --rm --network host --user 0:0 \
   -e HOME=/home/paios \
   -e NODE_EXTRA_CA_CERTS=/usr/local/share/ca-certificates/paios-local.crt \
   -v personal-ai-os_owner-data:/var/lib/paios \
-  -v "$PWD/.local/tls:/run/tls:ro" \
-  --entrypoint sh paios-gateway:0.0.2 -ec '
+  -v /srv/paios/tls:/run/tls:ro \
+  --entrypoint sh paios-gateway:0.1.8 -ec '
     cp /run/tls/fullchain.pem /usr/local/share/ca-certificates/paios-local.crt
     chmod 644 /usr/local/share/ca-certificates/paios-local.crt
     update-ca-certificates > /dev/null
@@ -141,7 +143,7 @@ Realtime 和 TTS 使用现有 DashScope-compatible WebSocket 协议；它们不�
 
 ## 可选组件
 
-更改配置后重新执行 `build.sh --up`。依赖账号、登录和资源必须先准备好。
+首次安装时在 `.env` 中设置开关；装好之后若要再改部署开关（例如后来接上 Mac），当前阶段没有单独的配置切换命令，修改下一个候选版本的 `.release/env`（若新增了编排档如 `owner-mac`，同步更新 `/etc/paios/release.json` 的 `profiles`）再执行 `release.py switch` 即可。依赖账号、登录和资源必须先准备好。
 
 | 开关 | 前置条件 |
 |---|---|
@@ -155,11 +157,37 @@ Realtime 和 TTS 使用现有 DashScope-compatible WebSocket 协议；它们不�
 | `PAIOS_ENABLE_WECHAT=1` | 启用现有 Mac 微信技能；要求 `PAIOS_ENABLE_OWNER_MAC=1`、已登录的 Mac 微信和发送授权。关闭后 Hermes 不列出或加载该技能；通用 Mac 工具仍按自身授权工作 |
 | `PAIOS_ENABLE_SELF_REPAIR` | 单机命令不接受设为 1；见下段 |
 
-0.0.2 单机入口不启用预发与自动自修复发布。现有发布链还需要独立预发数据、候选源码仓库、远程 builder 凭据、主机 release runner/systemd 单元、快照与回滚配置。
-只启动工坊不满足自动发布条件。`deploy/` 的受保护变更仍必须经过正式发布流程。
+0.1.8 单机入口默认按受管发布启动并带有 `release-watchdog` 自动回退，但不启用预发与自动自修复交换。现有自修复交换链还需要独立预发数据、远程 builder 凭据、主机 release runner/systemd 单元及快照配置。
+只启动工坊不满足自动自修复发布条件。`deploy/` 的受保护变更仍必须经过正式发布流程。
 
-## 停止、备份与回退
+## 升级、停止、备份与回退
 
-在 `deploy/cloud` 使用上述 `compose` 函数执行 `compose --profile '*' down`，停止该项目已启用的核心及可选服务；不加 `-v`，保留数据卷。
-同时备份 `.local/secrets`、`.local/tls`、数据库、实例数据卷、模型设置的 authority 与 projections 卷，以及工坊数据。模型设置的 master 密钥必须与 authority 一同恢复，缺一不可。先在隔离目录验证恢复。
-本地构建的旧镜像可保留并在 `.env` 中切换显式标签。镜像回退不自动撤销数据库迁移、客户端变更或外部操作。
+主机已由 `current` 接管后，不要再在检出目录重跑 `build.sh --up`（会报 `ALREADY_MANAGED`）。若首次启动中途失败，直接重跑：
+
+```sh
+sh /srv/paios/release/current/deploy/cloud/build.sh --up \
+  --env-file /srv/paios/release/current/.release/env
+```
+
+升级到新提交时，先把提交推送或取入 `/srv/paios/release/repo`（或在 `source` 时传 `--bundle`），再在 `/srv/paios/release/current/deploy/cloud` 依次执行：
+
+```sh
+python3 release.py --config /etc/paios/release.json source <commit>
+python3 release.py --config /etc/paios/release.json build <commit8>
+python3 release.py --config /etc/paios/release.json suites <commit8>
+python3 release.py --config /etc/paios/release.json accept <commit8>
+python3 release.py --config /etc/paios/release.json switch <commit8>
+```
+
+`accept` 只在没有配置 `snapshot_settings` 的主机上可用，用本地核心套件结果签发 `.release/accepted.json`。切换前会自动布防 `release-watchdog`；若新版本在观察期内不健康，看门狗会自动回退到 `previous` 的不可变镜像并记录 `rollback_healthy`（未配对主人时只记事件不发通知）。
+
+手动回退到上一版：
+
+```sh
+python3 /srv/paios/release/current/deploy/cloud/release.py \
+  --config /etc/paios/release.json rollback
+```
+
+在 `/srv/paios/release/current/deploy/cloud` 使用上述 `compose` 函数执行 `compose --profile '*' down`，停止该项目已启用的核心及可选服务；不加 `-v`，保留数据卷。
+同时备份 `/srv/paios/secrets`、`/srv/paios/tls`、`/etc/paios/release.json`、数据库、实例数据卷、模型设置的 authority 与 projections 卷，以及工坊数据。模型设置的 master 密钥必须与 authority 一同恢复，缺一不可。先在隔离目录验证恢复。
+回退不自动撤销数据库迁移、客户端变更或外部操作。

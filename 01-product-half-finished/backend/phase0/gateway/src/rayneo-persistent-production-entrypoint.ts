@@ -1,3 +1,7 @@
+import {archiveSkyMedia} from '../../../services/personal-aios-integration/src/runtime-entry.ts';
+import {pcmEventId} from './personal-aios-formal-pcm.ts';
+import {SkyHarnessController,createDashScopeEphemeralGrantPort} from '../../../services/personal-aios-integration/src/sky-harness/index.ts';
+import {resolveDashScopeVoice} from '../../../services/personal-aios-integration/src/voice/model-selection.ts';
 import {resolveModelSettingsVideo} from '../../../services/personal-aios-integration/src/model-settings-video-entry.ts';
 import {ModelSettingsAuthority} from '../../../services/personal-aios-integration/src/model-settings-authority-entry.ts';
 import {createTerminalExecutionOwners} from './terminal-execution-owners.ts';
@@ -21,7 +25,7 @@ import { createStagingEffectSink } from './staging-effect-sink.ts';
 import { createAmapNavigation } from './amap-navigation.ts';
 import { createReceiptClockProvider } from './source-media-receipt-clock.ts';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { resolve, isAbsolute, dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -47,34 +51,8 @@ export function reportPersistentExecutionError(error:unknown){
     ...(causeCodes.size?{cause_codes:[...causeCodes]}:{})});
 }
 
-import {
-  createSourceMediaAuthority,
-  type SourceMediaAuthorityPort,
-} from '../../../services/connector-runtime/src/index.ts';
-import {
-  createProductionMemoryReady,
-  type ProductionFinalTranscriptEvidenceCommitProjection,
-  type ProductionMemoryReady,
-  type ProductionMemoryReadyBinding,
-} from '../../../services/memory-os/src/production-memory-ready.ts';
-import {
-  createProductionMemoryRuntime,
-  type ProductionMemoryRuntime,
-} from '../../../services/platform-data/src/memory-runtime-entry.ts';
 import { assertCanonicalTimestamp } from '../../../services/realtime-core/src/types.ts';
-import {
-  createFinalTranscriptEvidencePostgresBridge,
-  type FinalTranscriptEvidencePostgresBridge,
-} from '../../../services/platform-data/src/final-transcript-evidence-entry.ts';
-import {
-  createFinalTranscriptEvidenceService,
-  type FinalTranscriptEvidenceResult,
-} from '../../../services/realtime-core/src/final-transcript-evidence-service.ts';
 import { closePostgresPool, createPostgresPool } from '../../../services/platform-data/src/postgres-pool-entry.ts';
-import {
-  createRealtimeConversationTurnPostgres,
-  type RealtimeConversationTurnBinding,
-} from '../../../services/platform-data/src/realtime-conversation-turn-entry.ts';
 import { createProductionRealtimeIdentityPort } from '../../../services/platform-data/src/realtime-identity-entry.ts';
 import type { RealtimeExternalEffectCoordinatorPort } from '../../../services/platform-data/src/realtime-external-effect-entry.ts';
 import {
@@ -87,22 +65,6 @@ import {
   parseConfiguredOwnerPolicy,
   type RayneoLocalOwnerPolicy,
 } from './rayneo-demo-owner-projection.ts';
-import {
-  QWEN38_ORCAROUTER_CANARY_PROFILE,
-  Qwen38ProviderAdapter,
-  type Qwen38LocalProviderProfile,
-} from './qwen38-provider-adapter.ts';
-import {
-  createRealtimePublicControlAssistantBridge,
-  type RealtimePublicControlAssistantAudioFactory,
-  type RealtimePublicControlAssistantProvider,
-} from './realtime-public-control-assistant-bridge.ts';
-import {
-  RayneoRealtimeAudioController,
-  type RayneoRealtimeAudioBinding,
-  type RayneoRealtimeAudioConfig,
-  type RayneoRealtimeAudioRoomProfile,
-} from './rayneo-realtime-audio-controller.ts';
 import { createLiveKitCloudParticipant, type LiveKitCloudParticipantPort, type LiveKitCloudRoomPort } from './livekit-cloud-participant.ts';
 import {
   createPersistentPublicSecretFileReader,
@@ -130,23 +92,7 @@ import {
   type RealtimePublicControlPgPrebuiltBorrowedOptions,
   type RealtimePublicControlPgCompositionOptions,
 } from './realtime-public-control-pg-composition.ts';
-import {
-  type T03AppleCyclingAuthorityRecordReader,
-  type T03AppleCyclingOwnerProtectionPort,
-} from './t03-apple-cycling-lease-authority.ts';
-import {
-  APPLE_PRODUCTION_ENROLLMENT_BUNDLE_PATH,
-  // Legacy owner import; paired-device enrollment owns production.
-  createAppleProductionSuccessorEnrollmentPort,
-  createRuntimeCurrentBindingProvider,
-  createRuntimeOwnerIssuer,
-  assertAppleEnrollmentOwnerProtectedPath,
-  type AppleAuthorityHashPort,
-} from './apple-production-enrollment-owner.ts';
-import {
-  createT03AppleCyclingOwnerBundle,
-  type T03AppleCyclingOwnerBundle,
-} from './t03-apple-cycling-owner-bundle.ts';
+import { createRuntimeCurrentBindingProvider, assertAppleEnrollmentOwnerProtectedPath } from './apple-production-enrollment-owner.ts';
 import { createPairedTerminalAuthorities,readActivePairedDevice } from './paired-device-authority.ts';
 import {createPairedDeviceCapabilities} from './paired-device-capabilities.ts';
 import {pairedPaymentInventory} from './personal-aios-payment-source.ts';
@@ -158,6 +104,7 @@ import type {
   RealtimeE2eeCiphertextResolverPort,
   RealtimeKeyResolverPort,
   RealtimeBootstrapConnectedInput,
+  RealtimeCredentialRefreshedInput,
   RealtimeBootstrapConnectedPort,
 } from './realtime-public-control-runtime.ts';
 import type { RealtimePublicControlController } from './realtime-public-control-controller.ts';
@@ -165,7 +112,6 @@ import { createRealtimeSchemaRegistry } from './realtime-public-control-controll
 import type {
   RealtimeAcceptedUserActivityOwnerSource,
 } from './realtime-accepted-user-activity-production.ts';
-import type { ExplicitUserRememberCommand } from '../../../services/memory-os/src/explicit-user-remember-service.ts';
 import { createRealtimeCredentialFence } from '../../../services/platform-data/src/realtime-credential-fence-entry.ts';
 import type { CurrentBindingLookup } from '../../../services/realtime-core/src/types.ts';
 import {
@@ -191,56 +137,9 @@ export type {
 } from './realtime-public-control-persistent-owner-inputs.ts';
 
 const LOOPBACK_HOST = '127.0.0.1' as const;
-export const PERSISTENT_PROVIDER_READINESS_HORIZON_MS = 2_110_000 as const;
-export type PersistentProductionOwnerProtectionPort = PersistentPublicOwnerProtectionPort &
-  T03AppleCyclingOwnerProtectionPort;
-
-/** T03's record reader is fixed to the owner-governed canonical record path. */
-export function createPersistentT03AuthorityRecordReader(path: string): T03AppleCyclingAuthorityRecordReader {
-  return Object.freeze({
-    path,
-    read: () => {
-      const facts = lstatSync(path);
-      if (!facts.isFile() || facts.isSymbolicLink()) throw new Error('PERSISTENT_T03_AUTHORITY_RECORD_FILE_INVALID');
-      return readFileSync(path);
-    },
-  });
-}
-
-function readCurrentT03AuthorityRecordSha256(
-  record: T03AppleCyclingAuthorityRecordReader,
-  ownerProtection: T03AppleCyclingOwnerProtectionPort,
-): string {
-  try {
-    ownerProtection.assertOwnerProtected(record.path);
-    const bytes = record.read();
-    if (bytes === undefined) fail('PERSISTENT_T03_AUTHORITY_RECORD_UNAVAILABLE');
-    return createHash('sha256').update(bytes).digest('hex');
-  } catch (error) {
-    if (error instanceof Error && error.message === 'PERSISTENT_T03_AUTHORITY_RECORD_UNAVAILABLE') throw error;
-    fail('PERSISTENT_T03_AUTHORITY_RECORD_UNAVAILABLE', error);
-  }
-}
-
-function readPersistentT03AuthoritySelector(
-  record: T03AppleCyclingAuthorityRecordReader,
-  ownerProtection: T03AppleCyclingOwnerProtectionPort,
-): Readonly<{ readonly userId: string; readonly deviceId: string }> {
-  try {
-    ownerProtection.assertOwnerProtected(record.path);
-    const bytes = record.read();
-    if (bytes === undefined) fail('PERSISTENT_T03_AUTHORITY_RECORD_INVALID');
-    const value = JSON.parse(Buffer.from(bytes).toString('utf8')) as Record<string, unknown>;
-    if (typeof value.user_id !== 'string' || value.user_id.length === 0 ||
-        typeof value.device_id !== 'string' || value.device_id.length === 0) {
-      fail('PERSISTENT_T03_AUTHORITY_RECORD_INVALID');
-    }
-    return Object.freeze({ userId: value.user_id, deviceId: value.device_id });
-  } catch (error) {
-    if (error instanceof Error && error.message === 'PERSISTENT_T03_AUTHORITY_RECORD_INVALID') throw error;
-    fail('PERSISTENT_T03_AUTHORITY_RECORD_INVALID', error);
-  }
-}
+export type PersistentProductionOwnerProtectionPort = PersistentPublicOwnerProtectionPort & {
+  readonly assertOwnerProtected: (path: string) => void;
+};
 
 export interface RayneoPersistentProductionHandle {
   readonly host: string;
@@ -299,7 +198,7 @@ export interface RayneoPersistentPublicControlOwnerHandoff {
   readonly ownerProtection: PersistentProductionOwnerProtectionPort;
   readonly secretFileReader: PersistentPublicSecretFileReader;
   /** Production handoffs retain the T03 owner for ordered cleanup. */
-  readonly t03?: Pick<T03AppleCyclingOwnerBundle, 'close'>;
+  readonly t03?: Readonly<{ readonly close: () => Promise<void> }>;
   /** Production handoffs may precompose the Public ports exactly once. */
   readonly persistentPublicPorts?: PersistentRealtimePublicControlPorts;
   readonly composition: RayneoPersistentPublicControlCompositionInput;
@@ -371,8 +270,6 @@ export type WholeProductExecutionSelection = PersistentPublicExecutionSelection 
 export interface WholeProductOwnerPorts {
   readonly createPool: typeof createPostgresPool;
   readonly inspectPostgres: typeof inspectPostgres;
-  readonly createSourceMedia: typeof createSourceMediaAuthority;
-  readonly createFinalTranscript: typeof createFinalTranscriptEvidencePostgresBridge;
   readonly createPublicOwner: typeof createPersistentPublicControlOwnerHandoff;
 }
 
@@ -636,40 +533,6 @@ async function inspectPostgres(pool: { query: (sql: string) => Promise<unknown> 
   try { await pool.query('SELECT 1'); return true; } catch (error) { fail('PERSISTENT_POSTGRES_NOT_READY', error); }
 }
 
-export function passiveProviderReadiness(
-  profile: Qwen38LocalProviderProfile,
-  ready: boolean,
-  now: () => number = Date.now,
-) {
-  let closed = false;
-  const validThrough = (): number => {
-    const current = now();
-    if (!Number.isSafeInteger(current) || current < 0 ||
-        current > Number.MAX_SAFE_INTEGER - PERSISTENT_PROVIDER_READINESS_HORIZON_MS) return 0;
-    return current + PERSISTENT_PROVIDER_READINESS_HORIZON_MS;
-  };
-  return Object.freeze({
-    start: async () => {
-      if (closed || !ready) fail('PERSISTENT_PROVIDER_NOT_READY');
-      // Qwen16001 is externally owned. Readiness here is an injected owner
-      // contract; the first real turn performs the actual model request.
-      const validThroughMs = validThrough();
-      if (validThroughMs === 0) fail('PERSISTENT_PROVIDER_NOT_READY');
-      return Object.freeze({ ready: true, validThroughMs });
-    },
-    inspect: (requiredThroughMs: number) => {
-      const validThroughMs = closed ? 0 : validThrough();
-      const requiredThroughValid = Number.isSafeInteger(requiredThroughMs) && requiredThroughMs >= 0;
-      return Object.freeze({
-        ready: !closed && ready && validThroughMs !== 0 && requiredThroughValid &&
-          requiredThroughMs <= validThroughMs,
-        validThroughMs,
-      });
-    },
-    close: () => { closed = true; void profile; },
-  });
-}
-
 function productionReadiness(owner: string, ready: boolean) {
   return Object.freeze({
     owner,
@@ -770,9 +633,6 @@ export async function createPersistentPublicControlOwnerHandoff(
     readonly productResources?: ReturnType<typeof createConfiguredProductResources>;
     readonly finalTranscriptReadiness?: V2CompositionReadinessInput;
     readonly inputReadiness?: V2CompositionReadinessInput;
-    readonly assistantProviderProfile?: Qwen38LocalProviderProfile;
-    readonly sourceMedia?: SourceMediaAuthorityPort;
-    readonly finalTranscriptEvidence?: FinalTranscriptEvidencePostgresBridge;
   }> & PersistentPublicExecutionSelection,
 ): Promise<RayneoPersistentPublicControlOwnerHandoff> {
   if (input.executionOwner !== 'hermes_text') fail('PUBLIC_EXECUTION_OWNER_INVALID');
@@ -816,7 +676,6 @@ export async function createPersistentPublicControlOwnerHandoff(
   const executionByDevice = new Map<string, Awaited<ReturnType<typeof createPersistentPublicExecutionOwner>>>();
   const viduRetrieval:ViduRetrieval=new Map();
   let assistantBridge: RealtimeBootstrapConnectedPort | undefined;
-  let assistantProvider: Qwen38ProviderAdapter | undefined;
   try {
     const imageDirectory=process.env.PAIOS_APPEARANCE_IMAGE_DIR;
     if(imageDirectory){
@@ -914,6 +773,15 @@ export async function createPersistentPublicControlOwnerHandoff(
     const capabilityUpgrade=createPairedDeviceCapabilities({pool:input.pool,identity:input.identity,
       request:(request,text)=>sharedExecution!.assembly.runtime.requestCapabilityUpgrade(request,text),
       refresh:deviceId=>refreshTerminal(deviceId)});
+    const authority=input.central.model_settings?.authority;
+    const sky_harness=authority&&input.central.desktop?new SkyHarnessController({
+      get desktopRelay(){
+        check(sharedExecution?.desktop,'SKY_HARNESS_NOT_CONFIGURED',503);
+        return sharedExecution.desktop.skyHarness;
+      },
+      callContext:device=>sharedExecution?.terminals.get(device)?.skyHarnessCallPort,
+      grant:createDashScopeEphemeralGrantPort({resolveRoute:()=>resolveDashScopeVoice(authority,'call.qwen')})
+    }):undefined;
     sharedExecution=await createPersistentPublicExecutionHost({
       ...(ownerMac?{ownerMac}:{}),
       ...(input.productResources?.configuration.call_rejoin_window_s!==undefined?{callRejoinWindowS:input.productResources.configuration.call_rejoin_window_s}:{}),
@@ -921,7 +789,7 @@ export async function createPersistentPublicControlOwnerHandoff(
       ...(input.productResources?.configuration.movement_pending_ttl_ms!==undefined?{movementPendingTtlMs:input.productResources.configuration.movement_pending_ttl_ms}:{}),
       ...(navigation?{navigation}:{}),
       ...(avatar?{avatar,appearancePricing:{...readAppearancePricing(process.env.PAIOS_APPEARANCE_PRICING),photoUploadAvailable:appearanceImages!==undefined}}:{}),
-      executionOwner:'hermes_text',central:{...input.central,
+      executionOwner:'hermes_text',central:{...input.central,...(sky_harness?{sky_harness}:{}),
         capability_grants:{approve:capabilityUpgrade.approve},payment_devices:principal=>pairedPaymentInventory(input.pool,principal)},
       ...(input.pcm?{pcm:input.pcm}:{}),desktopPool:input.pool,now,onError:reportPersistentExecutionError,
       ...(input.productResources?.configuration.errand_spool_dir?{errandSpool:input.productResources.configuration.errand_spool_dir}:{}),
@@ -958,7 +826,7 @@ export async function createPersistentPublicControlOwnerHandoff(
       ...(input.productResources?.videoCall?{videoCall:{journal:input.productResources.viduJournal!,resolve:()=>{
           check(input.central.model_settings?.authority,'MODEL_SETTINGS_VIDEO_AUTHORITY_REQUIRED',503);
           return resolveModelSettingsVideo(input.central.model_settings.authority,input.productResources!.videoCall!);}}}:{}),
-      ...(input.executionOwner === 'hermes_text' ? {executionOwner:'hermes_text',central:{...resources,
+      ...(input.executionOwner === 'hermes_text' ? {executionOwner:'hermes_text',central:{...resources,...(sky_harness?{sky_harness}:{}),
         capability_grants:{approve:capabilityUpgrade.approve},
         payment_devices:principal=>pairedPaymentInventory(input.pool,principal),
         ...(supportsPlayback && formal_voice ? {formal_voice} : {}),...(terminalPcm && voice ? {voice} : {})},
@@ -966,7 +834,7 @@ export async function createPersistentPublicControlOwnerHandoff(
         ...(input.productResources?.configuration.staging_effect_sink_file ? {stagingEffects:createStagingEffectSink(input.productResources.configuration.staging_effect_sink_file)} : {}),
         ...(input.productResources?.configuration.bark_device_file ? {notify:createBarkNotifier(input.productResources.configuration.bark_device_file,
           input.productResources.configuration.bark_key_file!)} : {})} : fail('PUBLIC_EXECUTION_OWNER_INVALID')),
-      readCurrentBindingInAdmission:(client,lookup)=>{captureT02.assertReady();return captureT02.dataPorts.repository.readCurrentBindingInTransaction(client,lookup);},
+      readCurrentBindingInAdmission:(client,lookup,readOptions)=>{captureT02.assertReady();return captureT02.dataPorts.repository.readCurrentBindingInTransaction(client,lookup,readOptions);},
       ...(terminalWatch ? {watchSnapshot:terminalWatch} : {}),
       ...(ownerInputs.watchCredentials ? {watchCredentials:ownerInputs.watchCredentials} : {}),
       t03:terminal,desktopPool:input.pool,readCurrentBinding:captureT02.readCurrentBinding,deviceId:terminal.deviceId,participant,now,credentialFence,
@@ -1008,6 +876,10 @@ export async function createPersistentPublicControlOwnerHandoff(
         const execution = executionByDevice.get(input.bearer.deviceId) ?? fail('PAIRED_DEVICE_REQUIRED');
         await execution.bridge.onBootstrapConnected?.(input);
       },
+      onCredentialRefreshed:async(input:RealtimeCredentialRefreshedInput)=>{
+        const execution = executionByDevice.get(input.bearer.deviceId) ?? fail('PAIRED_DEVICE_REQUIRED');
+        await execution.bridge.onCredentialRefreshed?.(input);
+      },
       close:()=>terminalsCloseFlight??=(async()=>{
         terminalsClosing = true;const retiring=[avatar?.close()];
         const firstClosing=executions.closeAll();
@@ -1046,6 +918,7 @@ export async function createPersistentPublicControlOwnerHandoff(
     const composition: RayneoPersistentPublicControlCompositionInput = {
       readiness,
       capabilityUpgrade,
+      clientBuilds:devices,
       ...(input.productResources?.configuration.public_api_url ? {canonicalApiOrigin: input.productResources.configuration.public_api_url} : {}),
       viduRetrieval,
       ...(ownerInputs.watchCredentials ? {watch:{
@@ -1070,6 +943,20 @@ export async function createPersistentPublicControlOwnerHandoff(
       }} : {}),
       ...(appearanceImages?{appearanceImages}:{}),
       ...(ownerMac?{ownerMac}:{}),
+      ...(sky_harness?{skyUpload:{maxBytes:input.central.http.max_request_bytes,accept:async(bearer,path,value)=>{
+        const host=sharedExecution!,runtime=host.assembly.runtime,terminal=host.terminals.get(bearer.deviceId);
+        check(typeof bearer.principal==='string','SKY_HARNESS_DEVICE_MISMATCH',403);
+        const source=runtime.terminals(bearer.principal).find(d=>d.device_id===bearer.deviceId&&d.device_type==='mac');
+        check(source&&terminal,'SKY_HARNESS_DEVICE_MISMATCH',403);
+        if(path==='/v1/sky-harness/events')return runtime.ingestSkyHarnessEvent(value,source);
+        return archiveSkyMedia(runtime,source,value,async(raw,chunk)=>{
+          check(terminal.clock,'SOURCE_CLOCK_REQUIRED',503);
+          const {binding}=await terminal.authority.captureSource(source);
+          const timing=await terminal.clock.capture(binding,chunk);
+          Object.assign(raw,timing.metadata,{event_id:pcmEventId(binding.continuityId,chunk.stream_epoch)});
+          raw.source.capture_timing=timing.capture_timing;
+        });
+      }}}:{}),
       wechatPreviews:async(bearer,value)=>{
         const paired=await readActivePairedDevice(input.pool,bearer.deviceId);
         check(paired?.deviceType==='mac'&&paired.userId===bearer.principal&&value.device_id===paired.deviceId,'WECHAT_MAC_REQUIRED',403);
@@ -1153,7 +1040,6 @@ export async function createPersistentPublicControlOwnerHandoff(
     await Promise.resolve(transportDisconnection?.close?.()).catch(() => undefined);
     await prepared?.close().catch(() => undefined);
     await Promise.resolve(assistantBridge?.close?.()).catch(() => undefined);
-    if (assistantBridge === undefined) assistantProvider?.close();
     await devices.close().catch(() => undefined);
     await closeListenerPool().catch(() => undefined);
     await Promise.allSettled([...participants.values()].map(participant=>participant.close()));
@@ -1182,8 +1068,7 @@ export async function createRayneoPersistentProductionHandoff(
       (!selection.central || typeof selection.inputReadiness?.isReady !== 'function' ||
        !selection.inputReadiness.isReady())) fail('HERMES_INPUT_OWNER_NOT_READY');
   const ports: WholeProductOwnerPorts = {
-    createPool: createPostgresPool, inspectPostgres, createSourceMedia: createSourceMediaAuthority,
-    createFinalTranscript: createFinalTranscriptEvidencePostgresBridge,
+    createPool: createPostgresPool, inspectPostgres,
     createPublicOwner: createPersistentPublicControlOwnerHandoff, ...overrides,
   };
   const productResources = createConfiguredProductResources(selection.product_resources!,cleanup);
@@ -1193,7 +1078,6 @@ export async function createRayneoPersistentProductionHandoff(
   const postgresPassword = productResources.postgresPassword;
   const livekit = productResources.livekit;
   let pool: ReturnType<typeof createPostgresPool> | undefined;
-  let sourceMedia: SourceMediaAuthorityPort | undefined;
   let publicControl: RayneoPersistentPublicControlOwnerHandoff | undefined;
   try {
     const pgConfig = {
@@ -1205,7 +1089,7 @@ export async function createRayneoPersistentProductionHandoff(
     };
     pool = ports.createPool({
       ...pgConfig,
-      max: 4,
+      max: 16,
       applicationName: 'paios-rayneo-persistent-gateway',
     });
       const postgresReady = await ports.inspectPostgres(pool);
@@ -1237,7 +1121,6 @@ export async function createRayneoPersistentProductionHandoff(
     await publicControl?.persistentPublicPorts?.close().catch(() => undefined);
     await publicControl?.t02.publicControl.prebuiltT02Bundle.close().catch(() => undefined);
     await publicControl?.t03?.close().catch(() => undefined);
-    await sourceMedia?.close().catch(() => undefined);
     if (pool) await closePostgresPool(pool).catch(() => undefined);
     throw error;
   }
@@ -1487,6 +1370,7 @@ export function createConfiguredProductResources(configuration: ProductResourceC
 }
 
 export interface HermesProductConfiguration extends CentralProvisionConfiguration {
+  acp_harnesses?:Readonly<Record<string,Omit<import('../../../services/personal-aios-integration/src/acp/harness.ts').AcpHarnessOptions,'mcp'|'connect'>>>;
   capability_packages?:import('../../../services/personal-aios-integration/src/capability/capability-entry.ts').PackageSelection;
   timeline?:Omit<import('../../../services/personal-aios-integration/src/memory/timeline-entry.ts').TimelineOptions,'directory'|'queue'|'now'>;
   executionOwner: 'hermes_text';
@@ -1502,7 +1386,7 @@ export interface HermesProductConfiguration extends CentralProvisionConfiguratio
     continuous?: {budget: import('../../../services/personal-aios-integration/src/media/continuous-source.ts').ContinuousBudget}};
 }
 const HERMES_PRODUCT_CONFIGURATION_FIELDS = Object.freeze({
-  ...CENTRAL_PROVISION_CONFIGURATION_FIELDS, executionOwner:true, product_resources:true, l3:false, pcm:false,timeline:false,desktop:false,capability_packages:false,
+  ...CENTRAL_PROVISION_CONFIGURATION_FIELDS, acp_harnesses:false, executionOwner:true, product_resources:true, l3:false, pcm:false,timeline:false,desktop:false,capability_packages:false,
 } satisfies {[K in keyof HermesProductConfiguration]-?: {} extends Pick<HermesProductConfiguration,K> ? false : true});
 export function configuredPcm(pcm: HermesProductConfiguration['pcm']) {
   if (pcm === undefined) return undefined;
@@ -1553,7 +1437,18 @@ export async function startConfiguredHermesProduct(config: HermesProductConfigur
     catch{process.stderr.write('VIDU_RESTART_CLEANUP_FAILED\n');}
   }catch(error){cleanupAuthority?.close();throw error;}
   let provision:Awaited<ReturnType<typeof provisionCentralResources>>;
-  try{provision=await (ports.provision ?? provisionCentralResources)(config);}
+  try{
+    if(config.acp_harnesses){
+      const {createAcpHarness}=await import('../../../services/personal-aios-integration/src/acp/harness.ts');
+      const extra_harnesses={...config.extra_harnesses};
+      for(const [id,options] of Object.entries(config.acp_harnesses)){
+        check(!Object.hasOwn(extra_harnesses,id),'HARNESS_ROUTE_INVALID');
+        extra_harnesses[id]=mount=>createAcpHarness({...options,...mount});
+      }
+      config={...config,extra_harnesses};
+    }
+    provision=await (ports.provision ?? provisionCentralResources)(config);
+  }
   catch(error){await viduCleanup?.viduJournal.stop();cleanupAuthority?.close();throw error;}
   routeAuthority=provision.resources.model_settings?.authority;
   cleanupAuthority?.close();cleanupAuthority=undefined;

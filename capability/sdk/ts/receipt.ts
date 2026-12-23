@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: infra
+ * responsibility: Provide TypeScript receipt v1 types, authoring helpers, and re-exported contract/scope-grant/presentation/media utilities.
+ * invariants: Keeps receipt v1 type definitions aligned with receipt.v1.schema.json and delegates trust-boundary qualification to platform admission.
+ * forbidden: Do not bypass platform admission qualification or introduce runtime-specific gateway/Hermes imports into the TS SDK.
+ * entry_usage: Imported by TypeScript capability packages, ts-host, and integration tests authoring or validating capability receipts.
+ */
 import {existsSync, readFileSync, readdirSync} from 'node:fs';
 export {ContractError, check, canonical, sha256, digest} from '../../contracts/json.ts';
 export {SCOPE_SESSION_CAP_MS, SCOPE_DISCONNECT_MS} from '../../contracts/scope-grant.ts';

@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import {waitForCondition} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -50,7 +51,7 @@ const device={...trusted,route_version:'fixture',output_modes:['text'] as ['text
 const options={skill:'fixture',max_event_bytes:65536,max_read_bytes:65536,devices:[device],admission:policy,
   http:{internal_token:'legacy-proof-internal-token',max_request_bytes:65536,request_timeout_ms:1000}};
 const noNative={async create(){throw Error('DUPLICATE_NATIVE_CREATE');},async status(){throw Error('UNEXPECTED_POLL');},async cancel(){throw Error('UNEXPECTED_CANCEL');}};
-async function rootFor(t:test.TestContext){const root=await fs.mkdtemp(join(tmpdir(),'legacy-compat-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));return root;}
+async function rootFor(t:test.TestContext){const root=await fs.mkdtemp(join(tmpdir(),'legacy-compat-'));scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));return root;}
 async function add(writer:RawArchive,id:string){const receipts=[];for(let n=0;n<3;n++)receipts.push(await writer.streams.append(raw(id,n),trusted,at,chunk(n)));return receipts;}
 async function listen(assembly:ReturnType<typeof createPersonalAIOSAssembly>){
   await new Promise<void>(done=>assembly.server.listen(0,'127.0.0.1',done));
@@ -160,7 +161,7 @@ test('legacy recovers the G3 final-turn admission without rewrite or duplicate s
   const old=await oldCode(),root=await rootFor(t),storage=new PosixStorage(root),writer=make(storage);
   let creates=0,nativeSession='';const native=sourceClient({async create(body){creates++;nativeSession=body.session_id;return {run_id:'round3-run',session_id:nativeSession,conversation_session_id:nativeSession,status:'running'};},async status(){return {run_id:'round3-run',session_id:nativeSession,conversation_session_id:nativeSession,status:'completed'};},async cancel(){throw Error('UNEXPECTED_CANCEL');}});
   const service=createPersonalAIOSAssembly({...options,storage,archive:writer,native});
-  t.after(async()=>{await service.close();await storage.close();});
+  scope(t).defer(async()=>{await service.close();await storage.close();});
   const source=await service.runtime.authenticate('legacy-proof-token');
   const event:RawEvent={...raw('voice-turn:'+digest(['conversation','call-round3',1]),0),media_type:'app_event',mime:'application/json',representation:'uploaded_original',
     payload:Buffer.from(JSON.stringify({kind:'voice_turn',call_id:'call-round3',turn:1,speaker:'owner',route:'handoff',user:'最后一句',assistant:''}))};

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "ts-sky-harness",
+  "version": "1.0.0",
+  "description": "按需启动、引导和结束 Mac 连续桌面操作，查看会话与 L5 记录",
+  "extensions": {"ai.yimi.capability": {
+    "schema": "yimi.capability.v1", "receipt_schema": 1,
+    "compat": {"hermes": ">=0.22.5 <0.24", "gateway_api": 1}, "maintainer": "lead",
+    "runtime": {"server": "platform_ts", "lazy": true, "idle_timeout_seconds": 900, "host": "shared"},
+    "secrets": [{"name": "HERMES_INTERNAL_KEY"}], "network": {"egress": []}, "scopes": ["owner"],
+    "tools": {"paios_sky_harness": {
+      "effect_by_arg": {"$.action": {"status": "observe", "start": "owner_data", "steer": "owner_data", "stop": "owner_data", "send": "send"}},
+      "send_consent": {"recipient": "wechat", "kind": "message.text"},
+      "retry": "forbidden", "check_with": "paios_sky_harness", "context_inject": ["_context"],
+      "task_type": "platform:sky_harness", "target": "$.harness_session_id"
+    }},
+    "staging": {"fake": {"command": "node", "args": ["fake/server.ts"]}},
+    "tests": {"contract": "tests/contract.yaml"},
+    "provenance": {"source_commit": "2874b9bbcb3bcf3ac14ca6b6ead99b5f78cbc733", "workshop_run": null, "adapter_modules": ["server/index.ts"]}
+  }}
+}

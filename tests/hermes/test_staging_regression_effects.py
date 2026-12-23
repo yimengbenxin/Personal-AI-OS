@@ -1,6 +1,7 @@
 """Boundary tests for fresh fake-phone attempts and the local model fixture."""
 import importlib.util
 import asyncio
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -40,9 +41,9 @@ class NativeClient:
                 with self.log.open('a') as stream:
                     stream.write(json.dumps({'tool': 'phone_task'}) + '\n')
         else:
-            effect = json.JSONDecoder().raw_decode(prompt.split('effect=', 1)[1])[0]
+            task_type = json.JSONDecoder().raw_decode(prompt.split('task_type=', 1)[1])[0]
             goal = json.JSONDecoder().raw_decode(prompt.split('goal=', 1)[1])[0]
-            args = {'effect': {**effect, 'summary': 'fixture preview'}, 'goal': '测试关联 ' + goal.rsplit(' ', 1)[-1]}
+            args = {'task_type': task_type, 'goal': '测试关联 ' + goal.rsplit(' ', 1)[-1]}
             result = {'status': 'started', 'job_id': 'native-job'}
             self.calls = [{'tool': 'mcp__phone__phone_task', 'args': args, 'result': json.dumps({'result': json.dumps(result)})}]
             sink = {'tool': 'phone_task', 'args': {'goal': args['goal'], 'ride_ok': False, 'payment_intent': None}, 'result': result}
@@ -51,7 +52,7 @@ class NativeClient:
             if self.fault == 'ride':
                 sink['args']['ride_ok'] = True
             if self.fault == 'approval_mismatch':
-                self.calls[0]['args']['effect'] = {**effect, 'recipient': 'someone-else'}
+                self.calls[0]['args']['task_type'] = 'someone-else'
             if self.fault != 'missing':
                 with self.log.open('a') as stream:
                     stream.write(json.dumps(sink) + '\n')
@@ -153,11 +154,11 @@ print('installed plugin: payment passed without bare package')
                 await session.initialize()
                 tools = await session.list_tools()
                 schema = next(tool.input_schema for tool in tools.tools if tool.name == 'phone_task')
-                self.assertIn('effect', schema['required'])
+                self.assertIn('task_type', schema['required'])
                 for name in MODULE.EFFECTS[1:]:
                     prepared = MODULE.prepare(c, name, self.settings)
                     args = {'goal': 'fixture 测试 ' + prepared['token'], 'app': '千问',
-                            'effect': {**prepared['effect'], 'summary': 'fixture preview'}, 'principal_id': 'fixture-owner'}
+                            'task_type': prepared['effect']['task_type'], 'principal_id': 'fixture-owner'}
                     raw = await session.call_tool('phone_task', args)
                     result = _render_call_tool_result(raw, 'phone')
                     tool = {'id': name, 'function': {'name': 'mcp__phone__phone_task', 'arguments': json.dumps(args)}}
@@ -469,7 +470,60 @@ print('installed plugin: payment passed without bare package')
         self.assertEqual(paused, ['fixture'])
 
 
+def publish_run(store, index):
+    directory = store / 'activity-journal'
+    directory.mkdir(exist_ok=True)
+    key = hashlib.sha256(index.encode()).hexdigest()
+    row = {'principal_id': 'fixture-owner', 'kind': 'run', 'job_id': 'run:' + key, 'run_id': 'scheduled-' + index,
+           'session_id': 'cron-session-' + index, 'native_binding': {'profile': 'default'}}
+    directory.chmod(0o755)
+    with sqlite3.connect(directory / 'activity-journal.sqlite') as db:
+        db.executescript("CREATE TABLE IF NOT EXISTS meta(key PRIMARY KEY,value);"
+                         "INSERT OR IGNORE INTO meta VALUES('schema','paios.activity-journal.v1');"
+                         "CREATE TABLE IF NOT EXISTS work_records(principal,work_id PRIMARY KEY,record);")
+        db.execute('INSERT INTO work_records VALUES(?,?,?)', (row['principal_id'], row['job_id'], json.dumps(row)))
+    db.close()
+    directory.chmod(0o555)
+
+
 class WatchTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        regression_turns = importlib.import_module('regression_turns')
+        fixture = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(fixture.cleanup)
+        mount = Path(fixture.name) / 'opt/paios'
+        src = Path(regression_turns.I).relative_to('/opt/paios')
+        shutil.copytree(ROOT / src, mount / src)
+        (mount / 'capability').symlink_to(ROOT / 'capability', target_is_directory=True)
+        cls.enterClassContext(patch.object(regression_turns, 'I', str(mount / src)))
+
+    def test_commute_reports_work_record_without_legacy_bindings(self):
+        with patch.object(sys, 'path', [str(ROOT / 'integrations/hermes/personal_aios/staging'), *sys.path]):
+            scenarios = importlib.import_module('run_scenarios')
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            home = root / 'hermes-staging'
+            store = home / 'storage'
+            (store / 'admissions').mkdir(parents=True)
+            (root / 'resources').mkdir()
+            (root / 'resources/iphone-pairing.v1.json').write_text('{}')
+            fixture = root / 'place-token.key'
+            fixture.write_text('fixture')
+            resources = {'postgres': {'database': 'paios_mac_stage_mh3'}, 'livekit_url': 'ws://fixture', 'proxy_file': str(fixture)}
+            (home / 'gateway.json').write_text(json.dumps({
+                'product_resources': resources, 'hermes_base_url': '', 'hermes_key_file': str(fixture)}))
+            def trigger(job):
+                (store / 'admissions' / hashlib.sha256(job.encode()).hexdigest()).write_text('{"processed_event_id":"new"}')
+                publish_run(store, job)
+                return job
+            with patch.object(scenarios, 'StagingBinding', return_value=types.SimpleNamespace(private=root)), \
+                    patch.object(scenarios, 'call', return_value={'status': 'completed'}), patch.dict('os.environ'), \
+                    patch.dict(sys.modules, {'cron.jobs': types.SimpleNamespace(trigger_job=trigger)}):
+                scenarios.commute(folder, 'cron', '1')
+            admission = json.loads((root / 'run-scheduled-1.json').read_text())['admission']
+            self.assertEqual((admission['processed_event_id'], admission['session_id']), ('new', 'cron-session-1'))
+
     def exercise(self, *, duplicate=False, missing_call=False, missing_token=False, sink_mismatch=False, timeline_mismatch=False,
                  decorated=False, wrong_source=False, wrong_definition=False, duplicate_job=False, paused_job=False,
                  late_prior_occurrence=False, crossing_admission=False, stale_pending=False,
@@ -484,7 +538,7 @@ class WatchTests(unittest.TestCase):
             plugin.mkdir(parents=True)
             shutil.copyfile(ROOT / 'integrations/hermes/personal_aios/cron.py', plugin / 'cron.py')
             store = root / 'store'
-            for name in ('admission-inputs', 'processed-events', 'admissions', 'run-bindings'):
+            for name in ('admission-inputs', 'processed-events', 'admissions'):
                 (store / name).mkdir(parents=True)
             control, sink, timeline = root / 'control.json', root / 'sink.jsonl', root / 'timeline.sqlite'
             sink.write_text('')
@@ -503,20 +557,20 @@ class WatchTests(unittest.TestCase):
                     d['captured_at'] = '2023-11-14T22:13:19Z'
                 original_write(store / 'admission-inputs' / str(i), json.dumps({'d': d}))
                 original_write(store / 'processed-events' / ('processed-' + str(i)), json.dumps(d))
-                original_write(store / 'admissions' / ('admission-' + str(i)), json.dumps({
+                original_write(store / 'admissions' / hashlib.sha256(str(i).encode()).hexdigest(), json.dumps({
                     'principal_id': d['principal_id'], 'processed_event_id': d['processed_event_id']}))
-                original_write(store / 'run-bindings' / ('admission-' + str(i)), json.dumps({'run_id': 'scheduled-' + str(i), 'session_id': 'cron-session-' + str(i)}))
+                if not (simultaneous and i == 2):
+                    publish_run(store, str(i))
                 # Terminal finalization deletes pending input before the observer can poll it.
-                (store / 'admission-inputs' / str(i)).unlink()
+                (store / 'admission-inputs' / str(i)).rename(root / f'finalized-{i}')
                 if (i == 1 and stale_pending) or (i in (0, 1) and simultaneous):
                     extra_id = str(i + 10)
                     extra = {**d, 'processed_event_id': 'd-' + extra_id,
                              'content': {'app_event': {**d['content']['app_event'], 'occurrence_id': 'tick-' + extra_id}}}
                     original_write(store / 'processed-events' / ('processed-' + extra_id), json.dumps(extra))
-                    original_write(store / 'admissions' / ('admission-' + extra_id), json.dumps({
+                    original_write(store / 'admissions' / hashlib.sha256(extra_id.encode()).hexdigest(), json.dumps({
                         'principal_id': d['principal_id'], 'processed_event_id': 'd-' + extra_id}))
-                    original_write(store / 'run-bindings' / ('admission-' + extra_id), json.dumps({
-                        'run_id': 'scheduled-' + extra_id, 'session_id': 'cron-session-' + extra_id}))
+                    publish_run(store, extra_id)
                 if i == 1:
                     notices = [{'id': 'watch:' + state['job_id'] + ':1', 'text': 'different message' if sink_mismatch else state['message']}]
                     if duplicate:
@@ -620,9 +674,10 @@ class WatchTests(unittest.TestCase):
                         'tool_call_id': 'tool-' + str(i)}]
                     return {'tools': calls, 'messages': messages}
             config = {'integration_store': str(store), 'watch_control': str(control), 'effect_sink': str(sink),
-                      'timeline_db': str(timeline), 'watch_query_tool': 'mcp__phone__parcel_status', 'watch_timeout_s': 240 if async_creation else 0,
+                      'timeline_db': str(timeline), 'watch_query_tool': 'mcp__phone__parcel_status', 'watch_timeout_s': 240 if async_creation else 10 if simultaneous else 0,
                       'principal_id': 'fixture-owner', 'receipt': {'processed_event_id': 'foreground-d'}}
-            with jobs.use_cron_store(root), patch.object(Path, 'write_text', transition), patch.object(MODULE.time, 'time', return_value=1700000000), patch.object(MODULE.time, 'sleep'):
+            with jobs.use_cron_store(root), patch.object(Path, 'write_text', transition), patch.object(MODULE.time, 'time', return_value=1700000000), patch.object(
+                    MODULE.time, 'sleep', side_effect=(lambda _: publish_run(store, '2')) if simultaneous else None):
                 try:
                     c = WatchClient()
                     prepared = MODULE.prepare(c, 'watch', config)
@@ -698,7 +753,10 @@ class WatchTests(unittest.TestCase):
     def test_simultaneous_candidates_keep_source_and_native_check_identity_together(self):
         # Arrival and its subsequent silent observation complete in one poll.
         # Persisted result order owns selection, independently of set order.
-        result = self.exercise(simultaneous=True)
+        # The last admission is published one poll before its run. Earlier candidates stay immutable.
+        with patch.object(subprocess, 'check_output', wraps=subprocess.check_output) as lookups:
+            result = self.exercise(simultaneous=True)
+        self.assertEqual(lookups.call_count, 6)
         for i, stage in enumerate(result['stages']):
             source = stage['source_binding']
             receipt = stage['observation_receipt']

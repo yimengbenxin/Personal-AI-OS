@@ -2,6 +2,57 @@
   "schema": "yimi.package.contract.v1",
   "cases": [
     {
+      "id": "scheduled-list", "tool": "paios_scheduled_task",
+      "args": {"action": "list"}, "raw": {"action": "list", "tasks": []},
+      "expected": {"state": "succeeded"}
+    },
+    {
+      "id": "scheduled-create", "tool": "paios_scheduled_task",
+      "args": {"action": "create", "prompt": "Review", "cron": "0 9 * * *"},
+      "raw": {"action": "create", "task": {"id": "review", "state": "scheduled", "enabled": true}},
+      "expected": {"state": "succeeded"}
+    },
+    {
+      "id": "scheduled-run", "tool": "paios_scheduled_task",
+      "args": {"action": "run", "task_id": "review"},
+      "raw": {"action": "run", "task_id": "review", "occurrence_id": "manual:review", "status": "queued"},
+      "expected": {"state": "accepted"}
+    },
+    {
+      "id": "scheduled-remove", "tool": "paios_scheduled_task",
+      "args": {"action": "remove", "task_id": "review"},
+      "raw": {"action": "remove", "task_id": "review", "removed": true},
+      "expected": {"state": "succeeded"}
+    },
+    {
+      "id": "reminder-list",
+      "tool": "paios_reminder",
+      "args": {"action": "list"},
+      "raw": {"action": "list", "reminders": [], "active_once_count": 0, "limit": 64},
+      "expected": {"state": "succeeded"}
+    },
+    {
+      "id": "reminder-create",
+      "tool": "paios_reminder",
+      "args": {"action": "create", "text": "喝水", "fire_at": "2030-01-01T09:00:00+08:00"},
+      "raw": {"action": "create", "reminder": {"id": "water", "state": "scheduled", "next_fire_at": "2030-01-01T01:00:00.000Z"}},
+      "expected": {"state": "succeeded"}
+    },
+    {
+      "id": "reminder-pause",
+      "tool": "paios_reminder",
+      "args": {"action": "pause", "reminder_id": "water"},
+      "raw": {"action": "pause", "reminder": {"id": "water", "state": "paused"}},
+      "expected": {"state": "succeeded"}
+    },
+    {
+      "id": "reminder-remove",
+      "tool": "paios_reminder",
+      "args": {"action": "remove", "reminder_id": "water"},
+      "raw": {"action": "remove", "reminder_id": "water", "removed": true},
+      "expected": {"state": "succeeded"}
+    },
+    {
       "id": "paios_task_amend",
       "tool": "paios_task_amend",
       "args": {

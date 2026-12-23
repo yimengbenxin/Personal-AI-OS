@@ -75,7 +75,7 @@ def message_kind(args):
 def prepare_phone(args):
     """The manifest's finite send variants, resolved through the same native contact authority."""
     reference = args.get('recipient', '')
-    if reference.startswith(('wechat:', 'weixin:')):
+    if isinstance(reference, str) and reference.strip().lower().startswith(('wechat:', 'weixin:')):
         prepared = prepare_wechat_send(args)
         prepared['args']['recipient'] = prepared['consent']['target']
         prepared['args']['task_type'] = args['task_type']

@@ -298,6 +298,29 @@ final class LocationServiceTests: XCTestCase {
         XCTAssertEqual(manager.starts, 1)
     }
 
+    func testOneShotIgnoresWarmupInvalidFixesAndClampsMinorFutureClockSkew() async throws {
+        let manager = TestLocationManager(), service = LocationService(manager: manager, oneShotTimeout: 2_000_000_000)
+        manager.silent = true
+        let task = Task { try await service.requestOneShot(userInitiated: false) }
+        for _ in 0..<10 { await Task.yield() }
+        let now = Date()
+        let negativeAccuracy = CLLocation(coordinate: CLLocationCoordinate2D(latitude: 3, longitude: 4),
+            altitude: 0, horizontalAccuracy: -1, verticalAccuracy: -1, timestamp: now)
+        let invalidCoordinate = CLLocation(coordinate: CLLocationCoordinate2D(latitude: 200, longitude: 4),
+            altitude: 0, horizontalAccuracy: 5, verticalAccuracy: -1, timestamp: now)
+        let farFuture = CLLocation(coordinate: CLLocationCoordinate2D(latitude: 3, longitude: 4),
+            altitude: 0, horizontalAccuracy: 5, verticalAccuracy: -1, timestamp: now.addingTimeInterval(5))
+        manager.delegate?.locationManager?(manager, didUpdateLocations: [negativeAccuracy, invalidCoordinate, farFuture])
+        for _ in 0..<10 { await Task.yield() }
+        // Slight NTP forward drift (<= 2s) is clamped to now and accepted without aborting waiters.
+        let slightlyAhead = CLLocation(coordinate: CLLocationCoordinate2D(latitude: 31.2, longitude: 121.4),
+            altitude: 0, horizontalAccuracy: 8, verticalAccuracy: -1, timestamp: Date().addingTimeInterval(0.8))
+        manager.delegate?.locationManager?(manager, didUpdateLocations: [negativeAccuracy, slightlyAhead])
+        let fix = try await task.value
+        XCTAssertEqual(fix.latitude, 31.2, accuracy: 0.0001)
+        XCTAssertLessThanOrEqual(fix.observedAt.timeIntervalSinceNow, 0.1)
+    }
+
     func testPlacesDiffReplacesChangedRegionAndStopsWhenDisabled() {
         let manager = TestLocationManager(), service = LocationService(manager: manager)
         let original = PlaceRegion(id: "home", label: "Home", latitude: 3, longitude: 4, radius_m: 100)
@@ -557,11 +580,12 @@ private final class TestLocationManager: CLLocationManager {
 
 final class MoveSessionTests: XCTestCase {
     private let start = Date(timeIntervalSince1970: 1_800_000_000)
+    private let defaultNavID = "11111111-1111-4111-8111-111111111111"
     private func fix(_ seconds: Double, lat: Double = 0, lng: Double = 0, speed: Double? = 20, accuracy: Double = 5) -> MoveFix {
         MoveFix(position: MovePosition(lat: lat, lng: lng, accuracy_m: accuracy), at: start.addingTimeInterval(seconds), speedKmh: speed)
     }
     private func route(revision: Int = 1, mode: String = "bicycling") -> NavRoute {
-        NavRoute(nav_id: "nav-1", revision: revision, mode: mode,
+        NavRoute(nav_id: defaultNavID, revision: revision, mode: mode,
             destination: .init(name: "终点", lat: 0.001, lng: 0.001), total_m: 200, total_s: 100,
             steps: [NavStep(index: 0, maneuver: "left", instruction: "左转", road: "甲路", distance_m: 100, duration_s: 50,
                 polyline: [.init(lat: 0, lng: 0), .init(lat: 0, lng: 0.001)]),
@@ -830,7 +854,7 @@ final class MoveSessionTests: XCTestCase {
         XCTAssertEqual(expired.ride?.speed_kmh, 20); XCTAssertEqual(expired.ride?.hr_bpm, 150); XCTAssertNil(expired.ride?.kcal)
         _ = session.endRide(at: start.addingTimeInterval(17))
         guard case .frame(let navigationOnly) = try XCTUnwrap(session.frame(at: start.addingTimeInterval(17), cadence: nil)) else { return XCTFail("Expected navigation frame") }
-        XCTAssertEqual(navigationOnly.seq, 12); XCTAssertEqual(navigationOnly.nav_id, "nav-1")
+        XCTAssertEqual(navigationOnly.seq, 12); XCTAssertEqual(navigationOnly.nav_id, defaultNavID)
         XCTAssertNil(navigationOnly.ride); XCTAssertNil(navigationOnly.position); XCTAssertNil(navigationOnly.nav)
         _ = session.stopNavigation(at: start.addingTimeInterval(17))
         XCTAssertNil(session.frame(at: start.addingTimeInterval(18), cadence: nil))
@@ -857,5 +881,124 @@ final class MoveSessionTests: XCTestCase {
         XCTAssertEqual(state.summary?.moving_s, 6); XCTAssertEqual(state.summary?.elapsed_s, 7)
         XCTAssertEqual(session.watchMetric(WatchCyclingMetricEnvelope(sequence: 5, observedAt: start.addingTimeInterval(9), workoutID: "next-watch",
             heartRateBPM: nil, activeEnergyKcal: nil, distanceM: nil, elapsedS: 0, cadenceSPM: nil, cyclingSpeedMPS: nil, workoutState: .started, workoutOrigin: .watch), at: start.addingTimeInterval(13)).count, 1)
+    }
+    func testFollowEmitsNavStateStartedWithRevisionAndSkipsDuplicateRevision() throws {
+        var session = MoveSession()
+        let first = session.follow(route(revision: 1, mode: "walking"), at: start)
+        XCTAssertEqual(first.count, 1)
+        let wire = try JSONSerialization.jsonObject(with: AssistantCentralTextWire.move(XCTUnwrap(first.first))) as! [String: Any]
+        XCTAssertEqual(Set(wire.keys), Set(["operation", "nav_id", "state", "at", "revision"]))
+        XCTAssertEqual(wire["state"] as? String, "started")
+        XCTAssertEqual(wire["revision"] as? Int, 1)
+        XCTAssertTrue(session.follow(route(revision: 1, mode: "walking"), at: start.addingTimeInterval(1)).isEmpty)
+        let switched = session.follow(route(revision: 2, mode: "walking"), at: start.addingTimeInterval(2))
+        guard switched.count == 1, case .navState(let rev2) = switched[0] else { return XCTFail("Expected rev 2 started") }
+        XCTAssertEqual(rev2.state, "started"); XCTAssertEqual(rev2.revision, 2)
+        let replacement = NavRoute(nav_id: "nav-2", revision: 1, mode: "walking",
+            destination: .init(name: "终点", lat: 0.001, lng: 0.001), total_m: 100, total_s: 50,
+            steps: [NavStep(index: 0, maneuver: "arrive", instruction: "到达", distance_m: 100, duration_s: 50,
+                polyline: [.init(lat: 0, lng: 0), .init(lat: 0.001, lng: 0.001)])])
+        let replaced = session.follow(replacement, at: start.addingTimeInterval(3))
+        XCTAssertEqual(replaced.count, 2)
+        guard case .navState(let cancelled) = replaced[0], case .navState(let started) = replaced[1] else { return XCTFail() }
+        XCTAssertEqual(cancelled.state, "cancelled"); XCTAssertNil(cancelled.revision)
+        XCTAssertEqual(started.nav_id, "nav-2"); XCTAssertEqual(started.state, "started"); XCTAssertEqual(started.revision, 1)
+    }
+    func testThreeTierAccuracyProjectsIndoorNavigationWithoutRideInflationOrFalseState() throws {
+        // 1. Navigation-only: 25-100m indoor fixes project MoveFrame(position, nav) on pinned step without arrived/off_route.
+        var walk = MoveSession()
+        _ = walk.follow(route(mode: "walking"), at: start)
+        for bad in [100.1, 150.0, -1.0, .nan, .infinity] {
+            XCTAssertTrue(walk.observe(fix(0, lat: 0.001, lng: 0.001, accuracy: bad)).isEmpty)
+        }
+        guard case .frame(let beforeCoarse) = try XCTUnwrap(walk.frame(at: start, cadence: nil)) else { return XCTFail() }
+        XCTAssertNil(beforeCoarse.position); XCTAssertNil(beforeCoarse.nav)
+
+        XCTAssertTrue(walk.observe(fix(1, lat: 0.0005, lng: 0.001, accuracy: 45)).isEmpty)
+        guard case .frame(let indoor) = try XCTUnwrap(walk.frame(at: start.addingTimeInterval(1), cadence: nil)) else { return XCTFail() }
+        XCTAssertEqual(indoor.position?.accuracy_m, 45)
+        XCTAssertEqual(indoor.nav?.step_index, 0)
+        // Even at destination with 100m accuracy, never triggers arrived or step skip.
+        XCTAssertTrue(walk.observe(fix(2, lat: 0.001, lng: 0.001, accuracy: 100)).isEmpty)
+        XCTAssertNotNil(walk.navigation)
+        XCTAssertEqual(walk.navigation?.progress?.step_index, 0)
+        // Repeated coarse off-route fixes never trigger off_route.
+        for second in 3...7 {
+            XCTAssertTrue(walk.observe(fix(Double(second), lat: -0.001, accuracy: 45)).isEmpty)
+        }
+        // >100m fix rejected without overwriting position.
+        XCTAssertTrue(walk.observe(fix(8, lat: 0.001, lng: 0.001, accuracy: 150)).isEmpty)
+        guard case .frame(let afterNoise) = try XCTUnwrap(walk.frame(at: start.addingTimeInterval(8), cadence: nil)) else { return XCTFail() }
+        XCTAssertEqual(afterNoise.position?.accuracy_m, 45)
+
+        // 2. Ride + navigation: coarse 45m fix projects nav but calls ride?.loseFix() without inflating RideStatistics.
+        var combo = MoveSession()
+        _ = combo.startRide(by: "phone", at: start)
+        _ = combo.follow(route(mode: "bicycling"), at: start)
+        _ = combo.observe(fix(0, lng: 0, speed: 18, accuracy: 5))
+        _ = combo.observe(fix(1, lng: 0.00005, speed: 18, accuracy: 5))
+        let distanceBefore = combo.ride!.distance
+        XCTAssertGreaterThan(distanceBefore, 0)
+        XCTAssertTrue(combo.observe(fix(2, lng: 0.001, speed: 60, accuracy: 45)).isEmpty)
+        XCTAssertEqual(combo.ride!.distance, distanceBefore)
+        XCTAssertEqual(combo.ride!.maximum, 18)
+        guard case .frame(let comboFrame) = try XCTUnwrap(combo.frame(at: start.addingTimeInterval(2), cadence: nil)) else { return XCTFail() }
+        XCTAssertEqual(comboFrame.position?.accuracy_m, 45)
+        XCTAssertNotNil(comboFrame.nav)
+        // Next precise fix after coarse break does not integrate across the gap.
+        _ = combo.observe(fix(3, lng: 0.001, speed: 18, accuracy: 5))
+        XCTAssertEqual(combo.ride!.distance, distanceBefore)
+
+        // 3. Ride-only: >20m fixes remain rejected.
+        var rideOnly = MoveSession()
+        _ = rideOnly.startRide(by: "phone", at: start)
+        XCTAssertTrue(rideOnly.observe(fix(1, lng: 0.0001, speed: 20, accuracy: 25)).isEmpty)
+        guard case .frame(let rideFrame) = try XCTUnwrap(rideOnly.frame(at: start.addingTimeInterval(1), cadence: nil)) else { return XCTFail() }
+        XCTAssertNil(rideFrame.position)
+        XCTAssertEqual(rideOnly.ride!.distance, 0)
+    }
+
+    func testFallbackJumpOverPlausibleCeilingIsRejectedAndDirectSpeedCapped() {
+        var statistics = RideStatistics(startedAt: start)
+        statistics.record(fix(0, lng: 0, speed: nil))
+        statistics.record(fix(1, lng: 0.025, speed: nil)) // ~2.78 km in 1 s (~10018 km/h)
+        XCTAssertEqual(statistics.distance, 0)
+        XCTAssertEqual(statistics.maximum, 0)
+        XCTAssertEqual(statistics.moving, 0)
+        statistics.record(fix(2, lng: 0.025, speed: nil))
+        XCTAssertEqual(statistics.distance, 0)
+        statistics.record(fix(3, lng: 0.025, speed: 9275.23))
+        XCTAssertEqual(statistics.maximum, 0)
+        XCTAssertNil(statistics.speedKmh)
+    }
+
+    func testAmapNavigationHandoffConstructsValidURLsAndRejectsInvalidCoordinates() throws {
+        func makeRoute(mode: String, name: String = "西湖断桥", lat: Double = 30.2587, lng: Double = 120.1515) -> NavRoute {
+            NavRoute(nav_id: "nav-amap", revision: 1, mode: mode,
+                destination: .init(name: name, lat: lat, lng: lng), total_m: 500, total_s: 300, steps: [])
+        }
+        let walkURL = try XCTUnwrap(AmapNavigationHandoff.routeURL(for: makeRoute(mode: "walking")))
+        XCTAssertEqual(walkURL.scheme, "iosamap")
+        XCTAssertEqual(walkURL.host, "path")
+        XCTAssertFalse(walkURL.absoluteString.contains("西湖断桥"))
+        let walkItems = Dictionary(uniqueKeysWithValues: try XCTUnwrap(URLComponents(url: walkURL, resolvingAgainstBaseURL: false)?.queryItems).map { ($0.name, $0.value ?? "") })
+        XCTAssertEqual(walkItems["sourceApplication"], "yimi")
+        XCTAssertEqual(walkItems["dlat"], "30.2587")
+        XCTAssertEqual(walkItems["dlon"], "120.1515")
+        XCTAssertEqual(walkItems["dname"], "西湖断桥")
+        XCTAssertEqual(walkItems["dev"], "1")
+        XCTAssertEqual(walkItems["t"], "2")
+
+        let bikeURL = try XCTUnwrap(AmapNavigationHandoff.routeURL(for: makeRoute(mode: "bicycling")))
+        let bikeItems = Dictionary(uniqueKeysWithValues: try XCTUnwrap(URLComponents(url: bikeURL, resolvingAgainstBaseURL: false)?.queryItems).map { ($0.name, $0.value ?? "") })
+        XCTAssertEqual(bikeItems["t"], "3")
+
+        let otherURL = try XCTUnwrap(AmapNavigationHandoff.routeURL(for: makeRoute(mode: "driving")))
+        let otherItems = Dictionary(uniqueKeysWithValues: try XCTUnwrap(URLComponents(url: otherURL, resolvingAgainstBaseURL: false)?.queryItems).map { ($0.name, $0.value ?? "") })
+        XCTAssertEqual(otherItems["t"], "0")
+
+        for (lat, lng) in [(90.1, 0.0), (-90.1, 0.0), (0.0, 180.1), (0.0, -180.1), (Double.nan, 120.0), (30.0, Double.infinity), (30.0, -Double.infinity)] {
+            XCTAssertNil(AmapNavigationHandoff.routeURL(for: makeRoute(mode: "walking", lat: lat, lng: lng)))
+        }
     }
 }

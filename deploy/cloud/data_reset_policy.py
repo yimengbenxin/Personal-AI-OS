@@ -1,3 +1,9 @@
+# AI_NATIVE_SPEC
+# role: infra
+# responsibility: Define RQ-102's fixed data boundary constants classifying kept owner settings/authorizations versus cleared history stores.
+# invariants: Maintains canonical RESET_ID, history epoch/voiceprint paths, KEEP_ROOTS, OWNER_SETTINGS, PAYMENT_KEEP, PG_KEEP, and PG_CLEAR sets.
+# forbidden: Do not classify owner authorizations, effect consents, persona zones, or system credentials as clearable history.
+# entry_usage: Imported across all data_reset_*.py modules and tests as the single source of truth for RQ-102 retention rules.
 """RQ-102's fixed data boundary: the owner keeps settings, authorizations, training and the system itself."""
 import hashlib
 import json

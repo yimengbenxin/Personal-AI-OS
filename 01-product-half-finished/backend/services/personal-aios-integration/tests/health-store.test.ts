@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {mkdtemp,rm,stat,symlink} from 'node:fs/promises';
@@ -17,7 +18,7 @@ const batch=(control='page',samples:HealthBatch['samples']=[],extra:Partial<Heal
 const point=(n=1,v=100):HealthBatch['samples'][number]=>({id:id(n),s:NOW-3600000,e:NOW-3600000,src:0,v});
 async function open(t:test.TestContext){
   const root=await mkdtemp(join(tmpdir(),'paios-health-')),dir=join(root,'health'),store=HealthStore.open(dir,()=>NOW);
-  t.after(async()=>{store.close();await rm(root,{recursive:true,force:true});});return {root,dir,store};
+  scope(t).defer(()=>rm(root,{recursive:true,force:true}));scope(t).defer(()=>{store.close();});return {root,dir,store};
 }
 test('durable replay, conflict, deletion tombstone and restart',async t=>{
   const {dir,store}=await open(t),page=batch('one',[point()]);
@@ -28,7 +29,7 @@ test('durable replay, conflict, deletion tombstone and restart',async t=>{
   const deletion=batch('remove',[],{deleted:[id(1)]});
   assert.deepEqual(store.ingest('owner','phone',deletion),{stored:0,deleted:1});
   assert.deepEqual(store.ingest('owner','phone',deletion),{stored:0,deleted:1});
-  store.close();const reopened=HealthStore.open(dir,()=>NOW+1);t.after(()=>reopened.close());
+  store.close();const reopened=HealthStore.open(dir,()=>NOW+1);scope(t).defer(()=>reopened.close());
   assert.deepEqual(reopened.ingest('owner','phone',page),{stored:1,deleted:0});
   assert.deepEqual(reopened.ingest('owner','phone',batch('late',[point()])),{stored:0,deleted:0});
   assert.equal(reopened.days('owner',steps,'2026-10-09','2026-10-09').length,0);
@@ -126,7 +127,7 @@ test('private database refuses symlink directory and path traversal filename',as
 });
 
 test('dense aggregates fail explicitly; retained rows remain available as bounded raw samples',async t=>{
-  const {dir,store}=await open(t),db=new DatabaseSync(join(dir,'health.sqlite'));t.after(()=>db.close());
+  const {dir,store}=await open(t),db=new DatabaseSync(join(dir,'health.sqlite'));scope(t).defer(()=>db.close());
   db.prepare("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<20001) "+
     "INSERT INTO samples SELECT 'owner',printf('%08x-0000-0000-0000-000000000000',x),'phone','stepCount',?,?,1,NULL,NULL,'phone','UTC',? FROM n")
     .run(NOW-1000,NOW-1000,NOW);

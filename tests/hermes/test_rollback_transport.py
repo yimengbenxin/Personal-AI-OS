@@ -74,7 +74,12 @@ def releases(tmp_path):
     (authority / MODULE).write_text((ROOT / MODULE).read_text())
     # A rendered release always carries .release/; a rollback leaves its receipt there.
     (authority / '.release').mkdir()
+    (authority / '.release/env').write_text('')
     legacy.mkdir(parents=True)
+    contract = json.dumps({'service_roles': json.loads((ROOT / 'deploy/cloud/release-contract.json').read_text())['service_roles']})
+    for target in (authority, legacy):
+        (target / 'deploy/cloud').mkdir(parents=True, exist_ok=True)
+        (target / 'deploy/cloud/release-contract.json').write_text(contract)
     return authority, legacy
 
 
@@ -89,7 +94,10 @@ def test_manual_rollback_to_n12_restores_its_own_legacy_key_environment(tmp_path
     authority, legacy = releases(tmp_path)
     calls, order = [], []
     host = SimpleNamespace(config={}, suffix='', release=lambda name: {'current': authority, 'previous': legacy}[name],
+                           definition=lambda target: {'services': {'gateway': {'image': 'sha256:' + 'a' * 64},
+                                                                   'hermes': {'image': 'sha256:' + 'b' * 64}}},
                            runner=lambda target: compose_runner(home, calls), root=tmp_path, event=lambda *a, **k: None)
+    monkeypatch.setattr(release.release_compose, 'image_id', lambda ref: ref)
     monkeypatch.setattr(release, 'stop_writers', lambda host, run: order.append('stop'))
     monkeypatch.setattr(release, 'point', lambda *args: None)
     monkeypatch.setattr(release, 'restore_front', lambda failed: False)
@@ -110,11 +118,18 @@ def test_watchdog_rollback_retires_before_compose_starts_the_old_build(tmp_path,
     authority, legacy = releases(tmp_path)
     calls = []
     run = compose_runner(home, calls)
-    monkeypatch.setattr(watchdog_platform.subprocess, 'run', lambda args, **options: run(args[args.index('--profile') + 2:]))
+    def run_sub(args, **options):
+        if 'stop' in args:
+            return SimpleNamespace(stdout='')
+        return run(args[args.index('--profile') + 2:])
+    monkeypatch.setattr(watchdog_platform.subprocess, 'run', run_sub)
+    monkeypatch.setattr(release.release_compose, 'image_id', lambda ref: ref)
     monkeypatch.setattr(watchdog_platform, 'restore_front', lambda release, attempt: False)
     monkeypatch.setattr(watchdog_platform, 'point', lambda *args: None)
-    monkeypatch.setitem(sys.modules, 'release_watchdog', SimpleNamespace(release_files=lambda release: {
-        'compose': str(legacy / 'deploy/cloud/compose.yaml'), 'env_file': 'env', 'public_env_file': 'public'}))
+    monkeypatch.setitem(sys.modules, 'release_watchdog', SimpleNamespace(
+        compose_files=lambda compose, env_file: ['-f', str(compose)],
+        release_files=lambda release: {
+            'compose': str(legacy / 'deploy/cloud/compose.yaml'), 'env_file': 'env', 'public_env_file': 'public'}))
     class Started(Exception):
         pass
     def execute(command, args, environment):
@@ -123,8 +138,12 @@ def test_watchdog_rollback_retires_before_compose_starts_the_old_build(tmp_path,
     platform = watchdog_platform.Platform(tmp_path)
     platform.lock = SimpleNamespace(fileno=lambda: 0)
     monkeypatch.setattr(watchdog_platform.os, 'set_inheritable', lambda *args: None)
+    previous_compose = tmp_path / 'previous.compose.json'
+    previous_compose.write_text(json.dumps({'services': {
+        'gateway': {'image': 'sha256:' + 'a' * 64}, 'hermes': {'image': 'sha256:' + 'b' * 64}}}))
     record = {'candidate_release': str(authority), 'previous_release': str(legacy), 'root': str(tmp_path),
-              'release_id': 'watchdog-transport', 'project': 'paios', 'previous_compose': 'compose.yaml', 'profile': 'production',
+              'release_id': 'watchdog-transport', 'project': 'paios', 'previous_compose': str(previous_compose),
+              'profile': 'production', 'profiles': ['production'],
               'services': [{'service': 'gateway'}, {'service': 'hermes'}]}
     (tmp_path / 'current').symlink_to(authority)
     (tmp_path / 'previous').symlink_to(legacy)

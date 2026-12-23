@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: infra
+ * responsibility: Sign room-scoped LiveKit tokens using resolved secrets.
+ * invariants: The project URL and media grants are validated before signing.
+ * forbidden: Do not expose signing material or widen requested grants.
+ * entry_usage: Use createLiveKitCloudTokenSigner(options).sign(input).
+ */
 import { AccessToken, TrackSource, type VideoGrant } from 'livekit-server-sdk';
 
 const OPAQUE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;

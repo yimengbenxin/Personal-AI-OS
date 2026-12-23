@@ -1,4 +1,4 @@
-"""The explicit checker returns platform decisions without waiting for a native callback."""
+"""The explicit effect tool is revoke-only and delegates durable state to the platform."""
 import json
 from io import BytesIO
 from types import SimpleNamespace
@@ -22,7 +22,8 @@ def gate(monkeypatch, native_runtime):
         state.calls.append(body)
         if not state.owner:
             raise PermissionError('OWNER_REQUEST_REQUIRED')
-        return {'status': 'send_via_capability'}
+        assert body.get('action') == 'revoke'
+        return {'status': 'revoked', 'recipient': body['effect']['recipient'], 'task_type': body['effect']['task_type']}
 
     state.provider = SimpleNamespace(_request=Mock(side_effect=request),
         _gateway_request=lambda operation, body: {'context': {
@@ -31,16 +32,23 @@ def gate(monkeypatch, native_runtime):
         state.tools[name] = (schema, handler)
         return object()
     effects.register(SimpleNamespace(register_tool=register_tool), state.provider)
-    state.explicit = lambda effect, session='session-one', call='call-one': json.loads(native_runtime.execute(
-        'paios_effect_check', {'effect': effect}, lambda args: state.tools['paios_effect_check'][1](args),
+    state.explicit = lambda args, session='session-one', call='call-one': json.loads(native_runtime.execute(
+        'paios_effect_check', args, lambda value: state.tools['paios_effect_check'][1](value),
         session_id=session, tool_call_id=call))
     return state
 
 
-def test_explicit_send_check_directs_the_model_to_the_real_send(gate):
-    effect = {'kind': 'send', 'recipient': 'email:fixture@example.com', 'task_type': 'message.text', 'requested': True}
-    assert gate.explicit(effect) == {'allowed': False, 'reason': '请直接调用发送能力包，首次发送时平台会确认。'}
+def test_explicit_tool_schema_is_revoke_only_and_sends_revoke_action(gate):
+    schema, _ = gate.tools['paios_effect_check']
+    assert schema['parameters']['required'] == ['recipient', 'task_type']
+    assert 'effect' not in schema['parameters']['properties']
+    assert schema['parameters']['properties']['action'] == {'type': 'string', 'enum': ['revoke']}
+    result = gate.explicit({'recipient': 'wechat:测试联系人', 'task_type': 'message.text'})
+    assert result == {'revoked': True, 'recipient': 'wechat:测试联系人', 'task_type': 'message.text'}
     assert len(gate.calls) == 1 and not gate.prompts
+    assert gate.calls[0]['action'] == 'revoke'
+    assert gate.calls[0]['effect'] == {'kind': 'send', 'recipient': 'wechat:测试联系人',
+                                       'task_type': 'message.text', 'requested': True}
     assert 'approved' not in gate.calls[0]
 
 
@@ -50,24 +58,17 @@ def test_legacy_direct_sender_is_retired(gate):
     assert not gate.calls
 
 
-def test_revoked_checks_block_execution_and_explicit_revocation_reports_the_scope(gate, native_runtime):
-    effect = {'kind': 'send', 'recipient': 'wechat:测试联系人', 'task_type': 'message.text', 'requested': True}
-    gate.provider._request.side_effect = None
-    gate.provider._request.return_value = {'status': 'revoked', 'recipient': effect['recipient'], 'task_type': effect['task_type']}
-    assert gate.explicit(effect) == {'allowed': False, 'reason': '授权已撤销'}
-    args = {'action': 'revoke', 'effect': effect}
-    result = json.loads(native_runtime.execute('paios_effect_check', args, lambda value: gate.tools['paios_effect_check'][1](value),
-                                               session_id='session-one', tool_call_id='revoke'))
-    assert result == {'revoked': True, 'recipient': effect['recipient'], 'task_type': effect['task_type']}
-    assert gate.provider._request.call_args.args[1]['action'] == 'revoke'
-    gate.provider._request.return_value = {'status': 'send_kind_required'}
-    assert gate.explicit(effect) == {'allowed': False, 'reason': '请按实际发送内容使用 message.text 或 message.file 重新检查'}
+def test_invalid_action_or_missing_scope_is_blocked_without_calling_server(gate):
+    assert gate.explicit({'action': 'check', 'recipient': 'wechat:测试联系人', 'task_type': 'message.text'}) == {
+        'allowed': False, 'reason': 'EFFECT_ACTION_INVALID'}
+    assert gate.explicit({'recipient': '', 'task_type': 'message.text'})['allowed'] is False
+    assert not gate.calls
 
 
 @pytest.mark.parametrize('error', [ConnectionError('synthetic'), HTTPError('http://127.0.0.1', 403, 'synthetic', {},
     BytesIO(b'{"error_code":"OWNER_REQUEST_REQUIRED"}'))])
 def test_unavailable_or_unauthorized_authority_never_allows(gate, error):
     gate.provider._request.side_effect = error
-    result = gate.explicit({'kind': 'send', 'recipient': 'email:fixture@example.com', 'task_type': 'message.text', 'requested': True})
+    result = gate.explicit({'recipient': 'email:fixture@example.com', 'task_type': 'message.text'})
     assert result['allowed'] is False
     assert result['reason'].startswith(('EFFECT_CONSENT_UNAVAILABLE', 'OWNER_REQUEST_REQUIRED'))

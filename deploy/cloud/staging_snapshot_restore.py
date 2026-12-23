@@ -1,3 +1,9 @@
+# AI_NATIVE_SPEC
+# role: infra
+# responsibility: Restore encrypted production snapshots into the staging profile, qualify the restored stack, and retain accepted envelopes.
+# invariants: Restricts rehearsal workspaces to tmpfs <= 4 GiB, preserves target staging model-settings authorities, and runs capability/watchdog checks.
+# forbidden: Do not overwrite production volumes, leak staging secrets, or retain unverified snapshot envelopes.
+# entry_usage: Imported by staging snapshot workflows and release staging qualification tests.
 """Restore and qualify the existing staging profile, then retain accepted envelopes."""
 from datetime import datetime, timezone
 import json
@@ -16,11 +22,18 @@ from staging_snapshot_transfer import NAME, decrypt, retain
 from staging_model_settings import load_projections, receipt as projection_receipt
 from migrate import cloud_file_names
 from release_checks import capabilities, task_watchdog
-from release_migrations import release_contract
+from release_migrations import release_contract, service_roles
 
 TARGETS = ('owner-data', 'hermes-home', 'errands', 'postgres')
 PRESERVED = ('model-settings-authority', 'model-settings-projections')
-STAGE_START = ('gateway-staging', 'hermes-staging', 'livekit-staging', 'workshop-staging', 'workshop-link-staging')
+
+
+def stage_units(stack):
+    """Return staging-only unit services declared in release-contract.json service_roles."""
+    staging = {name: service for name, service in stack.definition['services'].items()
+               if name.endswith('-staging') and 'staging' in service.get('profiles', [])
+               and 'production' not in service['profiles']}
+    return [name for name, role in service_roles(stack.release_root(), staging).items() if role.startswith('unit:')]
 
 
 def rehearsal_volume(root, name):
@@ -74,6 +87,7 @@ def rehearse(settings, settings_path, snapshot):
         result = subprocess.run(['docker', 'image', 'inspect', '--format', '{{json .Config.Volumes}}', stack.image],
                                 check=True, capture_output=True, text=True)
         used_volumes, stage_count, image_volumes = set(), 0, {stack.image: json.loads(result.stdout) or {}}
+        expected_started = {*stage_units(stack), 'livekit-staging', 'postgres-staging', 'front-staging'}
         for name, service in definition['services'].items():
             if 'staging' not in service.get('profiles', []) and name != 'task-watchdog-token-staging':
                 continue
@@ -100,7 +114,7 @@ def rehearse(settings, settings_path, snapshot):
                         raise ValueError('Rehearsal model assets must be read-only')
                 if mount['type'] == 'bind' and not Path(source_path).resolve().is_relative_to(root):
                     raise ValueError('Rehearsal bind is outside the task directory: ' + name)
-            if name in (*STAGE_START, 'postgres-staging', 'front-staging'):
+            if name in expected_started:
                 image = service['image']
                 if image not in image_volumes:
                     result = subprocess.run(['docker', 'image', 'inspect', '--format', '{{json .Config.Volumes}}', image],
@@ -182,8 +196,10 @@ def preflight(stack, settings):
     production_secrets = {Path(m['source']).resolve() for service in services.values()
                           if 'production' in service.get('profiles', []) for m in service.get('volumes', [])
                           if m['target'].startswith('/run/secrets/')}
-    for name in ('gateway', 'hermes', 'postgres', 'front', 'livekit', 'workshop'):
-        service = services[name + '-staging']
+    checked = list(dict.fromkeys([*stage_units(stack), 'postgres-staging', 'front-staging', 'livekit-staging']))
+    for service_name in checked:
+        name = service_name.removesuffix('-staging')
+        service = services[service_name]
         if 'staging' not in service.get('profiles', []) or 'production' in service['profiles']:
             raise ValueError('Restore services must belong only to the staging profile')
         if not re.search(r'(?:@sha256:|^sha256:)[a-f0-9]{64}$', service['image']):
@@ -308,16 +324,18 @@ def restore(settings, snapshot, replace, lock=None, inventory=None, smoke=False,
                          '/work/staging-projection.json', '/restore/home', '/restore/projections'], work,
                         [(stack.volume('hermes-home'), '/restore/home'),
                          (stack.volume('model-settings-projections'), '/restore/projections')])
+            units = stage_units(stack)
+            image_names = list(dict.fromkeys([*(name.removesuffix('-staging') for name in units), 'postgres', 'front', 'livekit']))
             result = {**manifest, 'snapshot': snapshot.name, 'restored_postgres_rows': restored_rows,
                       'postgres_source_counts_verified': not unfrozen,
                       'core_profile_included': profile,
                       'stores_verified': True, 'regression_passed': False,
                       'model_settings': projection_receipt(projection),
                       'candidate_images': {name: stack.definition['services'][name + '-staging']['image']
-                                           for name in ('gateway', 'hermes', 'postgres', 'front', 'livekit', 'workshop')}}
+                                           for name in image_names}}
             receipt.write_text(json.dumps(result, indent=2))
-            start = list(STAGE_START)
-            if 'task-watchdog-staging' in stack.definition['services']:
+            start = [name for name in units if name != 'task-watchdog-staging'] + ['livekit-staging']
+            if 'task-watchdog-staging' in units:
                 try:
                     stack.run(['run', '--rm', '--no-deps', '-T', '--pull', 'never', 'task-watchdog-token-staging'])
                 except subprocess.CalledProcessError as error:
@@ -375,10 +393,7 @@ def restore(settings, snapshot, replace, lock=None, inventory=None, smoke=False,
                 result['regression_passed'] = True
             receipt.write_text(json.dumps(result, indent=2))
         except BaseException:
-            services = ['gateway-staging', 'hermes-staging']
-            if 'task-watchdog-staging' in stack.definition['services']:
-                services.append('task-watchdog-staging')
-            stack.run(['stop'] + services)
+            stack.run(['stop'] + stage_units(stack))
             raise
     if smoke:
         print('Restore smoke passed; full regression has not run; receipt: ' + str(receipt))

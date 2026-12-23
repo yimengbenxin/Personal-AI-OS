@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { promises as fs } from 'node:fs';
@@ -30,7 +31,7 @@ const samples = (base: Float32Array, n: number, cosine = 0.95, seed = 1) =>
   Array.from({length: n}, (_, i) => ({embedding: near(base, cosine, seed + i), speech_ms: 2500}));
 async function setup(t: test.TestContext, options: ConstructorParameters<typeof VoiceprintRegistry>[2] = {}, model = MODEL, frameIds: string[] = []) {
   const root = await fs.mkdtemp(join(tmpdir(), 'paios-voiceprint-'));
-  t.after(() => fs.rm(root, {recursive: true, force: true}));
+  scope(t).defer(() => fs.rm(root, {recursive: true, force: true}));
   const storage = new PosixStorage(root);
   const frameStore = frameIds.length ? await VisualMemory.open(join(root,'visual'), {
     embedImage:async()=>[],embedQuery:async()=>[],describe:async()=>({caption:'',ocr:''})}) : undefined;
@@ -40,7 +41,7 @@ async function setup(t: test.TestContext, options: ConstructorParameters<typeof 
     const insert=frameDb.prepare("INSERT INTO frames(principal_id,device_id,frame_id,captured_ms,original,thumbnail,signature,keyframe,bytes,state,frame_key) VALUES('owner','fixture',?,0,'','',?,0,0,'indexing',?)");
     for(const frame of frameIds)insert.run(frame,Buffer.alloc(64),frame);
     frameDb.exec("UPDATE frames SET state='ready'");
-    t.after(async()=>{frameDb.close();await frameStore!.close();});
+    scope(t).defer(async()=>{frameDb.close();await frameStore!.close();});
   }
   const open = (m = model, o = options) => {const registry=new VoiceprintRegistry(storage,m,o);registry.setVisualMemory(frameStore);return registry;};
   return {root, storage, open, registry: open(), frameDb, frameStore};
@@ -471,7 +472,7 @@ test('new plaintext registry remains readable and enrollable by deployed 0dd85cf
   await registry.enrollOwner({speaker_model:MODEL, channel:'phone_app', mode:'replace', purpose:'conversation', samples:samples(voice(212),5), at:AT});
   await registry.close();
   const directory = await fs.mkdtemp(join(tmpdir(), 'paios-rollback-reader-'));
-  t.after(() => fs.rm(directory, {recursive:true, force:true}));
+  scope(t).defer(() => fs.rm(directory, {recursive:true, force:true}));
   const sourceRoot = fileURLToPath(new URL('../src/', import.meta.url));
   const legacy = execFileSync('git', ['show', '0dd85cf4:01-product-half-finished/backend/services/personal-aios-integration/src/voiceprint/registry.ts'], {encoding:'utf8'});
   const file = join(directory, 'registry.ts');

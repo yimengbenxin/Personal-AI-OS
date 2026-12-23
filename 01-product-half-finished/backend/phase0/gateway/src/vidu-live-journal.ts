@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: core
+ * responsibility: Persist outstanding Vidu lives and reconcile remote retirement.
+ * invariants: Retirement shares in-flight work per live ID and preserves route revisions for cleanup.
+ * forbidden: Do not forget a live solely because its socket closed.
+ * entry_usage: Use createViduLiveJournal(path, routes) to remember lives, retire them and reconcile after restart.
+ */
 import {randomUUID} from 'node:crypto';
 import {createRequire} from 'node:module';
 import {closeSync,fsyncSync,mkdirSync,openSync,readFileSync,renameSync,writeFileSync} from 'node:fs';

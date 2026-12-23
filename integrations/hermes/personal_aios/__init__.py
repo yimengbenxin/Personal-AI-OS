@@ -137,4 +137,4 @@ from .self_observe import scrub_value
 from .skill_registry import dispatch
 from .watch import query_result
 from .workshop_capability import draft_files, local_discovery
-from .workshop_environment import WorkshopEnvironmentProvider
+from .workshop_environment import WorkshopEnvironmentProvider, workshop_ssh_argv

@@ -12,13 +12,18 @@ enum DesktopCallError: LocalizedError, Equatable {
 final class DesktopCallEngine {
     let coordinator: AssistantSessionCoordinator
 
-    init(coordinator: AssistantSessionCoordinator) { self.coordinator = coordinator }
+    let silentAudioMode: Bool
+
+    init(coordinator: AssistantSessionCoordinator, silentAudioMode: Bool = false) {
+        self.coordinator = coordinator
+        self.silentAudioMode = silentAudioMode
+    }
 
     /// Video means the owner's camera. Vidu remains an independent, explicitly selected output.
     @discardableResult
     func start(video: Bool) async throws -> Bool {
         // LiveKit's default capture requests platform AEC and noise suppression on macOS too.
-        try AudioManager.shared.setPlatformVoiceProcessingAllowed(true)
+        try AudioManager.shared.setPlatformVoiceProcessingAllowed(!silentAudioMode)
         return try await coordinator.startCall(video: false, camera: video,
                                                startIntent: AssistantStartIntent(userInitiated: true), location: nil)
     }

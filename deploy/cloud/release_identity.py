@@ -11,11 +11,11 @@ import re
 import subprocess
 
 import release_checks
+import release_migrations
 import release_transfer
 from staging_config import contract_config
 
 FIELDS = ('commit', 'native_tree', 'service_images', 'skill_catalog', 'package_registry', 'config_schema', 'snapshot_at')
-SERVICES = {'gateway', 'hermes', 'front', 'workshop', 'workshop-link', 'release-watchdog', 'postgres', 'livekit'}
 
 # Metadata-only native discovery: never call discover_plugins(), which executes packages.
 NATIVE = r'''
@@ -137,6 +137,9 @@ def capture(host, *, snapshot_required=True, roles_required=True):
     run = host.runner(current)
     definition = host.definition(current)
     suffix = host.suffix
+    roles = release_migrations.service_roles(current, definition['services'])
+    tracked = ({name.removesuffix('-staging') for name, role in roles.items() if role.startswith('unit:')}
+               | {'front', 'postgres', 'livekit', 'release-watchdog'})
     images, stopped, dormant_watchdog = {}, {}, {}
     for row in release_checks.containers(run):
         service = row['Config']['Labels']['com.docker.compose.service']
@@ -177,8 +180,8 @@ def capture(host, *, snapshot_required=True, roles_required=True):
               'cloud_shape': config_shape(json.loads(Path(config_file).read_text()))}
     return {'schema': 'paios.production-state.v1', 'commit': host.commit(current), 'release': current.name,
             'images': role_images, 'inactive_roles': inactive_roles,
-            'service_images': {name: image for name, image in sorted({**dormant_watchdog, **images}.items()) if name in SERVICES},
-            'auxiliary_service_images': {name: image for name, image in sorted(images.items()) if name not in SERVICES},
+            'service_images': {name: image for name, image in sorted({**dormant_watchdog, **images}.items()) if name in tracked},
+            'auxiliary_service_images': {name: image for name, image in sorted(images.items()) if name not in tracked},
             **native, 'config_schema': schema,
             'source': json.loads((current / '.release/source.json').read_text()),
             **observe_snapshot(host, current, snapshot_required), 'published_at': datetime.now(timezone.utc).isoformat()}

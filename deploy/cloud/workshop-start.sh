@@ -33,6 +33,11 @@ install -d -m 700 /var/lib/workshop-ssh
 if [ ! -f /var/lib/workshop-ssh/host_ed25519 ]; then
     ssh-keygen -q -t ed25519 -N '' -f /var/lib/workshop-ssh/host_ed25519
 fi
+if [ -d /run/workshop-trust ]; then
+    printf 'workshop %s\n' "$(cat /var/lib/workshop-ssh/host_ed25519.pub)" > /run/workshop-trust/.known_hosts.tmp
+    chmod 644 /run/workshop-trust/.known_hosts.tmp
+    mv /run/workshop-trust/.known_hosts.tmp /run/workshop-trust/known_hosts
+fi
 # The trusted broker retains namespace/identity capabilities; tasks drop ALL capabilities.
 # Neither broker nor tasks can change the initialized firewall.
 exec setpriv --inh-caps=-all --ambient-caps=-all --bounding-set=-net_admin /usr/sbin/sshd -D -e -f /run/workshop-sshd.conf

@@ -14,15 +14,19 @@ final class WeChatPreviewTests: XCTestCase {
         XCTAssertEqual(sqlite3_exec(db, "CREATE TABLE app(app_id INTEGER, identifier TEXT); CREATE TABLE record(rec_id INTEGER PRIMARY KEY, app_id INTEGER, uuid BLOB, data BLOB, delivered_date REAL); INSERT INTO app VALUES(1,'com.tencent.xinWeChat'),(2,'com.example.other'); PRAGMA journal_mode=WAL;", nil, nil, nil), SQLITE_OK)
         return (root, database)
     }
-    private func insert(_ database: URL, record: Int, app: Int = 1, title: String, body: Any? = "明天下午几点见？") throws {
+    private func insert(_ database: URL, record: Int, app: Int = 1, title: String, subtitle: Any? = nil, body: Any? = "明天下午几点见？") throws {
+        var request: [String: Any] = ["titl": title]
+        if let subtitle { request["subt"] = subtitle }
+        request["body"] = body
+        let plist = try PropertyListSerialization.data(fromPropertyList: ["req": request], format: .binary, options: 0)
+        try insertBlob(database, record: record, app: app, blob: plist)
+    }
+    private func insertBlob(_ database: URL, record: Int, app: Int = 1, blob: Data?) throws {
         var db: OpaquePointer?
         XCTAssertEqual(sqlite3_open(database.path, &db), SQLITE_OK)
         defer { sqlite3_close(db) }
-        var request: [String: Any] = ["titl": title]
-        request["body"] = body
-        let plist = try PropertyListSerialization.data(fromPropertyList: ["req": request], format: .binary, options: 0)
-        let hex = plist.map { String(format: "%02x", $0) }.joined()
-        let sql = "INSERT INTO record VALUES(\(record),\(app),X'\(String(format: "%032x", record))',X'\(hex)',\(start.timeIntervalSinceReferenceDate + Double(record)))"
+        let value = blob.map { "X'" + $0.map { String(format: "%02x", $0) }.joined() + "'" } ?? "NULL"
+        let sql = "INSERT INTO record VALUES(\(record),\(app),X'\(String(format: "%032x", record))',\(value),\(start.timeIntervalSinceReferenceDate + Double(record)))"
         XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
     }
     func testExactScopeAndHiddenBodyWithoutReadingOtherApps() throws {
@@ -104,5 +108,21 @@ final class WeChatPreviewTests: XCTestCase {
         XCTAssertEqual(second.cursor.record, 6)
         XCTAssertEqual(Set((first.previews + second.previews).map(\.id)).count, 6)
         XCTAssertTrue((first.previews + second.previews).allSatisfy { $0.body.count == 8192 })
+    }
+    func testOversizedBlobAndOversizedFieldsAdvanceCursorWithoutBlockingSubsequentNotifications() throws {
+        let (root, database) = try fixture()
+        defer { try? FileManager.default.trashItem(at: root, resultingItemURL: nil) }
+        try insertBlob(database, record: 1, blob: Data(repeating: 0x41, count: 270_000))
+        try insertBlob(database, record: 2, blob: nil)
+        try insert(database, record: 3, title: "林可", body: String(repeating: "长", count: 8193))
+        try insert(database, record: 4, title: "林可", subtitle: String(repeating: "副", count: 513), body: "正常长度")
+        try insert(database, record: 5, title: "林可", body: "正常到达的通知")
+        let reader = WeChatNotificationReader(database: database)
+        let page = try reader.read(after: WeChatPreviewCursor(since: start), chats: ["林可"])
+        XCTAssertEqual(page.previews.map(\.body), ["正常到达的通知"])
+        XCTAssertEqual(page.cursor.record, 5)
+        let next = try reader.read(after: page.cursor, chats: ["林可"])
+        XCTAssertTrue(next.previews.isEmpty)
+        XCTAssertEqual(next.cursor.record, 5)
     }
 }

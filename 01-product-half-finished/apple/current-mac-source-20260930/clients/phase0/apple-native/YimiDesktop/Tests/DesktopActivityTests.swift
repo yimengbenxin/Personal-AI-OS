@@ -231,4 +231,232 @@ extension DesktopActivityTests {
             XCTAssertEqual(model.chatEntries.map(\.id), ["call-ordered", "message-typed", "call-ordered/section-0-main_agent"])
         }
     }
+
+    func testDockMenuIncludesVoiceConfirmationsAndDelegateSyncsAppActiveAndVoicePanel() async throws {
+        let (model, folder) = try model(); defer { try? FileManager.default.trashItem(at: folder, resultingItemURL: nil) }
+        let delegate = DesktopApplicationDelegate()
+        delegate.bind(model)
+
+        var state = try consumer()
+        let confirmationID = String(repeating: "d", count: 64)
+        try state.accept(AssistantCentralTextWire.decode(JSONSerialization.data(withJSONObject: [
+            "schema_version": "paios.central.text-envelope.v1",
+            "session_id": "session-fixture-1",
+            "operation": "voice_confirmations",
+            "confirmations": [[
+                "confirmation_id": confirmationID,
+                "event_id": "d:" + String(repeating: "e", count: 64),
+                "expires_in_ms": 60000,
+                "kind": "native_approval",
+                "purpose": "send",
+                "text": "首次发给小王"
+            ]]
+        ])))
+        await model.accept(state)
+        model.confirmations = [CentralPendingConfirmation(confirmation_id: "remote-confirm", kind: "native_approval",
+            text: "手机上的付款确认", expires_in_ms: 60000, answer_on: "phone")]
+
+        let dockMenu = try XCTUnwrap(delegate.applicationDockMenu(NSApplication.shared))
+        let confirmItem = try XCTUnwrap(dockMenu.items.first { $0.title.hasPrefix("等你确认") })
+        XCTAssertEqual(confirmItem.title, "等你确认（2）")
+        let submenuTitles = confirmItem.submenu?.items.map(\.title) ?? []
+        XCTAssertTrue(submenuTitles.contains("首次发给小王"))
+        XCTAssertTrue(submenuTitles.contains("手机上的付款确认"))
+
+        await model.setAppActive(true)
+        XCTAssertTrue(model.appActive)
+        delegate.applicationDidResignActive(Notification(name: NSApplication.didResignActiveNotification))
+        for _ in 0..<100 where model.appActive { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertFalse(model.appActive)
+
+        // DesktopVoicePanel registers .voiceCancel once in init, crosses the 250 ms recording threshold without re-registering,
+        // and closes the quick-input panel on didResignKeyNotification.
+        var cancelRegistrations = 0
+        model.connected = true
+        let voicePanel = DesktopVoicePanel(model: model) { _ in cancelRegistrations += 1 }
+        XCTAssertEqual(cancelRegistrations, 1)
+        voicePanel.keyDown()
+        try await Task.sleep(for: .milliseconds(280))
+        voicePanel.keyUp()
+        voicePanel.close()
+        XCTAssertEqual(cancelRegistrations, 1)
+        voicePanel.keyDown()
+        voicePanel.keyUp()
+        XCTAssertEqual(cancelRegistrations, 1)
+        let activePanel = try XCTUnwrap(voicePanel.activePanel)
+        NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: activePanel)
+        for _ in 0..<100 where voicePanel.activePanel != nil { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertNil(voicePanel.activePanel)
+        voicePanel.close()
+    }
+
+    func testBackgroundHoldToTalkCapturesVoiceWithoutResumingPendingOrIncomingCameraCapture() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.trashItem(at: folder, resultingItemURL: nil) }
+
+        let permissions = ActivityAuthorizedPermissions()
+        let model = try DesktopAppModel(desktop: FakeDesktopControl(), storeURL: folder,
+                                        hostSideServicesEnabled: false, mediaPermissions: permissions)
+        let room = BackgroundVoiceAndCameraRoom()
+        let realtime = LiveKitSessionAdapter(roomOperator: room)
+        let coordinator = AssistantSessionCoordinator(
+            bootstrapProvider: ActivityVoiceBootstrap(),
+            realtime: realtime,
+            mediaPermissions: permissions,
+            locationService: DesktopLocationProvider(),
+            receipts: AppleReceiptStore(),
+            contactsSync: AssistantContactsSync(source: permissions),
+            ownerDataPairing: { nil },
+            localWakeCapture: ({}, {}),
+            voiceSendConfirmationWait: 1,
+            voiceTurnSleep: { _ in try await Task.sleep(for: .milliseconds(5)) },
+            careIdentity: { nil }
+        )
+        model.session = coordinator
+        model.sessionRealtime = realtime
+        await coordinator.setObserver { snapshot in Task { @MainActor in await model.accept(snapshot) } }
+        await coordinator.setCentralTextObserver { consumer in Task { @MainActor in await model.accept(consumer) } }
+        try await coordinator.start(AssistantStartIntent(userInitiated: true))
+        for _ in 0..<200 where !model.connected { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(model.connected)
+
+        await model.setAppActive(false)
+        XCTAssertFalse(model.appActive)
+
+        // 1. A camera_capture_once arriving while inactive fails with CAMERA_APP_INACTIVE and remains pending until foreground.
+        let pendingFrameID = "01900000-0000-7000-8000-000000000011"
+        let duringPTTFrameID = "01900000-0000-7000-8000-000000000012"
+        let deadlineMs = Int64(Date().addingTimeInterval(60).timeIntervalSince1970 * 1000)
+        try await room.emitCentral(["operation": "camera_capture_once", "frame_id": pendingFrameID,
+                                    "camera": "front", "expires_at_ms": deadlineMs])
+        for _ in 0..<200 {
+            if (await room.operations()).contains("camera_capture_failed") { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let initialCaptures = await room.capturedFrames
+        let initialSnapshot = await coordinator.presentationSnapshot()
+        XCTAssertTrue(initialCaptures.isEmpty)
+        XCTAssertFalse(initialSnapshot.cameraRequestVisible)
+
+        // 2. Background ⌥ Space hold-to-talk acquires microphone & sends speech WITHOUT promoting coordinator.setAppActive(true).
+        await model.holdStart()
+        XCTAssertTrue(model.listening)
+        let micAfterHoldStart = await room.microphoneChanges
+        XCTAssertEqual(micAfterHoldStart, [true])
+        let rawOpID = await room.lastVoiceOpenOperationID()
+        let opID = try XCTUnwrap(rawOpID)
+
+        // Even another camera_capture_once during active background hold-to-talk must NOT capture a frame.
+        try await room.emitCentral(["operation": "camera_capture_once", "frame_id": duringPTTFrameID,
+                                    "camera": "front", "expires_at_ms": deadlineMs])
+        let midHoldCaptures = await room.capturedFrames
+        let midHoldSnapshot = await coordinator.presentationSnapshot()
+        XCTAssertTrue(midHoldCaptures.isEmpty, "Background hold-to-talk must never bypass the camera privacy gate")
+        XCTAssertFalse(midHoldSnapshot.cameraRequestVisible)
+
+        let digest = String(repeating: "a", count: 64)
+        try await room.emitCentral(["operation": "voice_status", "operation_id": opID, "source_status": "recording"])
+        let ending = Task { await model.holdEnd() }
+        for _ in 0..<200 {
+            if (await room.operations()).contains("voice_commit") { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try await room.emitCentral(["operation": "voice_status", "operation_id": opID,
+                                    "source_status": "pending", "event_id": "bg-voice-event"])
+        try await room.emitCentral(["operation": "voice_status", "operation_id": opID, "source_status": "candidates",
+                                    "candidates": [["candidate_ref": "voice-candidate:bg", "candidate_revision": digest,
+                                                    "window_ref": "voice-window:bg", "selected_input_sha256": digest,
+                                                    "authorization": "unknown", "kind": "transcript",
+                                                    "transcript": "后台按住说话", "transcript_sha256": digest]]])
+        await ending.value
+        for _ in 0..<200 {
+            if (await room.operations()).contains("voice_send") { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let micAfterHoldEnd = await room.microphoneChanges
+        let afterHoldCaptures = await room.capturedFrames
+        XCTAssertEqual(micAfterHoldEnd, [true, false])
+        XCTAssertTrue(afterHoldCaptures.isEmpty)
+        XCTAssertEqual(model.timeline.last?.text, "后台按住说话")
+
+        // 3. Real foreground activation still resumes the pending camera request, proving the camera transport was live.
+        await model.setAppActive(true)
+        for _ in 0..<200 {
+            if !(await room.capturedFrames).isEmpty { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let foregroundCaptures = await room.capturedFrames
+        XCTAssertEqual(foregroundCaptures, [pendingFrameID])
+        await coordinator.endCameraRequest()
+        _ = await coordinator.stop()
+    }
+}
+
+private struct ActivityAuthorizedPermissions: MediaPermissionProviding, AssistantContactsReading {
+    func requestAccess() async throws { throw AssistantContactsFailure.permission }
+    func snapshot() async throws -> AssistantContactsSnapshot { throw AssistantContactsFailure.permission }
+    func snapshot() async -> AssistantMediaPermissionSnapshot {
+        AssistantMediaPermissionSnapshot(camera: .authorized, microphone: .authorized)
+    }
+    func authorize(source: AssistantMediaSource, userInitiated: Bool) async throws -> AssistantPermissionStatus {
+        .authorized
+    }
+}
+
+private actor ActivityVoiceBootstrap: AssistantBootstrapProviding {
+    func bootstrap(for intent: AssistantStartIntent) async throws -> AssistantConnectionDetails {
+        AssistantConnectionDetails(serverURL: URL(string: "wss://example.test")!, roomName: "room", participantToken: "fixture",
+            capabilities: AssistantMediaCapabilities(publishableSources: [.microphone, .camera], canPublishData: true))
+    }
+    func centralTransportBinding() async throws -> CentralTransportBinding? {
+        CentralTransportBinding(sessionID: "bg-voice-session", deviceID: "mac", connectionEpoch: "1",
+            expectedGatewayIdentity: "gateway", maxPacketBytes: 12_288, deviceClass: "mac")
+    }
+    func stop(_ context: AssistantStopContext) async throws -> AssistantRemoteStopResult {
+        AssistantRemoteStopResult(confirmed: true, opaqueReference: nil)
+    }
+}
+
+private actor BackgroundVoiceAndCameraRoom: LiveKitRoomOperating, AssistantCameraRequestTransport {
+    private var events: (@Sendable (AssistantRealtimeEvent) -> Void)?
+    private(set) var microphoneChanges: [Bool] = []
+    private(set) var capturedFrames: [String] = []
+    private var packets: [[String: Any]] = []
+
+    func connect(_ request: AssistantRealtimeConnectRequest, attemptID: UInt64,
+                 events: @escaping @Sendable (AssistantRealtimeEvent) -> Void) async throws {
+        self.events = events
+        let ready = try JSONSerialization.data(withJSONObject: [
+            "schema_version": AssistantCentralTextWire.schema,
+            "session_id": request.centralBinding!.sessionID,
+            "operation": "ready"
+        ])
+        events(.centralText(try AssistantCentralTextWire.decode(ready)))
+        events(.connected)
+        events(.encryptionActive)
+    }
+    func emitCentral(_ fields: [String: Any]) throws {
+        var payload = fields
+        payload["schema_version"] = AssistantCentralTextWire.schema
+        payload["session_id"] = "bg-voice-session"
+        let bytes = try JSONSerialization.data(withJSONObject: payload)
+        events?(.centralText(try AssistantCentralTextWire.decode(bytes)))
+    }
+    func setMedia(source: AssistantMediaSource, enabled: Bool, userInitiated: Bool, keepPublished: Bool, attemptID: UInt64) async throws {
+        if source == .microphone { microphoneChanges.append(enabled) }
+    }
+    func captureRequestedFrame(frameID: String, camera: String) async throws {
+        capturedFrames.append(frameID)
+    }
+    func currentDataBinding(attemptID: UInt64) async throws -> AssistantLiveKitDataBinding { throw LiveKitSessionError.notConnected }
+    func publishData(_ data: Data, binding: AssistantLiveKitDataBinding, attemptID: UInt64) async throws {}
+    func publishTextData(_ data: Data, binding: CentralTransportBinding?, attemptID: UInt64) async throws {
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] { packets.append(obj) }
+    }
+    func operations() -> [String] { packets.compactMap { $0["operation"] as? String } }
+    func lastVoiceOpenOperationID() -> String? {
+        packets.last { $0["operation"] as? String == "voice_open" }?["operation_id"] as? String
+    }
+    func stop(attemptID: UInt64) async { events = nil }
 }

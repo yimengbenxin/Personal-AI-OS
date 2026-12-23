@@ -97,4 +97,17 @@ final class WatchStateReducerTests: XCTestCase {
         XCTAssertEqual(messages, ["在呢", "暂时连不上依米，稍后再试", "先在 iPhone 上登记这块手表"])
         XCTAssertTrue(messages.allSatisfy { !$0.contains("WatchConnectivity") && !$0.contains("请求") })
     }
+
+    func testSameScopeServerMigrationUpdatesCredentialServerURL() throws {
+        var reducer = WatchStateReducer(state: state(a, 20))
+        let now = WatchStateReducer.date("2026-10-16T00:00:00Z")!
+        let oldServer = WatchCredential(version: 1, kind: "watch_credential", token: "tok-1",
+            expires_at: "2026-10-17T00:00:00Z", server: "https://old.example.test", scope: a)
+        let newServer = WatchCredential(version: 1, kind: "watch_credential", token: "tok-2",
+            expires_at: "2026-10-17T00:00:00Z", server: "https://new.example.test", scope: a)
+        try reducer.receiveCredential(oldServer, contextState: state(a, 20), now: now)
+        try reducer.receiveCredential(newServer, contextState: state(a, 21), now: now)
+        XCTAssertEqual(reducer.credential?.server, "https://new.example.test")
+        XCTAssertEqual(reducer.credential?.token, "tok-2")
+    }
 }

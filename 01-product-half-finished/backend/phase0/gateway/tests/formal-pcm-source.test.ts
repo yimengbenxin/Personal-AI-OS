@@ -302,6 +302,7 @@ async function fixture(t:TestContext, overrides:{camera?:boolean;sdk?:boolean;bu
       ...(overrides.voiceprint?{voiceprint:new VoiceprintRegistry(storage,{id:'speaker',sha256:digest('speaker.onnx'),dim:192})}:{}),
       ...(overrides.voice?{voice:createQwenVoiceResources({configuration:{usable:true,provider:'dashscope',model:'qwen3.8-omni-flash-realtime',
         region:'cn-beijing',endpoint:'wss://scripted.invalid/api-ws/v1/realtime',voice:'Tina',instructions:'只产候选。',apiKey:'scripted-offline-only',
+        call:{model:'qwen3.8-omni-flash-realtime',voice:'Tina',turn_manager:{enabled:true,model:{path:'/synthetic',sha256:'0'.repeat(64)}}},
         WebSocket:ScriptedQwenSocket},...createFormalVoiceAuthority(storage),onError:(error:unknown)=>{errors.push(error);}})}:{})},
     onError:(error:unknown)=>{errors.push(error);}};
   let owner:Awaited<ReturnType<typeof createPersistentPublicExecutionOwner>>|undefined;
@@ -1656,7 +1657,7 @@ test('microphone-only glasses archive PCM without opening a speaker call front',
   assert.equal(ScriptedQwenSocket.sockets.length,before);
 });
 
-test('Vidu permits a display-only Mac while retaining the microphone turn-manager requirement',async t=>{
+test('Vidu permits display-only Mac and continuous microphone terminals without a local turn manager',async t=>{
   const display=await fixture(t,{terminal:{deviceId:'mac',deviceType:'mac',capabilities:['display','chat_ui']}});
   const videoCall={resolve:()=>{throw Error('display must not create a renderer');}};
   Object.assign(display.room.localParticipant,{sendText:async(text:string)=>{display.published.push(JSON.parse(text));}});
@@ -1668,7 +1669,7 @@ test('Vidu permits a display-only Mac while retaining the microphone turn-manage
   assert.equal(display.room.isConnected,true);assert.equal(display.streams,0);
 
   const microphone=await fixture(t,{voice:true});
-  await assert.rejects(microphone.create({videoCall}),/VIDU_COMPONENT_TURN_MANAGER_REQUIRED/);
+  await assert.doesNotReject(microphone.create({videoCall}));
 });
 
 test('live phone non-speech candidates retain exact L5 PCM and settle call-owned without ambient analysis',async t=>{
@@ -3175,4 +3176,171 @@ test('ten duplicate avatar OFF requests under ordinary saturation execute once w
   f.sendText({operation:'call_close',call_id:'dedup-off'});
   await eventually(()=>f.published.some((p:any)=>p.call_id==='dedup-off'&&p.state==='closed'));
   assert.deepEqual(f.errors,[]);
+});
+
+test('deferRollover holds ambient stream_epoch across 5-minute boundary until idle and rolls before max_samples without 413', async t => {
+  const {createFormalPcmIngress} = await import('../src/personal-aios-formal-pcm.ts');
+  const epochs: string[] = [];
+  const errors: unknown[] = [];
+  let defer = true, authCalls = 0, captureCalls = 0;
+  let controller!: ReadableStreamDefaultController<PcmFrame>;
+  const listeners = new Map<string, Set<(...args: readonly unknown[]) => void>>();
+  const track = Object.freeze({ controlled: 'mic' });
+  const publication = { kind: TrackKind.KIND_AUDIO, source: TrackSource.SOURCE_MICROPHONE, sid: 'mic-1', track };
+  const room = {
+    isConnected: true,
+    remoteParticipants: new Map([['terminal', { identity: 'terminal', trackPublications: new Map([['mic-1', publication]]) }]]),
+    on: (ev: string, fn: (...args: readonly unknown[]) => void) => { const s = listeners.get(ev) ?? new Set(); s.add(fn); listeners.set(ev, s); },
+    off: (ev: string, fn: (...args: readonly unknown[]) => void) => { listeners.get(ev)?.delete(fn); },
+  };
+  const binding = { realtimeSessionRef: sessionTemplate, deviceLeaseRef: leaseTemplate, continuityId: 'c-roll', connectionEpoch: '1', userId: 'owner', deviceId: 'phone', purpose: 'assistant' };
+  const trusted = { principal_id: 'owner', device_id: 'phone', device_type: 'phone' as const, channel: 'livekit_pcm', route_version: 'r1', capabilities: PHONE_CAPABILITIES, consent_ref: 'c1', output_modes: ['text'] as const };
+  const input = {
+    request: { request_id: 'b1' }, bearer: { principal, deviceId: 'phone' }, governance: {},
+    authority: { gateway: { identity: 'gw', roomName: 'room' }, credential_expires_at: new Date(Date.now() + 600_000).toISOString() },
+    currentBinding: { realtimeSessionRef: sessionTemplate, deviceLeaseRef: leaseTemplate, continuityId: 'c-roll', connectionEpoch: '1', credentialIdentity: 'terminal', credentialRoom: 'room' },
+    enabledMedia: { data: true, audio: true, video: false },
+  } as unknown as RealtimeBootstrapConnectedInput;
+  const ingress = createFormalPcmIngress({
+    participant: { roomPort: room, disconnect: async () => {} } as never,
+    runtime: {
+      existingArchive: () => ({ prepareCapture: async () => {}, bindCallTrack: async () => {} }),
+      authenticate: async () => { authCalls++; return trusted; },
+      appendMedia: async (raw: RawEvent, _source: unknown, chunk: { stream_epoch: string; seq: number }) => {
+        epochs.push(chunk.stream_epoch);
+        return { event: { ...raw, raw_ref: `l5:${raw.event_id}`, archive_revision: String(chunk.seq), principal_id: 'owner' } };
+      },
+      archivedAudioRoute: async () => undefined,
+    } as never,
+    authority: {
+      credentialForBootstrap: () => Object.freeze({}),
+      capture: async () => { captureCalls++; return { trusted, binding }; },
+      authenticate: async () => { authCalls++; return trusted; },
+    } as never,
+    clock: {
+      capture: async () => ({ metadata: { captured_at: new Date().toISOString(), capture_clock_status: 'authoritative' }, capture_timing: { basis: 'test' } }),
+    } as never,
+    budget: { max_frame_samples: 4_800_000, max_pending_frames: 4, max_pending_bytes: 20_000_000, max_samples: 9_600_000 },
+    streamFactory: () => new ReadableStream<PcmFrame>({ start: c => { controller = c; } }),
+    deferRollover: () => defer,
+    onError: error => errors.push(error),
+  });
+  t.after(() => ingress.close());
+  await ingress.onBootstrapConnected(input);
+  const authAfterBootstrap = authCalls, captureAfterBootstrap = captureCalls;
+  // Same-binding onCredentialRefreshed takes the zero-teardown, zero-DB fast path.
+  await ingress.onCredentialRefreshed({ ...input, authority: { ...input.authority, credential_generation: '2' } } as RealtimeBootstrapConnectedInput);
+  assert.equal(authCalls, authAfterBootstrap);
+  assert.equal(captureCalls, captureAfterBootstrap);
+
+  const enqueue = (samples: number) => controller.enqueue({ data: new Int16Array(samples), sampleRate: 16000, channels: 1, samplesPerChannel: samples });
+  enqueue(4_800_000);
+  await eventually(() => epochs.length === 1);
+  // Cross 5-minute ambientSamples while deferRollover() === true: epoch must stay unchanged.
+  enqueue(1_600);
+  await eventually(() => epochs.length === 2);
+  assert.equal(epochs[1], epochs[0]);
+  // Once utterance ends (deferRollover() === false), the very next frame rolls over.
+  defer = false;
+  enqueue(1_600);
+  await eventually(() => epochs.length === 3);
+  assert.notEqual(epochs[2], epochs[1]);
+  // Even with deferRollover() === true, exceeding max_samples rolls cleanly without 413.
+  defer = true;
+  enqueue(4_800_000);
+  await eventually(() => epochs.length === 4);
+  assert.equal(epochs[3], epochs[2]);
+  enqueue(4_800_000);
+  await eventually(() => epochs.length === 5);
+  assert.notEqual(epochs[4], epochs[3]);
+  assert.deepEqual(errors, []);
+});
+
+test('wake-word wire PCM recreates a stopped reader after RoomEvent.Disconnected on authenticated reattachment while preserving seq and ownership', async t => {
+  const {createFormalPcmIngress} = await import('../src/personal-aios-formal-pcm.ts');
+  const archived: { seq: number; epoch: string; sample: number }[] = [];
+  const heard: number[] = [];
+  const errors: unknown[] = [];
+  const makeRoom = () => {
+    const listeners = new Map<string, Set<(...args: readonly unknown[]) => void>>();
+    return {
+      isConnected: true,
+      remoteParticipants: new Map(),
+      on: (ev: string, fn: (...args: readonly unknown[]) => void) => { const s = listeners.get(ev) ?? new Set(); s.add(fn); listeners.set(ev, s); },
+      off: (ev: string, fn: (...args: readonly unknown[]) => void) => { listeners.get(ev)?.delete(fn); },
+      emit: (ev: string, ...args: unknown[]) => { for (const fn of [...(listeners.get(ev) ?? [])]) fn(...args); },
+    };
+  };
+  let room = makeRoom();
+  const trusted = { principal_id: 'owner', device_id: 'phone', device_type: 'phone' as const, channel: 'livekit_pcm', route_version: 'r1', capabilities: PHONE_CAPABILITIES, consent_ref: 'c1', output_modes: ['text'] as const };
+  const makeInput = (continuityId: string, epoch: string) => ({
+    request: { request_id: `b-${epoch}` }, bearer: { principal, deviceId: 'phone' }, governance: {},
+    authority: { gateway: { identity: 'gw', roomName: 'room' }, credential_expires_at: new Date(Date.now() + 600_000).toISOString() },
+    currentBinding: { realtimeSessionRef: sessionTemplate, deviceLeaseRef: leaseTemplate, continuityId, connectionEpoch: epoch, credentialIdentity: 'terminal', credentialRoom: 'room' },
+    enabledMedia: { data: true, audio: false, video: false },
+  }) as unknown as RealtimeBootstrapConnectedInput;
+  const creds = new WeakMap<object, { continuityId: string; connectionEpoch: string }>();
+  const ingress = createFormalPcmIngress({
+    participant: { get roomPort() { return room; }, disconnect: async () => {} } as never,
+    runtime: {
+      existingArchive: () => ({ prepareCapture: async () => {}, bindCallTrack: async () => {} }),
+      authenticate: async () => trusted,
+      appendMedia: async (raw: RawEvent, _source: unknown, chunk: { stream_epoch: string; seq: number }) => {
+        archived.push({ seq: chunk.seq, epoch: chunk.stream_epoch, sample: Buffer.from(raw.payload).readInt16LE(0) });
+        return { event: { ...raw, raw_ref: `l5:${raw.event_id}`, archive_revision: String(chunk.seq), principal_id: 'owner' } };
+      },
+      archivedAudioRoute: async () => undefined,
+    } as never,
+    authority: {
+      credentialForBootstrap: (inp: RealtimeBootstrapConnectedInput) => {
+        const token = Object.freeze({});
+        creds.set(token, { continuityId: String(inp.currentBinding.continuityId), connectionEpoch: String(inp.currentBinding.connectionEpoch) });
+        return token;
+      },
+      capture: async (token: object) => {
+        const meta = creds.get(token)!;
+        return { trusted, binding: { realtimeSessionRef: sessionTemplate, deviceLeaseRef: leaseTemplate, continuityId: meta.continuityId, connectionEpoch: meta.connectionEpoch, userId: 'owner', deviceId: 'phone', purpose: 'assistant' } };
+      },
+      authenticate: async () => trusted,
+    } as never,
+    clock: {
+      capture: async () => ({ metadata: { captured_at: new Date().toISOString(), capture_clock_status: 'estimated' }, capture_timing: { basis: 'test' } }),
+    } as never,
+    budget: { max_frame_samples: 1600, max_pending_frames: 16, max_pending_bytes: 160_000, max_samples: 160_000 },
+    onError: error => errors.push(error),
+  });
+  ingress.tap(pcm => { heard.push(pcm[0]!); });
+  t.after(() => ingress.close());
+
+  const frame = (seq: number, at: number, value: number) => ({
+    seq, captured_at_ms: at, sample_rate: 16000 as const,
+    pcm_s16le_base64: Buffer.from(new Int16Array(1600).fill(value).buffer).toString('base64'),
+  });
+  const at = Date.now();
+  await ingress.onBootstrapConnected(makeInput('c-wake', '1'));
+  await ingress.wake.open('wake-rejoin');
+  await ingress.wake.append('wake-rejoin', frame(0, at, 11));
+  await eventually(() => archived.length === 1 && heard.length === 1);
+
+  // Real room disconnect stops and cancels the active wire reader.
+  room.emit(RoomEvent.Disconnected);
+  await eventually(() => !ingress.capturing());
+  assert.throws(() => ingress.wake.open('wake-rejoin'), /WAKE_PCM_SOURCE_REQUIRED/);
+  await assert.rejects(ingress.wake.append('wake-rejoin', frame(1, at + 100, 22)), /WAKE_PCM_CALL_REQUIRED/);
+
+  // Reattachment with wrong continuity must still be rejected for source ownership.
+  room = makeRoom();
+  await assert.rejects(ingress.onBootstrapConnected(makeInput('c-other', '2')), /WAKE_PCM_SOURCE_CHANGED/);
+
+  // Authenticated same-call reattachment recreates the stopped wire reader and preserves seq.
+  await ingress.onCredentialRefreshed(makeInput('c-wake', '1'));
+  assert.equal(ingress.capturing(), true);
+  await ingress.wake.open('wake-rejoin');
+  await assert.rejects(ingress.wake.append('wake-rejoin', frame(0, at + 100, 99)), /WAKE_PCM_SEQUENCE_INVALID/);
+  await ingress.wake.append('wake-rejoin', frame(1, at + 100, 22));
+  await eventually(() => archived.length === 2 && heard.length === 2);
+  assert.deepEqual(heard, [11, 22]);
+  assert.notEqual(archived[1]!.epoch, archived[0]!.epoch);
+  await ingress.wake.close('wake-rejoin');
+  assert.deepEqual(errors, []);
 });

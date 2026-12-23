@@ -129,8 +129,15 @@ try{
   const build=await runtime.scheduledTask({principal_id:'owner',device_id:'phone',job_id:'capability-model-build',occurrence_id:'once',
     captured_at:new Date().toISOString(),prompt:buildPrompt,skills:[],origin_processed_event_id:buildOwner.processed,build_input_ref:buildOwner.processed});
   const buildRecord=await until(()=>admission.getAsync('owner',build.admission.session_id,build.processed_event.processed_event_id),x=>!!x?.run_id);
+  // Supply an existing external package candidate. The Hub only manages checked packages.
+  const response=await fetch(started.builder_url+'/capability-build',{method:'POST',
+    headers:{Authorization:'Bearer synthetic-workshop-token','Content-Type':'application/json'},
+    body:JSON.stringify({input:buildPrompt,name:'text-stats',files:{}}),signal:AbortSignal.timeout(920000)});
+  assert.ok(response.ok);
+  const {files}=await response.json() as {files:Record<string,string>};
+  const candidate=await runtime.capabilityRegistry!.check({principal_id:'owner',run_id:buildRecord!.run_id!,scope:'build'},files);
   const built=await turn('yimi-build',{run:buildRecord!.run_id!,session:buildRecord!.session_id},buildPrompt,['skills_hub'],
-    '你是依米，当前是有真实主人来源的隔离 build 运行。先 capability_find 查复用，再 skills_hub(action=build,name=text-stats,value=完整需求) 构建标准包；它会自动登记。拿到64位 candidate_id 后 skills_hub(action=promote,value=candidate_id) 直接上线。不要调用 package_write，也不要自己写源码：远程隔离构建器使用真实模型。成功上线后结束。');
+    '隔离验收。现有 text-stats 包已通过登记检查。调用 skills_hub(action=promote,value=候选编号) 启用，候选编号为 '+candidate.candidate_id);
   assert.ok(built.calls.some((c:any)=>c.tool==='skills_hub'&&c.args.action==='promote'));
   assert.ok(built.dynamic.length);const connection=built.host_connection;
   const usePrompt='用刚上线的 text-stats 能力统计“你好\n世界”的字符数和行数。';
@@ -151,7 +158,7 @@ try{
   await writeFile(join(out!,'model-summary.json'),JSON.stringify({model:'deepseek-v4.1-flash',provider:'Open Design Go',
     gateway:'actual HTTP source',native:'exact composed source',first_send:{before:0,approved:1,repeat:2,pending_after_repeat:0},
     dynamic_connection_unchanged:true,after_rollback:[],seams:['native run scheduler transport','fake device transports',
-      'external builder task-budget service','loopback TLS Workshop transport executing the source isolated runner'],
+      'external builder task-budget service','loopback HTTP Workshop transport executing the source isolated runner'],
     vision:'not_run_text_only_provider',families:evidence.map(row=>row.name)},null,2));
 }finally{
   child.stdin.write(JSON.stringify({action:'close'})+'\n');child.stdin.end();

@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: infra
+ * responsibility: Bind source timing evidence to captured tracks and archived events.
+ * invariants: Clock maps retain their evidence class and must match the capture binding.
+ * forbidden: Do not present estimated or synthetic timing as calibrated.
+ * entry_usage: Use createSourceMediaClock(storage, provider) to capture timing and authorize archived maps.
+ */
 import {streamManifestRevision} from '../../../services/personal-aios-integration/src/memory/stream-entry.ts';
 import { canonical, check, digest, validateRange, type ArchivedEvent, type CaptureTiming, type RawEvent, type TimeRange } from '../../../services/personal-aios-integration/src/contracts.ts';
 import { mappedRange, type ClockMap } from '../../../services/personal-aios-integration/src/media/align.ts';

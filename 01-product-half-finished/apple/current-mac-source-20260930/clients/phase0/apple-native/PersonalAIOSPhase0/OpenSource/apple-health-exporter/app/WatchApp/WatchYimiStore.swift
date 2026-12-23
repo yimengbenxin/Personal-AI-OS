@@ -55,6 +55,8 @@ final class WatchYimiStore: ObservableObject {
     var onScopeChange: (() -> Void)?
     var onHistoryChange: (() -> Void)?
     var sendAction: ((WatchAssistantAction, WatchYimiActionArguments) -> String?)?
+    var canAutoRefreshCredential: (() -> Bool)?
+    private(set) var pendingAutomaticCredentialRefresh = false
     var currentScope: WatchBindingScope? { reducer.scope }
     var validCredential: WatchCredential? { validCredential(at: Date()) }
     func validCredential(at now: Date) -> WatchCredential? { reducer.validCredential(at: now) }
@@ -92,11 +94,13 @@ final class WatchYimiStore: ObservableObject {
             }
             return
         }
+        let incoming: WatchYimiState
         do {
-            let incoming = try WatchYimiState.decodeStrict(data)
+            incoming = try WatchYimiState.decodeStrict(data)
             lastError = nil
             if reducer.changesScope(incoming) {
                 onScopeChange?()
+                pendingAutomaticCredentialRefresh = false
                 credential = nil; lastReceipt = nil; lastCompletedRequest = nil
                 // The authority transition must clear in-memory work even if the vault is unavailable.
                 do { try credentials.save(nil) }
@@ -110,16 +114,28 @@ final class WatchYimiStore: ObservableObject {
                 }
                 try publishState()
             }
-            if let raw = context["watch_credential"] {
+        } catch {
+            report("状态接收失败：\(error)")
+            return
+        }
+        if let raw = context["watch_credential"] {
+            do {
                 guard let bytes = raw as? Data else { throw WatchYimiError.invalidValue }
                 let value = try JSONDecoder().decode(WatchCredential.self, from: bytes)
+                let now = Date()
+                if value.scope == currentScope,
+                   let expiry = WatchStateReducer.date(value.expires_at), expiry <= now {
+                    requestAutomaticCredentialRefresh()
+                    return
+                }
                 var updated = reducer
-                try updated.receiveCredential(value, contextState: incoming, now: Date())
+                try updated.receiveCredential(value, contextState: incoming, now: now)
                 try credentials.save(bytes)
+                pendingAutomaticCredentialRefresh = false
                 reducer = updated
                 credential = reducer.credential
-            }
-        } catch { report("状态接收失败：\(error)") }
+            } catch { report("连接凭证接收失败：\(error)") }
+        }
     }
     func receiveMessageState(_ data: Data) {
         do {
@@ -167,4 +183,19 @@ final class WatchYimiStore: ObservableObject {
     func requestState() -> String? { sendAction?(.stateRequest, .init()) }
     @discardableResult
     func refreshCredential() -> String? { sendAction?(.credentialRefresh, .init()) }
+
+    func requestAutomaticCredentialRefresh() {
+        guard currentScope != nil else { pendingAutomaticCredentialRefresh = false; return }
+        if let canAutoRefreshCredential, !canAutoRefreshCredential() {
+            pendingAutomaticCredentialRefresh = true
+            return
+        }
+        pendingAutomaticCredentialRefresh = false
+        _ = refreshCredential()
+    }
+
+    func retryPendingAutomaticCredentialRefresh() {
+        guard pendingAutomaticCredentialRefresh else { return }
+        requestAutomaticCredentialRefresh()
+    }
 }

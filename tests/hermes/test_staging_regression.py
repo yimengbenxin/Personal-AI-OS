@@ -60,7 +60,12 @@ def test_dry_run_needs_no_files_environment_or_docker(tmp_path):
 
 
 def test_container_probe_requires_all_core_services():
-    stack = SimpleNamespace(run=lambda *a, **k: SimpleNamespace(stdout='gateway-staging hermes-staging'))
+    services = {name + '-staging': {'profiles': ['staging']}
+                for name in ('front', 'gateway', 'hermes', 'postgres', 'livekit', 'workshop', 'workshop-link')}
+    stack = SimpleNamespace(
+        definition={'services': services},
+        release_root=lambda: Path(__file__).parents[2],
+        run=lambda *a, **k: SimpleNamespace(stdout='gateway-staging hermes-staging'))
     with pytest.raises(ValueError):
         regression.containers(stack, {})
 
@@ -318,3 +323,17 @@ def test_isolation_evidence_is_captured_from_the_running_stack_for_this_run(tmp_
     (secrets / production_key).write_text('production only')
     with pytest.raises(ValueError, match='production-only'):
         regression.isolation_evidence(stack, config, {'candidate_images': {}})
+
+
+def test_health_probes_both_gateway_ports_with_configured_env(monkeypatch):
+    monkeypatch.setenv('PAIOS_GATEWAY_PORT', '19787')
+    monkeypatch.setenv('PAIOS_INTEGRATION_PORT', '19661')
+    monkeypatch.setattr(regression, 'containers', lambda stack, cfg: {'running': []})
+    probed = {}
+    monkeypatch.setattr(regression, 'probe', lambda stack, svc, cmd: {'svc': svc, 'script': cmd[-1]})
+    stack = SimpleNamespace(definition={'services': {'postgres-staging': {
+        'command': ['postgres', '-p', '5432'], 'environment': {'POSTGRES_USER': 'u', 'POSTGRES_DB': 'd'}}}})
+    regression.health(stack, {}, lambda name, fn: probed.update({name: fn()}))
+    assert 'gateway.healthz' in probed and '19787' in probed['gateway.healthz']['script']
+    assert 'gateway.health' in probed and '19661' in probed['gateway.health']['script']
+    assert 'gateway.health' in regression.plan()['checks']

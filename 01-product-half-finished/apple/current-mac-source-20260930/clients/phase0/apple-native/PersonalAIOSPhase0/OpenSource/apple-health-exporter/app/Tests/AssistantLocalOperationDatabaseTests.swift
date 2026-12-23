@@ -429,14 +429,23 @@ final class AssistantLocalOperationDatabaseTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let database = try AssistantLocalOperationDatabase(url: url)
         let pending = try XCTUnwrap(database.preserveQwenHandoff(identity: "owner", sourceID: "source"))
-        let long = try XCTUnwrap(URL(string: "paios://qwen-result/\(pending.nonce)?result=" + String(repeating: "%E7%95%8C", count: 4_000)))
-        XCTAssertThrowsError(try database.consumeQwenReply(long, identity: "owner")) { error in
+        let invalidLocation = AssistantLocationObservation(localCaptureID: "invalid", latitude: 999, longitude: 0, horizontalAccuracy: 5, observedAt: Date())
+        let short = try XCTUnwrap(URL(string: "paios://qwen-result/\(pending.nonce)?result=ok"))
+        XCTAssertThrowsError(try database.consumeQwenReply(short, identity: "owner", location: invalidLocation)) { error in
             XCTAssertEqual(error as? AssistantLocalOperationDatabaseError, .qwenReplyTooLarge)
         }
         XCTAssertNil(try database.pendingQwenReply(identity: "owner"))
-        let short = try XCTUnwrap(URL(string: "paios://qwen-result/\(pending.nonce)?result=ok"))
         XCTAssertEqual(try database.consumeQwenReply(short)?.text, QwenHandoff.replyPrefix + "ok", "A registered callback is durable before cold-start pairing authentication")
         XCTAssertNil(try database.consumeQwenReply(short, identity: "owner"), "The durably transferred nonce is consumed once")
+        _ = try database.markCompleted(operationID: pending.nonce)
+
+        let longPending = try XCTUnwrap(database.preserveQwenHandoff(identity: "owner", sourceID: "source-long"))
+        let long = try XCTUnwrap(URL(string: "paios://qwen-result/\(longPending.nonce)?result=" + String(repeating: "%E7%95%8C", count: 4_000)))
+        let saved = try XCTUnwrap(try database.consumeQwenReply(long, identity: "owner"))
+        XCTAssertTrue(saved.text.hasPrefix(QwenHandoff.replyPrefix))
+        XCTAssertLessThanOrEqual(saved.text.utf8.count, QwenHandoff.maximumReplyUTF8Bytes)
+        XCTAssertEqual(try database.pendingQwenReply(identity: "owner"), saved)
+        XCTAssertNil(try database.consumeQwenReply(long, identity: "owner"), "Trimmed oversized reply consumes its nonce once")
     }
 
     /// A saved 千问 reply resent after a session change settles once the gateway says an earlier session admitted it.

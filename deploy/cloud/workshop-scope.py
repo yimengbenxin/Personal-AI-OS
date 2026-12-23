@@ -1,4 +1,10 @@
 #!/usr/bin/python3
+# AI_NATIVE_SPEC
+# role: core
+# responsibility: Act as the root-only SSH dispatcher enforcing namespace PID1 job lifetime boundaries and broker-owned workshop output admission.
+# invariants: Serializes owner output admission under outputs.lock, tracks age via root-only .issued receipts, and manages workshop snapshots with bounded leases.
+# forbidden: Do not trust task mtimes for output expiration, exceed configured output byte caps, or allow jobs to outlive namespace PID1.
+# entry_usage: Invoked as the root-only SSH forced-command dispatcher inside the workshop host and tested by test_workshop_scope.py.
 """Root-only SSH dispatcher. Namespace PID1 is the complete job lifetime boundary."""
 import ctypes
 import errno
@@ -72,15 +78,16 @@ def owner_outputs(token=None, uid=None):
             path.chmod(0o755)
 
 
-def offline_mounts(token, snapshot):
+def owner_mounts(token, snapshot):
     # All changes stay inside this scope's private mount namespace.
     mount = lambda *args: subprocess.run(['/usr/bin/mount', *args], check=True)
     mount('--make-rprivate', '/')
     mount('-t', 'mqueue', '-o', 'nosuid,nodev,noexec', 'mqueue', '/dev/mqueue')
     for temporary in ('/tmp', '/dev/shm'):
         mount('-t', 'tmpfs', '-o', 'mode=1777,nosuid,nodev', 'tmpfs', temporary)
-    mount('--bind', str(snapshot), '/workshop')
-    mount('-o', 'remount,bind,ro', '/workshop')
+    if snapshot is not None:
+        mount('--bind', str(snapshot), '/workshop')
+        mount('-o', 'remount,bind,ro', '/workshop')
     mount('--bind', str(OWNER / 'in'), '/owner/in')
     mount('-o', 'remount,bind,ro', '/owner/in')
     mount('-t', 'tmpfs', '-o', 'mode=0755,nosuid,nodev', 'tmpfs', '/owner/out')
@@ -117,11 +124,11 @@ def offline_socket_policy():
         library.seccomp_release(context)
 
 
-def serve(token, uid, offline=False, snapshot=None):
-    if offline:
-        if snapshot is None:
-            raise ValueError('offline scope requires a broker snapshot')
-        offline_mounts(token, snapshot)
+def serve(token, uid, offline=False, snapshot=None, owner=False):
+    if offline and snapshot is None:
+        raise ValueError('offline scope requires a broker snapshot')
+    if offline or owner:
+        owner_mounts(token, snapshot)
     scope = ROOT / token
     home = Path('/tmp/hermes-workshop-' + token)
     home.mkdir(mode=0o700)
@@ -191,7 +198,7 @@ def serve(token, uid, offline=False, snapshot=None):
                            '--ambient-caps=-all', '--no-new-privs', f'--reuid={uid}',
                            '--regid=10001', '--clear-groups', '/usr/bin/env', '-i',
                            f'HOME={home}', 'USER=yimi', 'PATH=/usr/local/bin:/usr/bin:/bin',
-                           *([f'OUT=/owner/out/{token}'] if offline else []),
+                           *([f'OUT=/owner/out/{token}'] if offline or owner else []),
                            '/bin/bash', '-c', data.decode()]
                 if offline:
                     offline_socket_policy()
@@ -214,9 +221,32 @@ def serve(token, uid, offline=False, snapshot=None):
                 os.close(descriptor)
 
 
+def _allocate_uid() -> int:
+    # Root-owned monotonic allocation prevents concurrent jobs sharing an identity.
+    with (ROOT / 'uid').open('a+') as counter:
+        fcntl.flock(counter, fcntl.LOCK_EX)
+        counter.seek(0)
+        uid = int(counter.read() or '20000') + 1
+        counter.seek(0)
+        counter.truncate()
+        counter.write(str(uid))
+    return uid
+
+
 def dispatch():
     arguments = sys.argv[1:]
     offline = '--offline' in arguments
+    owner = '--owner-files' in arguments
+    if owner:
+        if offline:
+            raise ValueError('--owner-files conflicts with --offline')
+        arguments.remove('--owner-files')
+    mode_name = 'owner-files' if owner else 'offline' if offline else 'online'
+    capability_sandbox = '--capability-sandbox' in arguments
+    if capability_sandbox:
+        if offline or owner:
+            raise ValueError('capability sandbox requires builder authorization')
+        arguments.remove('--capability-sandbox')
     if offline:
         arguments.remove('--offline')
     if arguments == ['--sweep']:
@@ -225,10 +255,16 @@ def dispatch():
             fcntl.flock(lock, fcntl.LOCK_EX)
             return reclaim_snapshots(SNAPSHOTS)
     if len(arguments) in (3, 4) and arguments[0] == '--serve':
-        return serve(arguments[1], int(arguments[2]), offline, Path(arguments[3]) if len(arguments) == 4 else None)
+        return serve(arguments[1], int(arguments[2]), offline, Path(arguments[3]) if len(arguments) == 4 else None, owner)
     if arguments:
         raise ValueError('invalid broker arguments')
     parts = shlex.split(os.environ.get('SSH_ORIGINAL_COMMAND', ''))
+    if parts in (['workshop-scope', 'capability-check'], ['workshop-scope', 'capability-invoke']):
+        if not capability_sandbox:
+            raise ValueError('capability sandbox requires builder authorization')
+        mode = '--files' if parts[1] == 'capability-check' else '--invoke-files'
+        return subprocess.call(['/usr/bin/python3', '/opt/yimi/registration/runner.py', mode,
+                                '--drop-uid', str(_allocate_uid()), '--drop-gid', '10001'])
     if len(parts) < 3 or parts[0] != 'workshop-scope':
         raise ValueError('only workshop-scope protocol is accepted')
     action, token = parts[1:3]
@@ -244,29 +280,26 @@ def dispatch():
             time.sleep(0.02)
         return 0
     if action == 'start' and len(parts) == 3:
+        if owner and not OWNER.is_dir():
+            raise ValueError('missing /srv/owner')
         scope.mkdir(mode=0o700)
         mode = scope / 'mode.tmp'
-        mode.write_text('offline' if offline else 'online')
+        mode.write_text(mode_name)
         mode.replace(scope / 'mode')
-        # Root-owned monotonic allocation prevents concurrent jobs sharing an identity.
-        with (ROOT / 'uid').open('a+') as counter:
-            fcntl.flock(counter, fcntl.LOCK_EX)
-            counter.seek(0)
-            uid = int(counter.read() or '20000') + 1
-            counter.seek(0)
-            counter.truncate()
-            counter.write(str(uid))
+        uid = _allocate_uid()
         lease = None
         try:
-            owner_outputs(token if offline else None, uid)
+            owner_outputs(token if offline or owner else None, uid)
             snapshot = None
             if offline:
                 with (ROOT / 'outputs.lock').open('a') as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX)
                     snapshot, lease = acquire_snapshot(WORKSHOP, SNAPSHOTS, owner_files().get('snapshot_total_bytes', 256 * 1024 ** 2))
-            return subprocess.call(['/usr/bin/unshare', *(['--net', '--ipc'] if offline else []), '--mount', '--pid', '--fork',
+            return subprocess.call(['/usr/bin/unshare', *(['--net'] if offline else []),
+                                    *(['--ipc'] if offline or owner else []), '--mount', '--pid', '--fork',
                                     '--mount-proc', '--kill-child=KILL',
-                                    '/usr/bin/python3', __file__, *(['--offline'] if offline else []), '--serve', token, str(uid),
+                                    '/usr/bin/python3', __file__, *(['--' + mode_name] if offline or owner else []),
+                                    '--serve', token, str(uid),
                                     *([str(snapshot)] if snapshot else [])], pass_fds=(() if lease is None else (lease,)))
         finally:
             if lease is not None:
@@ -286,7 +319,7 @@ def dispatch():
     deadline = time.monotonic() + 10
     while True:
         try:
-            if (scope / 'mode').read_text() != ('offline' if offline else 'online'):
+            if (scope / 'mode').read_text() != mode_name:
                 raise ValueError('scope mode mismatch')
             client.connect(str(scope / 'control'))
             break
@@ -304,4 +337,7 @@ def dispatch():
 
 
 if __name__ == '__main__':
-    sys.exit(dispatch())
+    try:
+        sys.exit(dispatch())
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(f'workshop-scope: {error}')

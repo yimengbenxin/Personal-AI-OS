@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 // Ambient journal (SQLite, owner-only) and the ambient lane's wake rules on synthetic captured-speech D: conversation
 // boundaries, queries over time / speaker / text, read-time names, wake stripping, the next-utterance rule and context.
 import assert from 'node:assert/strict';
@@ -16,7 +17,7 @@ const T0=Date.parse('2026-10-09T08:00:00.000Z');
 async function open(t:test.TestContext,policy={}) {
   const directory=await mkdtemp(join(tmpdir(),'paios-ambient-journal-'));
   const journal=AmbientJournal.open(join(directory,'ambient-journal'),policy);
-  t.after(async()=>{journal.close();await rm(directory,{recursive:true,force:true});});
+  scope(t).defer(()=>rm(directory,{recursive:true,force:true}));scope(t).defer(()=>{journal.close();});
   return {directory,journal,lane:new AmbientLane<string>(journal)};
 }
 
@@ -57,12 +58,12 @@ test('journal is owner-only, append-only and splits conversations at the configu
   assert.equal(rows[0]!.conversation_id,rows[1]!.conversation_id);
   assert.notEqual(rows[2]!.conversation_id,rows[1]!.conversation_id);
   assert.notEqual(rows[3]!.conversation_id,rows[2]!.conversation_id);
-  const db=new DatabaseSync(join(directory,'ambient-journal','journal.sqlite'));t.after(()=>db.close());
+  const db=new DatabaseSync(join(directory,'ambient-journal','journal.sqlite'));scope(t).defer(()=>db.close());
   assert.throws(()=>db.exec("UPDATE entries SET text='x'"),/AMBIENT_JOURNAL_APPEND_ONLY/);
   assert.throws(()=>db.exec('DELETE FROM entries'),/AMBIENT_JOURNAL_APPEND_ONLY/);
   // A repeated D returns its stored rows; reopening keeps them.
   const again=journal.entriesOf('owner',rows[0]!.processed_event_id);assert.equal(again.length,1);
-  journal.close();const reopened=AmbientJournal.open(join(directory,'ambient-journal'));t.after(()=>reopened.close());
+  journal.close();const reopened=AmbientJournal.open(join(directory,'ambient-journal'));scope(t).defer(()=>reopened.close());
   assert.equal(reopened.search({principal_id:'owner',limit:10}).entries.length,4);
   assert.throws(()=>parseAmbientPolicy({conversation_gap_ms:0}),/AMBIENT_POLICY_INVALID/);
   assert.throws(()=>parseAmbientPolicy({unknown:1}),/AMBIENT_POLICY_INVALID/);
@@ -108,7 +109,7 @@ test('display names resolve at read time from the voiceprint registry, so a rena
   await registry.renameCluster(target,{display_name:'王老师'},label.slice(8));
   await registry.close();
   const reopened=new VoiceprintRegistry(new PosixStorage(join(directory,'store')),{id:'fixture',sha256:'c'.repeat(64),dim:16});
-  t.after(()=>reopened.close());
+  scope(t).defer(()=>reopened.close());
   const people=await reopened.clusters(),names=speakerNames(people);
   for(const reference of ['老王','王老师',label,`speaker:${target}`]) {
     const found=lane.search('owner',{speaker:reference},names,people) as {entries:{speaker:string;speaker_ref:string}[]};
@@ -304,9 +305,9 @@ test('sound bursts keep immutable evidence, survive restart, isolate device/prin
   assert.equal(journal.entriesOf('owner',first.processed_event_id)[0]!.event,'cough');
   const result=lane.search('owner',{event:'cough'},speakerNames([]),[]) as {entries:unknown[];events:{count:number;device_id:string}[]};
   assert.deepEqual(result.entries,[]);assert.deepEqual(result.events.map(e=>[e.count,e.device_id]),[[1,'glasses'],[1,'phone'],[3,'glasses']]);
-  journal.close();const reopened=AmbientJournal.open(join(directory,'ambient-journal'));t.after(()=>reopened.close());
+  journal.close();const reopened=AmbientJournal.open(join(directory,'ambient-journal'));scope(t).defer(()=>reopened.close());
   assert.equal(reopened.search({principal_id:'owner',event:'cough',limit:10}).events.reduce((n,e)=>n+e.count,0),5);
-  const db=new DatabaseSync(join(directory,'ambient-journal','journal.sqlite'));t.after(()=>db.close());
+  const db=new DatabaseSync(join(directory,'ambient-journal','journal.sqlite'));scope(t).defer(()=>db.close());
   assert.throws(()=>db.exec("UPDATE entries SET event='sneeze'"),/AMBIENT_JOURNAL_APPEND_ONLY/);
   assert.throws(()=>lane.search('owner',{event:'diagnosis'},speakerNames([]),[]),/AMBIENT_JOURNAL_QUERY_INVALID/);
 });
@@ -348,7 +349,7 @@ test('v1 journal upgrades additively and retains append-only historical rows',as
   db.exec('DROP INDEX entries_burst;DROP INDEX entries_burst_id;ALTER TABLE entries DROP COLUMN event;'+
     'ALTER TABLE entries DROP COLUMN emotion;ALTER TABLE entries DROP COLUMN burst_id;');
   db.exec("UPDATE meta SET value='paios.ambient-journal.v1' WHERE key='schema'");db.close();
-  const migrated=AmbientJournal.open(join(directory,'ambient-journal'));t.after(()=>migrated.close());
+  const migrated=AmbientJournal.open(join(directory,'ambient-journal'));scope(t).defer(()=>migrated.close());
   assert.equal(migrated.search({principal_id:'owner',limit:10}).entries[0]!.text,'旧记录');
   assert.deepEqual(migrated.search({principal_id:'owner',limit:10}).events,[]);
 });
@@ -418,7 +419,7 @@ test('exact source erasure removes journal rows and FTS, survives restart and bl
   const anchor=journal.entriesOf('owner',kept.processed_event_id)[0]!;
   assert.equal(journal.search({principal_id:'owner',text:'secret',limit:10}).entries.length,1);
   assert.equal(journal.context(anchor).length,1);
-  const file=join(directory,'ambient-journal','journal.sqlite'),db=new DatabaseSync(file);t.after(()=>db.close());
+  const file=join(directory,'ambient-journal','journal.sqlite'),db=new DatabaseSync(file);scope(t).defer(()=>db.close());
   assert.throws(()=>db.exec("DELETE FROM entries WHERE principal_id='owner'"),/AMBIENT_JOURNAL_APPEND_ONLY/);
   assert.equal(journal.eraseSources('owner',[erased.raw_ref,erased.raw_ref]),1);
   assert.deepEqual(journal.search({principal_id:'owner',text:'secret',limit:10}).entries,[]);
@@ -433,7 +434,7 @@ test('exact source erasure removes journal rows and FTS, survives restart and bl
   assert.throws(()=>db.exec("DELETE FROM entries WHERE principal_id='other'"),/AMBIENT_JOURNAL_APPEND_ONLY/);
   assert.equal(journal.eraseSources('owner',[erased.raw_ref]),0,'repeated erasure is idempotent');
   journal.close();
-  const reopened=AmbientJournal.open(join(directory,'ambient-journal'));t.after(()=>reopened.close());
+  const reopened=AmbientJournal.open(join(directory,'ambient-journal'));scope(t).defer(()=>reopened.close());
   assert.deepEqual(reopened.search({principal_id:'owner',text:'secret',limit:10}).entries,[]);
   assert.throws(()=>new AmbientLane<string>(reopened).observe(erased,'host'),/AMBIENT_JOURNAL_SOURCE_ERASED/);
   assert.equal(reopened.search({principal_id:'owner',limit:10}).entries.length,1);

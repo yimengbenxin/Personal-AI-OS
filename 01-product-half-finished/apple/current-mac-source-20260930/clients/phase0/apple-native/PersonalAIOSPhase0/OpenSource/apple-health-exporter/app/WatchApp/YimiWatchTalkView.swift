@@ -55,7 +55,9 @@ struct YimiWatchTalkView: View {
         switch client.state.phase {
         case .listening:
             Button("说完了") { client.finishByUser() }.buttonStyle(.borderedProminent).tint(Yimi.klein)
-        case .thinking: EmptyView()
+        case .thinking:
+            // Always leave a way out while waiting for her reply (owner 11-25: the sheet froze in 正在想).
+            Button("关闭") { client.cancel(); dismiss() }
         case .failure:
             VStack {
                 if client.state.canRetry {

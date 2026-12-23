@@ -109,19 +109,25 @@ final class WatchTalkTests: XCTestCase {
     }
     func testFrozenUploadAndPollWire() throws {
         let value = audio()
-        let request = try WatchTalkHTTP.request(.upload(value), credential: credential())
+        let commit = String(repeating: "a", count: 40)
+        let request = try WatchTalkHTTP.request(.upload(value), credential: credential(), buildCommit: commit)
         XCTAssertEqual(request.url?.absoluteString, "https://example.invalid/v1/watch/utterances")
         XCTAssertEqual(request.httpMethod, "POST")
         XCTAssertEqual(request.httpBody, value.bytes)
         let expected = ["X-Watch-Turn-ID": value.id.uuidString.lowercased(), "X-Watch-Codec": "aac_lc",
                         "X-Watch-Sample-Rate-Hz": "16000", "X-Watch-Channels": "1",
-                        "X-Watch-Duration-Ms": "1000", "Content-Type": "audio/mp4", "Authorization": "Bearer token"]
+                        "X-Watch-Duration-Ms": "1000", "Content-Type": "audio/mp4", "Authorization": "Bearer token", "X-Client-Commit": commit]
         for (key, text) in expected { XCTAssertEqual(request.value(forHTTPHeaderField: key), text) }
-        let poll = try WatchTalkHTTP.request(.poll(value.id), credential: credential())
+        let poll = try WatchTalkHTTP.request(.poll(value.id), credential: credential(), buildCommit: commit)
         XCTAssertEqual(poll.httpMethod, "GET")
         XCTAssertEqual(poll.url?.path, "/v1/watch/turns/\(value.id.uuidString.lowercased())")
         XCTAssertEqual(poll.url?.query, "wait=25")
         XCTAssertNil(poll.httpBody)
+        XCTAssertEqual(poll.value(forHTTPHeaderField: "X-Client-Commit"), commit)
+        for action in [WatchTalkState.Request.upload(value), .poll(value.id)] {
+            let unstamped = try WatchTalkHTTP.request(action, credential: credential(), buildCommit: "")
+            XCTAssertNil(unstamped.value(forHTTPHeaderField: "X-Client-Commit"))
+        }
     }
     func testResponsesRejectCrossTurnAndWrongEndpointButSkipUnknownFields() throws {
         let value = audio()

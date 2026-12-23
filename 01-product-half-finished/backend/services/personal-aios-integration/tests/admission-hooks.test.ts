@@ -252,3 +252,22 @@ test('out-of-order starts and shared root originals retain every descendant',asy
   const recovered=new AdmissionHooks(storage,'authenticated-owner-profile');
   assert.deepEqual((await recovered.childRelations('principal',[binding.root_raw_ref])).map(child=>child.child_id).sort(),['nested','other','parent']);
 });
+
+test('observeSpawn settles all terminal failure statuses and ok-with-error to count 0 while keeping opaque ok undefined',async t=>{
+  const {hooks}=await fixture(t);
+  await hooks.reserve('owner','session','input');
+  await hooks.event(event('pre_llm_call',{...root(),input_sha256:sha256('input')}));
+  const statuses=['blocked','error','failed','timeout','timed_out','cancelled','rejected'] as const;
+  for(const status of statuses){
+    const call={...root(),tool_call_id:`fail-${status}`};
+    await hooks.recordSpawn(call,1);
+    const outcome=await hooks.observeSpawn({...call,status,result:{}});
+    assert.equal(outcome?.count,0,`status=${status} without .error must settle count to 0`);
+  }
+  const okErr={...root(),tool_call_id:'ok-with-error'};
+  await hooks.recordSpawn(okErr,1);
+  assert.equal((await hooks.observeSpawn({...okErr,status:'ok',result:{error:'tool_failed'}}))?.count,0);
+  const opaque={...root(),tool_call_id:'ok-opaque'};
+  await hooks.recordSpawn(opaque,1);
+  assert.equal((await hooks.observeSpawn({...opaque,status:'ok',result:{}}))?.count,undefined);
+});

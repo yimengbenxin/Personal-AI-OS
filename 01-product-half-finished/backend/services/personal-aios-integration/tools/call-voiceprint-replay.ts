@@ -164,7 +164,7 @@ export async function main(argv:string[]) {
   const speech=parseLocalSpeechConfig(config.pcm.media.audio.config);
   // Cold restoration is deliberately disabled: a missing hot object fails closed without writable cold metadata.
   check(config.pcm.media.audio.provider==='local_sherpa'&&config.voiceprint.encryption_key_file,'REPLAY_CONFIG_INVALID');
-  const {kws:_keywords,tagging:_tagging,...acoustic}=speech;
+  const {kws:_keywords,tagging:_tagging,denoiser:_denoiser,...acoustic}=speech;
   const engine=await LocalSpeechEngine.open({...acoustic,num_threads:1});
   let baseline:VoiceprintRegistry|undefined,candidate:VoiceprintRegistry|undefined;
   try {

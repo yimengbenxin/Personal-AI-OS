@@ -15,6 +15,8 @@ import {createPersonalAIOSAssembly} from '../src/assembly.ts';
 import {createServer} from 'node:http';
 import {spawn} from 'node:child_process';
 import {NativeNotAcceptedError,type NativeClient,type NativeRun} from './native-source-fixture.ts';
+import {ActivityJournal} from '../src/activity-journal.ts';
+import {WorkRecords,amendmentWorkId,amendmentQueuedReceiptKey,runWorkId} from '../src/work-record.ts';
 const policy:AdmissionPolicy={max_pending_events:4,max_pending_bytes:100000,max_event_age_ms:2000,
  poll_interval_ms:5,native_idempotency_retention_ms:2000,policy_version:'controlled-recovery',
  native_retry:{max_attempts:4,initial_backoff_ms:10,max_backoff_ms:20}};
@@ -284,4 +286,106 @@ test('a failing undelivered notice is reported and retried, never dropped silent
  [...f.runs.values()][0]!.status='completed';
  await until(async()=>told===2&&!(await f.storage.list('admission-inputs')).includes(key));
  assert.deepEqual(errors.map(error=>String(error)),['Error: TIMELINE_UNAVAILABLE']);
+});
+
+test('Step A cold legacy backfill merges scope-run-bindings onto canonical run:<key> and restores without legacy dirs',async t=>{
+ const f=await fixture(t);f.set({loss:false});
+ const d=await f.d('legacy-mixed');
+ // First run without WorkRecords (simulating pre-Wave-5 release writing only legacy dirs).
+ const old=f.admission();await old.admit(d,'session','skill');
+ await until(()=>old.get('owner','session',d.processed_event_id)?.state==='running');
+ const runId=old.get('owner','session',d.processed_event_id)!.run_id!;
+ const key=digest({principal_id:'owner',session_id:'session',processed_event_id:d.processed_event_id});
+ await old.close();
+ const scopeBinding={principal_id:'owner',run_id:runId,session_id:'session',scope_session_id:'scope:mixed',target_id:'deck:mixed',target_device_id:'mac:mixed'};
+ await f.storage.publish('scope-run-bindings',digest([runId,'session']),Buffer.from(canonical(scopeBinding)));
+ // Upgrade: open ActivityJournal + RunAdmission with WorkRecords and recover cold legacy files.
+ const journal=new ActivityJournal({directory:join(f.path,'activity-journal'),storage:f.storage});
+ f.cleanup.push(async()=>journal.close());
+ const upgraded=f.admission();upgraded.setWorkRecords(async()=>journal.work);
+ await upgraded.recover();
+ const row=journal.work.get('owner',runWorkId(key));
+ assert.equal(row?.run_id,runId);assert.equal(row?.scope_session_id,'scope:mixed');assert.deepEqual(row?.scope_binding,scopeBinding);
+ assert.equal(journal.work.listByKindAll('run').length,1,'must converge onto one canonical run:<key> row without duplicates');
+ // After clearing legacy admissions & run-bindings, a second restart restores cleanly from work_records alone.
+ await upgraded.close();
+ await fs.rm(join(f.path,'admissions',key));await fs.rm(join(f.path,'run-bindings',key));
+ const restarted=f.admission();restarted.setWorkRecords(async()=>journal.work);
+ await restarted.recover();
+ assert.equal(restarted.get('owner','session',d.processed_event_id)?.run_id,runId);
+ assert.equal(f.runs.size,1);
+});
+
+test('PLAN-0214: corrupt amendments are isolated without blocking ingress or indexed recovery',async t=>{
+ const f=await fixture(t),a=f.admission(),journal=new ActivityJournal({directory:join(f.path,'activity-journal'),storage:f.storage});
+ f.cleanup.push(async()=>{await a.close();journal.close();});f.set({loss:false});a.setWorkRecords(async()=>journal.work);
+ const valid=digest('valid'),conflict=digest('conflict'),ns='run-amendment-intents';
+ const base={principal_id:'owner',session_id:'s',run_id:'r',processed_event_id:'d',target:'main',seq:1,text:'keep',
+  target_session_id:'s',target_processed_event_id:'origin'};
+ journal.work.put({kind:'amendment',principal_id:'owner',job_id:amendmentWorkId(conflict),origin_processed_event_id:'different'});
+ for(const amendment_id of [valid,conflict])await f.storage.publish(ns,amendment_id,Buffer.from(canonical({...base,amendment_id})));
+ await f.storage.publish(ns,digest('truncated'),Buffer.from('{"text":"private-content'));
+ await f.storage.publish(ns,digest('missing'),Buffer.from('{}'));
+ const logs:unknown[][]=[];t.mock.method(console,'error',(...args:unknown[])=>logs.push(args));
+ assert.deepEqual(await journal.work.importAmendments(f.storage),{complete:true,skipped_corrupt:3,failed_transient:0});
+ assert.equal(logs.length,3);
+ assert.ok(logs.every(args=>args[0]==='AMENDMENT_IMPORT_SKIPPED'&&!JSON.stringify(args).includes('private-content')));
+ await a.admit(await f.d('fresh'),'new','skill');await until(()=>!!a.find('r1'));
+ const list=f.storage.list.bind(f.storage);
+ f.storage.list=async(...args)=>{assert.notEqual(args[0],ns);return list(...args);};
+ assert.deepEqual((await a.pendingAmendments()).map(r=>r.amendment_id),[valid]);
+});
+
+test('PLAN-0214: EIO preserves sequence, rollback writes remain visible read-only and reimport once',async t=>{
+ const f=await fixture(t),directory=join(f.path,'activity-journal'),journal=new ActivityJournal({directory,storage:f.storage});
+ f.set({loss:false});
+ const a=f.admission(),restart=f.admission(),reader=f.admission(),work=journal.work;
+ f.cleanup.push(async()=>{await Promise.all([a.close(),reader.close(),restart.close()]);journal.close();});
+ a.setWorkRecords(async()=>work);restart.setWorkRecords(async()=>work);
+ const origin=await f.d('original'),ns='run-amendment-intents',legacy=digest('legacy'),later=digest('later');
+ const base={principal_id:'owner',session_id:'s',target_session_id:'s',target_processed_event_id:origin.processed_event_id,
+  run_id:'r1',child_id:'worker',seq:7,text:'legacy',native_binding:{profile:'default',profile_home:'/fixture',
+  requested_session_id:'s',scope:'owner',instructions:'skill',grant_toolsets:[]}};
+ const seed=(amendment_id:string,seq:number)=>f.storage.publish(ns,amendment_id,
+  Buffer.from(canonical({...base,amendment_id,processed_event_id:'event-'+seq,seq})));
+ await seed(legacy,7);
+ const read=f.storage.read.bind(f.storage),list=f.storage.list.bind(f.storage);
+ let fail=true,scans=0;
+ f.storage.read=async(...args)=>{
+  if(fail&&args[0]===ns&&args[1]===legacy){fail=false;throw Object.assign(Error('storage unavailable'),{code:'EIO'});}
+  return read(...args);
+ };
+ f.storage.list=async(...args)=>{if(args[0]===ns)scans++;return list(...args);};
+ const imports=t.mock.method(work,'importAmendments');
+ await a.admit(origin,'s','skill');await until(()=>!!a.find('r1'));
+ assert.deepEqual(await imports.mock.calls[0]!.result,{complete:false,skipped_corrupt:0,failed_transient:1});
+ await a.observeNativeChildren(a.find('r1')!,[{event:'subagent.start',run_id:'r1',subagent_id:'worker',child_session_id:'child',timestamp:1700000000}]);
+ scans=0;
+ assert.deepEqual((await a.pendingAmendments()).map(r=>r.amendment_id),[legacy]);
+ const next=await a.amend(await f.d('new'),'s','r1','new','worker');
+ assert.equal(next.seq,8);assert.equal(scans,2);
+ assert.ok(work.get('owner',amendmentWorkId(next.amendment_id)));
+ assert.ok((await list(ns)).includes(next.amendment_id));
+ await a.recover();scans=0;
+ assert.equal((await a.pendingAmendments()).length,2);assert.equal(scans,0);await a.close();
+
+ await seed(later,9);
+ const receipt={principal_id:'owner',amendment_id:next.amendment_id,processed_event_id:next.processed_event_id,run_id:'r1',child_id:'worker',seq:8};
+ for(const status of ['queued','processed'])await f.storage.publish('run-amendment-receipts',
+  status==='queued'?amendmentQueuedReceiptKey(next.amendment_id):next.amendment_id,Buffer.from(canonical({...receipt,status})));
+ const snapshot=async()=>Promise.all((await fs.readdir(directory)).sort().map(name=>fs.readFile(join(directory,name))));
+ const before=await snapshot(),ro=WorkRecords.openReadOnly(directory)!;
+ try{
+  reader.setWorkRecords(async()=>ro.work);
+  await assert.rejects(ro.work.importAmendments(f.storage),{code:'WORK_RECORDS_READ_ONLY'});
+  assert.deepEqual((await reader.pendingAmendments()).map(r=>r.amendment_id).sort(),[legacy,later].sort());
+  assert.equal((await reader.reconcileAmendment('owner','s',next.amendment_id)).status,'processed');
+ }finally{await reader.close();ro.close();}
+ assert.deepEqual(await snapshot(),before);
+ scans=0;await restart.recover();assert.equal(scans,1);
+ assert.deepEqual((await restart.pendingAmendments()).map(r=>r.amendment_id).sort(),[legacy,later].sort());
+ assert.equal(work.get('owner',amendmentWorkId(next.amendment_id))?.amendment_queued?.status,'queued');
+ assert.equal((await restart.reconcileAmendment('owner','s',next.amendment_id)).status,'processed');
+ assert.equal((await restart.amend(await f.d('last'),'s','r1','last','worker')).seq,10);
+ assert.equal(scans,1);
 });

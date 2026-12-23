@@ -359,6 +359,7 @@ struct YimiCallView: View {
                         .accessibilityIdentifier("yimi.call.refreshAvatarPrice")
                 }
                 Button(vm.cameraEnabled ? "关闭镜头" : "打开镜头", action: actions.switchMode)
+                    .disabled(connecting)
                     .accessibilityIdentifier("yimi.call.menu.camera")
                 if video { Button("翻转镜头", action: flip).disabled(!vm.cameraEnabled).accessibilityIdentifier("yimi.call.menu.flipCamera") }
             } label: {

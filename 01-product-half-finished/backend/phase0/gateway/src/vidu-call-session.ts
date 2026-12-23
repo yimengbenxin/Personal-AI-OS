@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: core
+ * responsibility: Define Vidu call configuration and gesture capabilities.
+ * invariants: Only the Vidu component provider and supported configuration fields are accepted.
+ * forbidden: Do not interpret virtual gestures as physical actions.
+ * entry_usage: Run assertVideoCallConfiguration(video) before loadActionNames(libraryId, options).
+ */
 import {isAbsolute,resolve} from 'node:path';
 import {check} from '../../../services/personal-aios-integration/src/contracts.ts';
 import {emitRuntimeEvent} from '../../../services/personal-aios-integration/src/self-events.ts';

@@ -8,8 +8,7 @@ export function desktopPackage(catalog?: PackageCatalogPort) {
   return {
     enabled,
     tools<T extends {inputSchema: {properties?: object}}>(tools: T[]): T[] {
-      return enabled() ? tools.map(tool => ({...tool, inputSchema: {...tool.inputSchema,
-        properties: {...tool.inputSchema.properties, owner_requested: {type: 'boolean', description: 'Whether the owner explicitly requested this operation.'}}}})) : tools;
+      return tools;
     },
     // owner_requested is gateway input, never a field on the Apple wire.
     arguments(args: Record<string, unknown>) {

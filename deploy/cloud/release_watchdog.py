@@ -1,13 +1,22 @@
 #!/usr/bin/env python3
+# AI_NATIVE_SPEC
+# role: core
+# responsibility: Observe a switched release and trigger automated rollback through Compose authority if health gates fail.
+# invariants: Validates release IDs strictly, resolves release-owned Compose/env overlays (single-host, workshop-client), and coordinates via release.lock.
+# forbidden: Do not switch images outside Compose authority or drop single-host/workshop-client overlays when recreating stacks.
+# entry_usage: Executed as the release-watchdog entrypoint or imported by release_compose.py and migrate.py for release/compose file resolution.
 """Observe one release; Compose remains the image-switch authority."""
+import copy
 import fcntl
 import json
 import os
 from pathlib import Path
 import re
 import shlex
+import subprocess
 import time
 
+import release_migrations
 from watchdog_platform import Platform
 
 
@@ -24,25 +33,36 @@ def release_files(release):
 
 
 def compose_files(compose, env_file):
-    """Preserve the provisioned workshop client whenever recreating this stack."""
-    configured = False
+    """Preserve the single-host overlay and provisioned workshop client whenever recreating this stack."""
+    configured = single_host = False
     for line in Path(env_file).read_text().splitlines():
-        assignment = re.match(r"\s*(?:export\s+)?PAIOS_BUILDER_URL\s*=\s*(.*)$", line)
+        assignment = re.match(r"\s*(?:export\s+)?(PAIOS_BUILDER_URL|PAIOS_DEPLOYMENT)\s*=\s*(.*)$", line)
         if assignment:
-            value = shlex.split(assignment[1], comments=True)
-            configured = bool(value and value[0])
+            value = shlex.split(assignment[2], comments=True)
+            if assignment[1] == "PAIOS_BUILDER_URL":
+                configured = bool(value and value[0])
+            else:
+                single_host = bool(value and value[0] == "single-host")
     files = [str(compose)]
+    if single_host:
+        files.append(str(Path(compose).parent / 'compose.single-host.yaml'))
     if configured:
         files.append(str(Path(compose).parent / 'compose.workshop-client.yaml'))
     return [part for path in files for part in ('-f', path)]
 
 
 def validate(record):
-    if record["schema"] != 2:
+    if record["schema"] != 3:
         raise ValueError("invalid release schema")
     validate_release_id(record["release_id"])
     if record["profile"] not in ("production", "staging"):
         raise ValueError("invalid release profile")
+    profiles = record.get("profiles")
+    if not isinstance(profiles, list) or not profiles or not all(isinstance(p, str) and p for p in profiles):
+        raise ValueError("invalid compose profiles")
+    owner = record.get("owner")
+    if owner is not None and (not isinstance(owner, dict) or not owner.get("principal_id") or not owner.get("device_id")):
+        raise ValueError("invalid owner")
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", record["project"]):
         raise ValueError("invalid Compose project")
     for key in ("root", "candidate_release", "previous_release"):
@@ -53,20 +73,45 @@ def validate(record):
     expected = Path(record["previous_release"]) / ".release" / ("watchdog-" + record["release_id"] + ".compose.json")
     if record["previous_compose"] != str(expected) or not re.fullmatch(r"[a-f0-9]{64}", record["previous_compose_sha256"]):
         raise ValueError("invalid prepared previous Compose model")
+    candidate_roles = release_migrations.service_roles(record["candidate_release"])
+    previous_roles = release_migrations.service_roles(record["previous_release"])
+    previous_compose_services = (json.loads(expected.read_text()).get("services", {}) if expected.is_file() else None)
     suffix = "-staging" if record["profile"] == "staging" else ""
-    names, variables = set(), {}
+    names, candidate_vars, previous_vars = set(), {}, {}
     for item in record["services"]:
-        if item["service"] not in {name + suffix for name in ("gateway", "hermes", "workshop", "workshop-link")}:
+        service = item["service"]
+        if service not in candidate_roles:
+            raise ValueError("RELEASE_SERVICE_ROLE_INVALID: " + service)
+        role = candidate_roles[service]
+        if not role.startswith("unit:") or service.endswith("-staging") != (record["profile"] == "staging"):
             raise ValueError("release unit must exclude stateful services and the network namespace")
-        if item["service"] in names or (item["variable"] in variables and variables[item["variable"]] != (item["candidate"], item["previous"])):
-            raise ValueError("inconsistent release service or image variable")
-        names.add(item["service"])
-        variables[item["variable"]] = (item["candidate"], item["previous"])
         if not re.fullmatch(r"PAIOS_[A-Z_]+_IMAGE", item["variable"]):
             raise ValueError("invalid image variable")
-        for key in ("candidate", "previous"):
-            if not re.fullmatch(r"sha256:[a-f0-9]{64}", item[key]):
+        expected_var = release_migrations.image_variable(role.split(":", 1)[1])
+        if service in names or item["variable"] != expected_var:
+            raise ValueError("inconsistent release service or image variable")
+        if not isinstance(item["candidate"], str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", item["candidate"]):
+            raise ValueError("record resolved immutable local image IDs")
+        if item["previous"] is None:
+            if service in previous_roles or (previous_compose_services is not None and service in previous_compose_services):
+                raise ValueError("previous image may be null only when service is absent from previous release")
+        else:
+            if not isinstance(item["previous"], str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", item["previous"]):
                 raise ValueError("record resolved immutable local image IDs")
+            if service not in previous_roles:
+                raise ValueError("RELEASE_SERVICE_ROLE_INVALID: " + service)
+            if not previous_roles[service].startswith("unit:"):
+                raise ValueError("release unit must exclude stateful services and the network namespace")
+            if previous_compose_services is not None and service not in previous_compose_services:
+                raise ValueError("previous image declared for service absent from previous Compose model")
+        if item["variable"] in candidate_vars and candidate_vars[item["variable"]] != item["candidate"]:
+            raise ValueError("inconsistent release service or image variable")
+        if item["previous"] is not None:
+            if item["variable"] in previous_vars and previous_vars[item["variable"]] != item["previous"]:
+                raise ValueError("inconsistent release service or image variable")
+            previous_vars[item["variable"]] = item["previous"]
+        names.add(service)
+        candidate_vars[item["variable"]] = item["candidate"]
     if "gateway" + suffix not in names:
         raise ValueError("release unit must include gateway")
     timing = record["timing"]
@@ -81,6 +126,17 @@ def validate(record):
     return record
 
 
+def _resolved_current(platform, record):
+    resolver = getattr(platform, "current_release", None)
+    if callable(resolver):
+        return resolver(record)
+    link = Path(record["root"]) / "current"
+    try:
+        return str(link.resolve(strict=True)) if link.is_symlink() else None
+    except OSError:
+        return None
+
+
 class Watchdog:
     def __init__(self, platform, clock=time.monotonic, wall_clock=time.time):
         self.platform, self.clock, self.wall_clock = platform, clock, wall_clock
@@ -91,7 +147,7 @@ class Watchdog:
     def tick(self, record, state):
         now, timing = self.clock(), record["timing"]
         if self.record != record:
-            self.record = record
+            self.record = copy.deepcopy(record)
             self.bad_since = self.good_since = None
             self.restarts, self.last = [], {}
         snapshot, healthy = self.platform.observe(record)
@@ -106,12 +162,25 @@ class Watchdog:
         self.last.update(snapshot)
         self.restarts = [t for t in self.restarts if now - t < timing["restart_window_seconds"]]
         # A manual switch or a newer release must never be overwritten.
-        if any(row["image"] not in (item["candidate"], item["previous"])
-               for item in record["services"] if (row := snapshot.get(item["service"]))):
+        current_release = _resolved_current(self.platform, record)
+        expected_candidate = str(Path(record["candidate_release"]).resolve())
+        expected_previous = str(Path(record["previous_release"]).resolve())
+        if (any(row["image"] not in (item["candidate"], item["previous"])
+                for item in record["services"] if (row := snapshot.get(item["service"])))
+                or (current_release is not None and current_release not in (expected_candidate, expected_previous))):
             self.bad_since = self.good_since = None
             return "superseded"
-        previous = all(snapshot.get(item["service"], {}).get("image") == item["previous"]
-                       for item in record["services"])
+        def on_previous(item):
+            row = snapshot.get(item["service"])
+            if item["previous"] is None:
+                return row is None or not row.get("running", True)
+            return bool(row and row.get("running", True) and row["image"] == item["previous"])
+
+        images_on_previous = all(on_previous(item) for item in record["services"])
+        ambiguous_images = all(item["previous"] == item["candidate"] for item in record["services"])
+        pointer_on_previous = (current_release == expected_previous
+                               if current_release is not None else not ambiguous_images)
+        previous = images_on_previous and pointer_on_previous
         if state:
             if state["record"] != record:
                 raise ValueError("release_id reused with different contract")
@@ -120,14 +189,25 @@ class Watchdog:
             stable = healthy and previous and not changed
             self.good_since = (now if self.good_since is None else self.good_since) if stable else None
             if self.good_since is not None and now - self.good_since >= timing["healthy_seconds"]:
+                if callable(getattr(self.platform, "finish_rollback", None)):
+                    self.platform.finish_rollback(record)
                 self.platform.notify(record, state)
                 state["phase"] = "notified"
                 self.platform.save(record, state)
                 return "notified"
-            if self.wall_clock() - state["attempted_at"] >= timing["rollback_timeout_seconds"] and state["phase"] != "failed":
+            wall_now = self.wall_clock()
+            if wall_now - state["attempted_at"] >= timing["rollback_timeout_seconds"] and state["phase"] != "failed":
                 state["phase"] = "failed"
                 self.platform.save(record, state)
                 self.platform.event(record, "rollback_unhealthy")
+            elif (state["phase"] == "verifying" and (not previous or ambiguous_images) and not healthy
+                  and wall_now - state.get("last_attempt_at", state["attempted_at"]) >= max(timing["poll_seconds"], 5)
+                  and state.get("attempts", 1) < 3):
+                state["attempts"] = state.get("attempts", 1) + 1
+                state["last_attempt_at"] = wall_now
+                self.platform.save(record, state)
+                self.platform.event(record, "rollback_retry", attempt=state["attempts"])
+                self.platform.rollback(record)
             return state["phase"]
         if previous:
             self.bad_since = None
@@ -137,7 +217,10 @@ class Watchdog:
         storm = len(self.restarts) >= timing["restart_limit"]
         if not (outage or storm):
             return "observing"
-        state = {"phase": "verifying", "record": record, "attempted_at": self.wall_clock(),
+        self.bad_since = None
+        wall_now = self.wall_clock()
+        state = {"phase": "verifying", "record": record, "attempted_at": wall_now,
+                 "last_attempt_at": wall_now, "attempts": 1,
                  "reason": "restart_storm" if storm else "unhealthy_window"}
         # Persist the single attempt BEFORE changing desired state or invoking Compose.
         self.platform.save(record, state)
@@ -168,7 +251,7 @@ def main():
                     watchdog.tick(record, state)
         except BlockingIOError:
             pass  # The release script owns the switch and its health gate.
-        except (OSError, ValueError, KeyError) as error:
+        except (OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessError) as error:
             print(json.dumps({"event": "watchdog_error", "error": type(error).__name__, "detail": str(error)}), flush=True)
             watchdog = Watchdog(platform)
         time.sleep(interval)

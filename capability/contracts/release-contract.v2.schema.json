@@ -69,6 +69,13 @@
         "optional"
       ]
     },
+    "service_roles": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^unit:[a-z][a-z-]*$|^steady$|^job$"
+      }
+    },
     "required_capability_packages": {
       "type": "array",
       "uniqueItems": true,
@@ -77,26 +84,12 @@
         "minLength": 1
       }
     },
-    "coordinated_apps": {
+    "conditional_capability_packages": {
+      "description": "Capability packages gated by deployment switches when PAIOS_DEPLOYMENT is 'single-host': a mapped package is turned off unless its switch environment variable equals '1'. Outside single-host (or when absent), no package is turned off.",
       "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "contract_version",
-        "clients"
-      ],
-      "properties": {
-        "contract_version": {
-          "type": "integer",
-          "minimum": 1
-        },
-        "clients": {
-          "type": "array",
-          "uniqueItems": true,
-          "items": {
-            "type": "string",
-            "minLength": 1
-          }
-        }
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^PAIOS_ENABLE_[A-Z0-9_]+$"
       }
     },
     "store_backup": {

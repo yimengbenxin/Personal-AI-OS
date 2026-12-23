@@ -7,9 +7,16 @@ from pathlib import Path
 
 from jsonschema import Draft202012Validator
 
-from capability.packages.mcd.server.server import official_call, public_data, run
+from capability.packages.mcd.server.server import public_data, run
+from capability.sdk.python.streamable_http import (
+    McpToolResultError,
+    call_streamable_http_mcp,
+    classify_business_error,
+    classify_mcp_error,
+)
 from capability.sdk.python.yimi_receipt import receipt, unknown_fact, value
 
+AUTH_DETAIL = '请在 https://open.lkcoffee.com/mcp 登录并复制 Token。'
 OPERATIONS = ('describe', 'queryShopList', 'searchProductForMcp', 'switchProduct',
               'queryProductDetailInfo', 'previewOrder', 'queryOrderDetailInfo', 'prepareOrder')
 SHOP_PROPERTIES = {field: {'type':'number'} for field in ('latitude', 'longitude')}
@@ -17,14 +24,14 @@ SHOP_ARGUMENTS = {'type':'object', 'properties':SHOP_PROPERTIES, 'required':list
 
 
 async def remote(operation, arguments, token):
-    result = await official_call('https://gwmcp.lkcoffee.com/order/user/mcp',
-                                 {'Authorization':'Bearer ' + token}, operation, arguments)
+    result = await call_streamable_http_mcp('https://gwmcp.lkcoffee.com/order/user/mcp',
+                                            {'Authorization':'Bearer ' + token}, operation, arguments)
     if operation == 'describe':
         return {'success':True, 'data':[tool.model_dump(by_alias=True, exclude_none=True)
                 for tool in result.tools if tool.name in OPERATIONS]}
     result = result.model_dump(by_alias=True, exclude_none=True)
     if result['isError']:
-        return None
+        raise McpToolResultError(result)
     if 'structuredContent' in result:
         return result['structuredContent']
     if len(result['content']) != 1 or result['content'][0]['type'] != 'text':
@@ -45,7 +52,7 @@ def query(operation, arguments, payment_intent=None, quote_receipt_ref=None):
         token = ''
     if not token:
         return receipt('waiting', status={'reason_code':'CREDENTIAL_NOT_CONFIGURED'},
-            next={'waiting_on':'owner', 'waiting_detail':'请在 https://open.lkcoffee.com/mcp 登录并复制 Token。'})
+            next={'waiting_on':'owner', 'waiting_detail':AUTH_DETAIL})
     if operation == 'queryShopList':
         errors = [error.message if error.validator == 'required' else f'{error.json_path}: expected {error.validator_value}'
                   for error in Draft202012Validator(SHOP_ARGUMENTS).iter_errors(arguments)]
@@ -74,7 +81,12 @@ def query(operation, arguments, payment_intent=None, quote_receipt_ref=None):
         return receipt('unknown', status={'reason_code':'LUCKIN_QUOTE_UNIT_UNVERIFIED'}, values=values,
             next={'retry':'forbidden'}, unknowns=unknowns + [unknown_fact('price_unit', '官方金额单位未核实，尚未创建订单。')])
 
-    result = asyncio.run(remote(operation, arguments, token))
+    try:
+        result = asyncio.run(remote(operation, arguments, token))
+    except Exception as error:
+        return classify_mcp_error(error, auth_detail=AUTH_DETAIL, service_prefix='LUCKIN',
+            redact=(token,), values=values, unknowns=unknowns,
+            transport_unknowns=(unknown_fact('result', '官方服务连接超时或中断。'),))
     if operation == 'queryOrderDetailInfo':
         content = ([{'key':'luckin:queryOrderDetailInfo', 'text':json.dumps(public_data(result['data']), ensure_ascii=False), 'provenance':'observed'}]
                    if isinstance(result, dict) and result.get('success') is True and 'data' in result else [])
@@ -89,8 +101,9 @@ def query(operation, arguments, payment_intent=None, quote_receipt_ref=None):
                        unknowns=unknowns + [unknown_fact('result', '官方服务未返回可识别的业务结果。')])
     if not result['success']:
         message = result.get('message') or result.get('msg')
-        content = [{'key':'luckin:error', 'text':message[:300], 'provenance':'observed'}] if isinstance(message, str) and message else []
-        return receipt('failed', status={'reason_code':'LUCKIN_REQUEST_FAILED'}, values=values, content=content, unknowns=unknowns)
+        return classify_business_error(result, auth_detail=AUTH_DETAIL, service_prefix='LUCKIN',
+            detail_text=message if isinstance(message, str) else '', redact=(token,),
+            values=values, unknowns=unknowns)
     if operation == 'previewOrder' and isinstance(result.get('data'), dict):
         price = result['data'].get('discountPrice')
         if isinstance(price, (int, float)) and not isinstance(price, bool):

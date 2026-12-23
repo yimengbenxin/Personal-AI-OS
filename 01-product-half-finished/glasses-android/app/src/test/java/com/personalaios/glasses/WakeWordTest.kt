@@ -32,7 +32,8 @@ class WakeWordTest {
             assertEquals(phase.name, phase !in enrolmentWindow, wakeTaps(enrollment))
         }
         assertTrue(localCaptureArmed(standby))
-        assertFalse(wakeTaps(standby, paying = true))
+        assertFalse(wakeTaps(standby.copy(paying = true)))
+        assertTrue(wakeTaps(standby.copy(paying = false)))
         assertFalse(localCaptureArmed(standby.copy(capture = CaptureState(worn = false))))
         assertFalse(localCaptureArmed(standby.copy(paired = false)))
     }
@@ -48,7 +49,7 @@ class WakeWordTest {
         // Live/pending calls, payment, unknown wear, removal and unpaired state cannot wake.
         assertFalse(wakeTaps(idle.copy(callId = "call")))
         assertFalse(wakeTaps(idle.copy(busy = true)))
-        assertFalse(wakeTaps(idle, paying = true))
+        assertFalse(wakeTaps(idle.copy(paying = true)))
         assertFalse(wakeTaps(idle.copy(capture = CaptureState(worn = false))))
         assertFalse(wakeTaps(idle.copy(capture = CaptureState())))
         assertTrue(wakeTaps(idle.copy(listening = false)))

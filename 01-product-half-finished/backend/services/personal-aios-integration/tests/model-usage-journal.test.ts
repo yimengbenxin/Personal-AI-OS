@@ -1,3 +1,4 @@
+import {TEST_HANG_TIMEOUT_MS} from './support/harness.ts';
 import {waitForCondition} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -19,7 +20,7 @@ import {PaymentAuthority} from '../src/payment/authority.ts';
 import {EVENT_SCHEMA,sha256} from '../src/contracts.ts';
 import {handleModelSettingsHttp} from '../src/model-settings-http.ts';
 
-test('offline usage POST survives native SQLite reopen and Integration restart; journal replay never reexecutes paid inference',{timeout:60000},async t=>{
+test('offline usage POST survives native SQLite reopen and Integration restart; journal replay never reexecutes paid inference',{timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
   const root=await mkdtemp(join(tmpdir(),'usage-journal-')),repository=fileURLToPath(new URL('../../../../../',import.meta.url));
   const nativeSource=process.env.PAIOS_NATIVE_SOURCE_TEST_ROOT,python=process.env.PAIOS_HERMES_PYTHON;
   assert.ok(nativeSource&&python,'Set PAIOS_NATIVE_SOURCE_TEST_ROOT and PAIOS_HERMES_PYTHON to the committed candidate');

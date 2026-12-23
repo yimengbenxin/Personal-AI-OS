@@ -9,6 +9,9 @@ from urllib.error import HTTPError
 
 import pytest
 
+from test_cloud_init import INTEGRATION, PRODUCT_CONFIG, cloud, home, load
+from test_provider_context import native_runtime
+
 ROOT = Path(__file__).parents[2]
 spec = importlib.util.spec_from_file_location("yimi_gateway_test", ROOT / "integrations/hermes/yimi_gateway/__init__.py")
 plugin = importlib.util.module_from_spec(spec)
@@ -36,6 +39,89 @@ def test_enabled_builtin_toolsets_have_receipt_classes():
              for name in resolve_toolset(group, include_registry=False)}
     names -= set(resolve_toolset('kanban', include_registry=False)) - set(policy['conversation_tools'])
     assert not (names - policy['tool_effects'].keys()), sorted(names - policy['tool_effects'].keys())
+
+
+def test_first_wire_and_direct_bridge_calls_use_native_gateway_hooks(home, monkeypatch, native_runtime):
+    from unittest.mock import MagicMock
+    from hermes_cli import plugins
+    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+    from openai.types.chat import ChatCompletion
+    from run_agent import AIAgent
+    from tools.registry import registry
+
+    exposure = json.loads((ROOT / 'capability/contracts/native-tool-scope.v1.json').read_text())['tool_exposure']
+    owner = exposure['scopes']['owner']
+    cloud.initialize(home, INTEGRATION, PRODUCT_CONFIG)
+    profile = load(home)
+    config = {'tools': profile['tools'],
+              'model': {'context_length': 64000}, 'auxiliary': {'title_generation': {'enabled': False}}}
+    (home / 'config.yaml').write_text(json.dumps(config))
+    monkeypatch.setenv('HERMES_HOME', str(home))
+    monkeypatch.setattr(plugins, 'get_plugin_manager', lambda: native_runtime.manager)
+    monkeypatch.setattr('agent.model_metadata.fetch_model_metadata', lambda *a, **kw: {})
+    reply, send = 'mcp__platform_ts__paios_open_reply', 'mcp__messaging__send_message'
+    requests, decisions, dispatched, receipts = [], [], [], []
+
+    def source(operation, body=None):
+        if operation == 'model':
+            return {'tools': body['tools'], 'append': None}
+        if operation == 'catalog':
+            return {'tools': [reply, send]}
+        if operation == 'decide':
+            decisions.append((body['tool_name'], body['args']))
+            return {'action': 'block', 'message': 'first recipient confirmation'} if body['tool_name'] == send else {'action': 'allow'}
+        if operation in ('receipt', 'observe'):
+            receipts.append((operation, body['tool_name']))
+            return {'model_view': 'reply opened'}
+
+    native_runtime.gateway.rpc = source
+    calls = [(reply, {'reply_mode': 'none'}), (send, {'recipient': 'fixture'})]
+    def complete(**kwargs):
+        index = len(requests)
+        requests.append(kwargs)
+        message = {'role': 'assistant', 'content': 'done'}
+        if index < len(calls):
+            name, args = calls[index]
+            payload = {'calls': [{'name': name, 'arguments': args}]}
+            message.update(content=None, tool_calls=[{'id': f'call-{index}', 'type': 'function',
+                'function': {'name': 'tool_call', 'arguments': json.dumps(payload)}}])
+        return ChatCompletion(id='fixture', object='chat.completion', created=0, model='fixture',
+            choices=[{'index': 0, 'message': message, 'finish_reason': 'tool_calls' if index < len(calls) else 'stop'}])
+
+    client = MagicMock()
+    client.chat.completions.create.side_effect = complete
+    monkeypatch.setattr('agent.process_bootstrap.OpenAI', lambda **kw: client)
+    token = set_hermes_home_override(home)
+    registrations = []
+    agent = None
+    try:
+        for name, args in calls:
+            previous = registry.snapshot_registration(name)
+            registry.register(name=name, toolset='mcp-fixture', override=True,
+                schema={'name': name, 'description': name, 'parameters': {'type': 'object',
+                        'properties': {field: {'type': 'string'} for field in args}, 'required': list(args)}},
+                handler=lambda args, **kw: dispatched.append(args) or '{"success":true}')
+            registrations.append((name, registry.snapshot_registration(name), previous))
+        agent = AIAgent(api_key='fixture', base_url='http://127.0.0.1:9/v1', provider='custom', model='fixture',
+            session_id='bridge', platform='api_server', quiet_mode=True, max_iterations=4, skip_context_files=True,
+            skip_memory=True, skip_background_review=True, save_trajectories=False,
+            enabled_toolsets=[*profile['platform_toolsets']['api_server'], 'mcp-fixture'])
+        agent._disable_streaming = True
+        result = agent.run_conversation('Exercise the synthetic reply and send gates.')
+        wire = requests[0]['tools']
+        assert {tool['function']['name'] for tool in wire} == set(owner['direct_core_tools'] + exposure['bridge_tools'])
+        assert reply not in json.dumps(wire) and send not in json.dumps(wire)
+        assert decisions == calls
+        assert dispatched == [{'reply_mode': 'none'}]
+        assert ('observe', reply) in receipts and ('receipt', reply) in receipts
+        outputs = [m['content'] for m in result['messages'] if m['role'] == 'tool']
+        assert 'reply opened' in outputs[0] and 'first recipient confirmation' in outputs[1]
+    finally:
+        if agent is not None:
+            agent.close()
+        for registration in reversed(registrations):
+            registry.restore_registration(*registration)
+        reset_hermes_home_override(token)
 
 
 @pytest.fixture
@@ -195,7 +281,7 @@ def test_gateway_and_memory_transport_keep_their_wire_contracts(tmp_path, monkey
     assert gateway.rpc('decide', {'value': 1}) == {'action': 'allow'}
     assert provider.prefetch('query', session_id='session') == 'saved'
     assert calls == [
-        (base + '/internal/hermes/gateway/yimi-build/decide', {'value': 1}, None, {}),
+        (base + '/internal/hermes/gateway/yimi-build/decide', {'value': 1}, None, {'timeout': 60}),
         (base + '/internal/hermes/gateway/yimi-build/prefetch',
          {'session_id': 'session', 'input': 'query'}, 'yimi-build', {'timeout': 17}),
     ]
@@ -205,6 +291,9 @@ def test_gateway_and_memory_transport_keep_their_wire_contracts(tmp_path, monkey
     provider._schemas = None
     with pytest.raises(ValueError, match='internal_response_budget_exceeded'):
         provider.get_tool_schemas()
+    replies.append(b'{"tools":[]}')
+    assert gateway.rpc('catalog', {'tool_name': 'fixture'}) == {'tools': []}
+    assert calls[-1][-1] == {'timeout': 15}
     replies.append(b'{"action":"allow"}')
     assert gateway.rpc('decide', {'tool_name': 'delegate_task', 'args': {'action': 'stop'}}) == {'action': 'allow'}
     assert calls[-1][-1] == {'timeout': 1}

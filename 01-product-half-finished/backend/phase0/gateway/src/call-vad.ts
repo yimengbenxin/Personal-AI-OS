@@ -62,7 +62,7 @@ export function callVad(open:(signal:AbortSignal)=>Promise<SpeechVadStream>,spee
     }).catch(fail).finally(()=>{busy=false;pump();});
   };
   const ready=Promise.all([open(abort.signal),openKeywords?.(abort.signal)]).then(([value,kws])=>{stream=value;keywords=kws;if(closed){void value.close();void kws?.close();}else pump();}).catch(fail);
-  return {ready,current:()=>start>=0&&tail-start>=verifyMs*16?detail(tail,'verify'):undefined,available:()=>!!stream&&!closed,push:(pcm:Int16Array,archive?:Promise<PcmArchiveSnapshot|undefined>,microphone_id?:string)=>{
+  return {ready,active:()=>start>=0,current:()=>start>=0&&tail-start>=verifyMs*16?detail(tail,'verify'):undefined,available:()=>!!stream&&!closed,push:(pcm:Int16Array,archive?:Promise<PcmArchiveSnapshot|undefined>,microphone_id?:string)=>{
     if(closed||finishing)return;
     packets.push({length:pcm.length,offset:0,...(archive?{archive}:{}),...(microphone_id?{microphone_id}:{})});void archive?.catch(()=>{});
     for(const v of pcm)buffer.push(v/32768);

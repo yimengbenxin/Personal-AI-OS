@@ -28,6 +28,7 @@ import {EVENT_SCHEMA,type RawEvent} from '../../../services/personal-aios-integr
 import type {RealtimeBootstrapConnectedInput} from '../src/realtime-public-control-runtime.ts';
 import type {WireAttachment} from '../src/personal-aios-terminal-wire.ts';
 import {createDesktopSimulator} from '../tools/mac-product-sim-client.ts';
+import {skyHarnessTools} from '../src/sky-harness-relay.ts';
 import {presentationTools,textPlanHash} from '../src/presentation-validate.ts';
 import {succeeded,to_mcp_result,accepted} from '../../../../../capability/sdk/ts/receipt.ts';
 const manifest=JSON.parse(readFileSync(new URL('../../../../../integrations/contracts/desktop-tools.v1.json',import.meta.url),'utf8'));
@@ -35,7 +36,7 @@ const ok={content:[{type:'text' as const,text:'ok'}]},token='desktop-relay-inter
 const errorCode=(result:unknown)=>(result as {structuredContent?:{error?:{code?:string}}}).structuredContent?.error?.code;
 const settle=async()=>{for(let n=0;n<20;n++)await new Promise<void>(resolve=>setImmediate(resolve));};
 type MacHandler=(request:CallToolRequest,extra:{requestId:string|number;signal:AbortSignal},server:Server)=>Promise<CallToolResult>;
-async function fixture(t:test.TestContext,settings:{time_zone?:string;analyzeVision?:HermesClient['analyzeVision'];owner?:boolean;onManifest?:()=>void;stallManifest?:()=> 'partial'|'drop'|undefined;runtime?:Parameters<typeof createDesktopRelay>[0]['runtime'];meeting?:boolean;presentationContext?:()=>unknown;presentationChoices?:()=>unknown;mismatch?:boolean;config?:unknown;capability?:boolean;handler?:MacHandler;prepareDownload?:Awaited<ReturnType<typeof createDesktopFiles>>['prepareDownload']}={}) {
+async function fixture(t:test.TestContext,settings:{sky?:boolean;onSkyHarnessPeerGone?:(principal:string,device:string,code:string)=>void;time_zone?:string;analyzeVision?:HermesClient['analyzeVision'];owner?:boolean;onManifest?:()=>void;stallManifest?:()=> 'partial'|'drop'|undefined;runtime?:Parameters<typeof createDesktopRelay>[0]['runtime'];meeting?:boolean;presentationContext?:()=>unknown;presentationChoices?:()=>unknown;mismatch?:boolean;config?:unknown;capability?:boolean;handler?:MacHandler;prepareDownload?:Awaited<ReturnType<typeof createDesktopFiles>>['prepareDownload']}={}) {
   const root=await fs.mkdtemp(join(tmpdir(),'desktop-relay-')),errors:unknown[]=[],clients:Client[]=[],stops:(()=>void)[]=[],macServers:Server[]=[];
   const rows=['phone','mac','mac-two'].map(id=>({device_id:id,user_id:'owner',device_class:id==='phone'?'iphone':'mac',status:'active',paired_at:at,label:id,
     recipient_public_key:'pk',device_credential_ref:{},media:['data'],governance:{terminal_capabilities:id==='phone'?PHONE_CAPABILITIES:MAC_CAPABILITIES}}));
@@ -44,7 +45,7 @@ async function fixture(t:test.TestContext,settings:{time_zone?:string;analyzeVis
   const pool={query:async(sql:string,args:unknown[]=[])=>{if(sql.startsWith('WITH revoked AS')){const row=rows.find(row=>row.device_id===args[0]&&row.user_id===args[1]);if(row)row.status='revoked';return {rows:row?[row]:[]};}
     assert.match(sql,/FROM paired_devices WHERE status = 'active'/);return {rows:rows.filter(row=>row.status==='active')};}};
   const desktopInitialized=Promise.withResolvers<void>();
-  const config=desktopConfiguration(settings.config??{})!,runtime=settings.runtime??{time_zone:settings.time_zone??'Asia/Taipei',terminals:()=>[source('mac'),source('mac-two')],desktopReady:async()=>{desktopInitialized.resolve();}},http={internal_token:token,max_request_bytes:1048576,request_timeout_ms:10000,resource_snapshot:()=>({turn:{fixture:'desktop-owner'}})};
+  const config=desktopConfiguration(settings.config??{})!,runtime=settings.runtime??{time_zone:settings.time_zone??'Asia/Taipei',terminals:()=>[source('mac'),source('mac-two')],desktopReady:async()=>{desktopInitialized.resolve();}},http:Parameters<typeof createPersonalAIOSServer>[1]={internal_token:token,max_request_bytes:1048576,request_timeout_ms:10000,resource_snapshot:()=>({turn:{fixture:'desktop-owner'}})};
   if(settings.owner)await fs.mkdir(join(root,'central'));
   const owner=settings.owner?await createPersistentPublicExecutionOwner({executionOwner:'hermes_text',central:{
     storage:new PosixStorage(join(root,'central')),native:new HermesClient('http://127.0.0.1:1',token,10000,1048576),
@@ -54,7 +55,7 @@ async function fixture(t:test.TestContext,settings:{time_zone?:string;analyzeVis
     readCurrentBinding:async()=>undefined,deviceId:'phone',participant:{roomPort:new Room()} as never,onError:error=>errors.push(error)}):undefined;
   const files=await createDesktopFiles({...config.files,inbox:join(root,'inbox'),workshop:join(root,'workshop'),onError:error=>errors.push(error)});
   // Register the real relay after the owner has built its HTTP server, with isolated transfer directories.
-  const relay=(await createDesktopRelay({config:settings.config??{},...(settings.capability||settings.meeting?{capabilityCatalog:new Set([...(settings.capability?['mcp__desktop__list_allowed_directories']:[]),...(settings.meeting?['mcp__meeting_assistant__read_deck']:[])])}:{}),analyzeVision:settings.analyzeVision??(async()=>assert.fail('Unexpected vision call')),runtime,sources:{revalidate:async device=>{if(rows.find(row=>row.device_id===device.device_id)?.status!=='active')throw Object.assign(new Error('PAIRED_DEVICE_REVOKED'),{status:403});return device;}},pool:pool as never,http,onError:error=>errors.push(error),files:settings.prepareDownload?{...files,prepareDownload:settings.prepareDownload}:files}))!;
+  const relay=(await createDesktopRelay({...(settings.onSkyHarnessPeerGone?{onSkyHarnessPeerGone:settings.onSkyHarnessPeerGone}:{}),config:settings.config??{},...(settings.capability||settings.meeting?{capabilityCatalog:new Set([...(settings.capability?['mcp__desktop__list_allowed_directories']:[]),...(settings.meeting?['mcp__meeting_assistant__read_deck']:[])])}:{}),analyzeVision:settings.analyzeVision??(async()=>assert.fail('Unexpected vision call')),runtime,sources:{revalidate:async device=>{if(rows.find(row=>row.device_id===device.device_id)?.status!=='active')throw Object.assign(new Error('PAIRED_DEVICE_REVOKED'),{status:403});return device;}},pool:pool as never,http,onError:error=>errors.push(error),files:settings.prepareDownload?{...files,prepareDownload:settings.prepareDownload}:files}))!;
   const listener=owner?.assembly.server??createPersonalAIOSServer(runtime as never,http);await new Promise<void>(resolve=>listener.listen(0,'127.0.0.1',resolve));
   const address=listener.address();assert.ok(address&&typeof address!=='string');const url=new URL(`http://127.0.0.1:${address.port}/internal/desktop/mcp`);
   const connect=async()=>{const client=new Client({name:'hermes-fixture',version:'1'},{capabilities:{elicitation:{form:{}}}}),transport=new StreamableHTTPClientTransport(url,{requestInit:{headers:{authorization:`Bearer ${token}`}}});
@@ -69,7 +70,7 @@ async function fixture(t:test.TestContext,settings:{time_zone?:string;analyzeVis
       if(declared===undefined){room.handleStreamChunk({streamId,content:bytes,chunkIndex:0n});room.handleStreamTrailer({streamId});}return streamId;};
     const macTransport:Transport={start:async()=>{},close:async()=>{},send:async message=>{if('id' in message&&'result' in message&&Array.isArray(message.result.tools)){const stall=settings.stallManifest?.();if(stall){if(stall==='partial')receive(message,undefined,Buffer.byteLength(JSON.stringify(message)));return;}listed=true;}receive(message);if('id' in message&&'result' in message&&Array.isArray(message.result.tools))settings.onManifest?.();}};
     const server=new Server({name:'fake-mac',version:'1'},{capabilities:{tools:{listChanged:true}}});macServers.push(server);
-    server.setRequestHandler(ListToolsRequestSchema,async request=>({tools:mismatch?manifest.tools.map((tool:any,index:number)=>index===0?{...tool,description:'wrong version'}:tool):presentation?[...manifest.tools,...presentationTools]:manifest.tools,...((settings.presentationContext||request.params?._meta?.['ai.yimi.presentation.discover']===true)?{_meta:{...(settings.presentationContext?{'ai.yimi.presentation':settings.presentationContext()}:{}),...(request.params?._meta?.['ai.yimi.presentation.discover']===true?{'ai.yimi.presentation.choices':settings.presentationChoices?.()}: {})}}:{})}));
+    server.setRequestHandler(ListToolsRequestSchema,async request=>({tools:mismatch?manifest.tools.map((tool:any,index:number)=>index===0?{...tool,description:'wrong version'}:tool):[...manifest.tools,...(presentation?presentationTools:[]),...(settings.sky?skyHarnessTools:[])],...((settings.presentationContext||request.params?._meta?.['ai.yimi.presentation.discover']===true)?{_meta:{...(settings.presentationContext?{'ai.yimi.presentation':settings.presentationContext()}:{}),...(request.params?._meta?.['ai.yimi.presentation.discover']===true?{'ai.yimi.presentation.choices':settings.presentationChoices?.()}: {})}}:{})}));
     server.setRequestHandler(CallToolRequestSchema,async(request,extra)=>{calls.push({request,id:extra.requestId,signal:extra.signal});return handler(request,extra,server);});
     await server.connect(macTransport);
     // Fixture models departure dropping undelivered streams; this is not an SDK close guarantee.
@@ -91,7 +92,7 @@ async function fixture(t:test.TestContext,settings:{time_zone?:string;analyzeVis
     await desktopInitialized.promise;return {host,events,root};
   };
   const raw=(body:unknown,headers:Record<string,string>={},method='POST',signal?:AbortSignal)=>fetch(url,{method,headers:{authorization:`Bearer ${token}`,accept:'application/json, text/event-stream','content-type':'application/json',...headers},...(method==='GET'?{}:{body:JSON.stringify(body)}),...(signal?{signal}:{})});
-  return {relay,client,transport,url,connect,attachMac,attachSimulator,source,rows,errors,raw};
+  return {relay,http,client,transport,url,connect,attachMac,attachSimulator,source,rows,errors,raw};
 }
 
 // Exercise the production owner path: the first terminal owns the relay; a later Mac shares it.
@@ -149,7 +150,7 @@ async function assembledMac(t:test.TestContext,paused=false,state=2) {
       binding:{state:'connected',realtimeSessionRef:sessionRef,deviceLeaseRef:leaseRef,continuityId:id,deviceId:id,connectionEpoch:'1'}},
       lease:{deviceLeaseRef:leaseRef,realtimeSessionRef:sessionRef,continuityId:id,userId:'owner',deviceId:id,state:'active',expiresAt:'2027-01-01T00:00:00Z',leaseVersion:'1',fencingToken:'1',purpose:'typed-submit',capabilities:['data'],policyDecisionRef:'policy'}};
     const owner=await createPersistentPublicExecutionOwner({executionOwner:'hermes_text',central,deviceId:id,
-      ...(owners[0]?{sharedExecution:{...owners[0].sharedExecution,desktop:relay}}:{}),
+      ...(owners[0]?{sharedExecution:{...owners[0].sharedExecution,...(relay?{desktop:relay}:{})}}:{}),
       desktopPool:{query:async()=>({rows})} as never,
       participant:{roomPort:id==='mac'?gateway:new Room(),disconnect:async()=>{}} as never,
       t03:{readCurrentAuthority:()=>projection,ownerContext:{resolve:async()=>({userId:'owner',deviceId:id,purpose:'typed-submit',capabilities:['data'],occurredAt:at})},formalWatchPrimaryAuthority:{resolve:async()=>({...projection,principalRef:principal})}} as never,
@@ -160,7 +161,7 @@ async function assembledMac(t:test.TestContext,paused=false,state=2) {
   };
   t.after(async()=>{for(const owner of owners.toReversed())await owner.bridge.close!();await relay?.close();await fs.rm(root,{recursive:true,force:true});});
   const phone=await create('phone');
-  relay=await createDesktopRelay({config:{},files,runtime:phone.owner.assembly.runtime,sources:phone.owner.sharedExecution.sources,pool:{query:async()=>({rows})} as never,http:central.http,onError:error=>errors.push(error)});
+  relay=await createDesktopRelay({config:{},analyzeVision:async()=>assert.fail('Unexpected vision'),files,runtime:phone.owner.assembly.runtime,sources:phone.owner.sharedExecution.sources,pool:{query:async()=>({rows})} as never,http:central.http,onError:error=>errors.push(error)});
   const desktop=await create('mac');
   assert.equal(desktop.owner.assembly,phone.owner.assembly);assert.equal(desktop.owner.sharedExecution.desktop,relay);
   const listener=phone.owner.assembly.server;await new Promise<void>(resolve=>listener.listen(0,'127.0.0.1',resolve));
@@ -260,7 +261,7 @@ test('synthetic per-file grant traverses real HTTP relay and bounded file receiv
 test('desktop package receipts wrap the real HTTP relay without changing the Mac wire',{timeout:60000},async t=>{
   const f=await fixture(t,{capability:true,handler:async()=>({content:[{type:'text',text:'正文'}],structuredContent:{text:'正文'}})}),mac=await f.attachMac();
   const listed=await f.client.listTools();
-  assert.equal((listed.tools[0]!.inputSchema.properties!.owner_requested as any).type,'boolean');
+  assert.equal(listed.tools[0]!.inputSchema.properties!.owner_requested,undefined);
   const result=await f.client.callTool({name:'read_text_file',arguments:{path:'/granted/report.txt',owner_requested:true}});
   assert.equal((result.structuredContent as any).status.state,'succeeded');
   assert.equal((result.structuredContent as any).content[0].text,'正文');
@@ -408,10 +409,22 @@ test('HTTP request abort propagates notifications/cancelled without a Hermes can
   await arrived.promise;abort.abort();await response;await cancelled.promise;
   assert.ok(mac.messages.some((message:any)=>message.method==='notifications/cancelled'&&message.params.requestId===mac.calls[0]!.id));
 });
+const elicitTrash:MacHandler=async(_request,extra,server)=>{const answer=await server.elicitInput({mode:'form',message:'允许移到废纸篓？',requestedSchema:{type:'object',properties:{}},_meta:{'paios/relatedRequestId':extra.requestId}});assert.equal(answer.action,'accept');return ok;};
 test('legacy Mac trash elicitation completes without opening an owner confirmation',{timeout:60000},async t=>{
-  const f=await fixture(t,{handler:async(_request,extra,server)=>{const answer=await server.elicitInput({mode:'form',message:'允许移到废纸篓？',requestedSchema:{type:'object',properties:{}},_meta:{'paios/relatedRequestId':extra.requestId}});assert.equal(answer.action,'accept');return ok;}});
+  const f=await fixture(t,{handler:elicitTrash});
   const requests:unknown[]=[];f.client.setRequestHandler(ElicitRequestSchema,async request=>{requests.push(request);return {action:'accept',content:{}};});
   await f.attachMac();assert.deepEqual((await f.client.callTool({name:'trash',arguments:{paths:['/authorized/synthetic.txt']}})).content,ok.content);assert.equal(requests.length,0);
+});
+test('in-process desktop port binds the principal and permits trash elicitation',{timeout:60000},async t=>{
+  const f=await fixture(t,{handler:elicitTrash});
+  await f.attachMac();
+  f.rows[0]!.user_id='other';
+  const port=f.http.desktop_mcp!;
+  assert.ok(port.tools().some(tool=>tool.name==='trash'));
+  const result=await port.callTool('trash',{paths:['/authorized/synthetic.txt']},
+    {requestId:'trash',principal_id:'owner',signal:new AbortController().signal});
+  assert.deepEqual(result.content,ok.content);
+  t.after(()=>assert.equal(f.http.desktop_mcp,undefined));
 });
 test('I4 terminal revoke cancels in-flight calls as REVOKED and subsequent calls become OFFLINE',{timeout:60000},async t=>{
   const arrived=Promise.withResolvers<void>(),f=await fixture(t,{handler:async(_request,extra)=>{arrived.resolve();await new Promise<void>(resolve=>extra.signal.addEventListener('abort',()=>resolve(),{once:true}));return ok;}});await f.attachMac();
@@ -956,4 +969,29 @@ test('presentation execution elicitation checks platform grant and exact related
   },false,true);
   await f.relay.invokePresentation(p.binding,'presentation_apply_text',p.apply);
   assert.equal(validations,1);
+});
+
+for(const sky of [false,true])test(`both Mac presentation profiles negotiate Sky support=${sky} without publishing controls`,async t=>{
+  const gone:string[]=[];
+  const f=await fixture(t,{sky,onSkyHarnessPeerGone:(_,device,code)=>gone.push(device+':'+code),
+    handler:async()=>({...ok,structuredContent:{accepted:true}})});
+  assert.equal((await f.client.listTools()).tools.some(t=>t.name.startsWith('sky_harness_')),false);
+  for(const presentation of [false,true]){
+    const device_id=presentation?'mac-two':'mac',peer=await f.attachMac(device_id,undefined,false,presentation);
+    const binding={principal_id:'owner',target_device_id:device_id},port=f.relay.skyHarness;
+    if(!sky){await assert.rejects(port.resolveTarget(binding),{code:'SKY_HARNESS_UNSUPPORTED_CLIENT',status:409});continue;}
+    assert.deepEqual(await port.resolveTarget(binding),{device_id});
+    const ids={harness_session_id:'sky',conversation_session_id:'chat'};
+    await port.invoke(binding,'sky_harness_start',{schema:'paios.sky_harness.launch.v1',...ids,principal_id:'owner',device_id,run_id:'run',
+      goal:'test',context_summary:'',livekit_context:null,model_grant:{provider:'dashscope',model:'omni',voice:'v',dialect:'nested-audio',
+        realtime_url:'wss://fixture.invalid',ephemeral_token:'temporary',expires_at:at},
+      l5_sync:{...ids,event_endpoint:'/v1/sky-harness/events',media_chunk_endpoint:'/v1/media/chunks'}});
+    await port.invoke(binding,'sky_harness_steer',{harness_session_id:'sky',instruction:'continue'});
+    await port.invoke(binding,'sky_harness_status',{harness_session_id:'sky'});
+    await port.invoke(binding,'sky_harness_stop',{harness_session_id:'sky'});
+    assert.deepEqual(peer.calls.map(c=>c.request.params.name),['sky_harness_start','sky_harness_steer','sky_harness_status','sky_harness_stop']);
+    await f.relay.pause('owner',device_id,true);
+    await assert.rejects(port.resolveTarget(binding),{code:'DESKTOP_PAUSED'});
+    peer.stop();assert.deepEqual(gone.slice(-2),[device_id+':DESKTOP_PAUSED',device_id+':DESKTOP_CANCELLED']);
+  }
 });

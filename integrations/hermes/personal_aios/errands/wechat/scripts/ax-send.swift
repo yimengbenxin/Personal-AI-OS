@@ -3,16 +3,25 @@ import ApplicationServices
 import Darwin
 
 final class NativeSend: SendDriver {
-    // WeChat 4.1.15 exposes no AX content tree, so text sends drive its own keyboard path (the flow used by
-    // open-source wechat-mcp-macos: search, Return, paste, Return) and read the opened chat's title on-device.
+    // Drives WeChat's keyboard send path (search, Return, paste, Return) and reads the opened chat's title on-device
+    // (exact AX window first on WeChat 4.0.x, Vision OCR fallback on 4.1.15+), focusing the verified AXTextArea before paste.
     func snapshot() throws -> SendSnapshot {
         try requireNoPermissionDialog()
-        let chat = try chatObservation(try frontWindow())
+        let window = try frontWindow()
+        let chat = try chatObservation(window)
         guard let title = (chat["chat_titles"] as? [String])?.first else { throw Failure.message("WECHAT_CHAT_TITLE_UNREADABLE") }
+        let input = matchedAXWindow(window).flatMap(chatTextArea(in:))
+        verifiedInput = input.flatMap { string($0, kAXTitleAttribute) == title ? $0 : nil }
         return SendSnapshot(title: title, draft: nil, canSend: false, chat: chat)
     }
     var sendOutcome = "unknown"
+    private var verifiedInput: AXUIElement?
     private var savedClipboard: [[NSPasteboard.PasteboardType: Data]]?
+    private func focusVerifiedInput() {
+        guard let input = verifiedInput else { return }
+        _ = AXUIElementSetAttributeValue(input, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        usleep(100_000)
+    }
     deinit { restoreClipboard() }  // Also after a refusal (for example a title mismatch).
     private func bringForward() throws {
         let app = try wechat()
@@ -78,7 +87,8 @@ final class NativeSend: SendDriver {
     }
     func write(_ text: String) throws {
         _ = try front()
-        try pasteText(text)              // Opening a chat focuses its message box.
+        focusVerifiedInput()
+        try pasteText(text)
     }
     func pressSend() throws {
         _ = try front()
@@ -125,6 +135,7 @@ final class NativeSend: SendDriver {
         do {
             let fileIdentity = try approval.materialize(path)
             _ = try front()
+            focusVerifiedInput()
             board.clearContents()
             try require(board.writeObjects([URL(fileURLWithPath: fileIdentity.snapshot_path) as NSURL]), "WECHAT_CLIPBOARD_WRITE_FAILED")
             posted = true

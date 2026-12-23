@@ -1,3 +1,9 @@
+# AI_NATIVE_SPEC
+# role: infra
+# responsibility: Enforce the single production-to-staging configuration isolation boundary for the cloud renderer.
+# invariants: Strips production external resources, archive tiering, and build targets while disabling payment and pointing staging to postgres-staging and staging-effects.jsonl.
+# forbidden: Do not allow production payment, Bark/avatar/video external endpoints, or production build targets to cross into staging config.
+# entry_usage: Imported by cloud rendering scripts and staging tests to transform and contract-check staging configurations.
 """The cloud renderer's single production-to-staging isolation boundary."""
 from copy import deepcopy
 
@@ -21,12 +27,11 @@ def contract_config(config):
 def render(production, authority, livekit_api_url, builder_url=None):
     staging = deepcopy(production)
     if 'model_settings' in staging:
-        # Staging activates only its own remote builder; production's build target never crosses.
+        # Staging activates only its own builder; production's build target never crosses.
         for key in BUILD_TARGET:
             staging['model_settings'].pop(key, None)
         if builder_url:
-            staging['model_settings'].update(build_profile='builder', build_activation_url=builder_url,
-                                             build_ca_file='${PAIOS_SECRET_ROOT}/workshop-builder.crt')
+            staging['model_settings']['build_activation_url'] = builder_url
     staging['payment'].update(enabled=False, staging=True)
     staging.pop('archive_tiering', None)
     resources = staging['product_resources']

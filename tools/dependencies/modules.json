@@ -3,6 +3,8 @@
     {
       "id": "hermes-plugin",
       "kind": "适配",
+      "role": "adapter",
+      "cap_group": "hermes-plugin",
       "paths": [
         "integrations/hermes/personal_aios/__init__.py",
         "integrations/hermes/personal_aios/call_context.py",
@@ -75,6 +77,7 @@
     {
       "id": "persona-skills",
       "kind": "底层",
+      "role": "core",
       "paths": [
         "integrations/hermes/personal_aios/errands/cloud-phone/",
         "integrations/hermes/personal_aios/errands/desktop/",
@@ -95,6 +98,9 @@
           "integrations/hermes/personal_aios/shared-skills/local-tools/SKILL.md",
           "integrations/hermes/personal_aios/shared-skills/code-batch-operation/SKILL.md",
           "integrations/hermes/personal_aios/shared-skills/engineering-handbook/SKILL.md",
+          "integrations/hermes/personal_aios/shared-skills/skill-creator/SKILL.md",
+          "integrations/hermes/personal_aios/shared-skills/cli-creator/SKILL.md",
+          "integrations/hermes/personal_aios/shared-skills/mcp-builder/SKILL.md",
           "integrations/hermes/personal_aios/errands/cloud-phone/SKILL.md",
           "integrations/hermes/personal_aios/errands/desktop/SKILL.md",
           "integrations/hermes/personal_aios/errands/failure-selfcheck/SKILL.md"
@@ -118,6 +124,7 @@
     {
       "id": "hermes-native",
       "kind": "底层",
+      "role": "infra",
       "paths": [
         "01-product-half-finished/backend/services/personal-aios-integration/src/native-run.shape.schema.json",
         "integrations/hermes/config.real-provider.template.yaml",
@@ -154,6 +161,7 @@
     {
       "id": "workshop",
       "kind": "底层",
+      "role": "core",
       "paths": [
         "deploy/cloud/compose.workshop-build.yaml",
         "deploy/cloud/compose.workshop-client.yaml",
@@ -195,6 +203,7 @@
     {
       "id": "self-release",
       "kind": "底层",
+      "role": "core",
       "paths": [
         "deploy/cloud/Dockerfile.watchdog",
         "deploy/cloud/paios-release-requests.path",
@@ -211,6 +220,7 @@
         "deploy/cloud/release_compose.py",
         "deploy/cloud/release_data_reset.py",
         "deploy/cloud/release_identity.py",
+        "deploy/cloud/release_images.py",
         "deploy/cloud/release_inventory.py",
         "deploy/cloud/release_migrations.py",
         "deploy/cloud/release_model_settings.py",
@@ -267,6 +277,7 @@
     {
       "id": "staging",
       "kind": "环境",
+      "role": "infra",
       "paths": [
         "deploy/cloud/measure.py",
         "deploy/cloud/paios-staging-snapshot-retention.service",
@@ -317,6 +328,8 @@
     {
       "id": "owner-mac",
       "kind": "适配",
+      "role": "adapter",
+      "cap_group": "owner-mac-bridge",
       "paths": [
         "deploy/cloud/frpc.toml",
         "deploy/cloud/prepare-owner-mac.py",
@@ -345,6 +358,8 @@
     {
       "id": "mijia",
       "kind": "功能",
+      "role": "adapter",
+      "cap_group": "mijia-bridge",
       "paths": [
         "capability/packages/mijia/server/*.py",
         "capability/packages/mijia/plugin.json",
@@ -365,7 +380,8 @@
         ],
         "tests": [
           "tests/hermes/test_mijia.py",
-          "tests/hermes/test_capability_wiring.py"
+          "tests/hermes/test_capability_wiring.py",
+          "tests/hermes/test_capability_reconciliation.py"
         ],
         "inputs": "Device discovery, property reads and writes, and a provider connection.",
         "outputs": "Device information and property values, including same-device readback.",
@@ -375,11 +391,13 @@
     {
       "id": "contracts",
       "kind": "底层",
+      "role": "infra",
       "paths": [
         "01-product-half-finished/backend/contracts/",
         "01-product-half-finished/backend/phase0/contracts/",
         "01-product-half-finished/backend/tests/contracts/",
-        "integrations/contracts/"
+        "integrations/contracts/",
+        "integrations/contracts/sky-harness-tools.v1.json"
       ],
       "responsibility": "端与服务之间的 JSON 合同：formal-message、errand-spool、头像、桌面工具等。",
       "interface": {
@@ -396,6 +414,7 @@
           "integrations/contracts/presentation-outline.v1.schema.json",
           "integrations/contracts/presentation-tools.v1.json",
           "integrations/contracts/presentation.v1.schema.json",
+          "integrations/contracts/sky-harness-tools.v1.json",
           "integrations/contracts/terminal-message.v1.json",
           "integrations/contracts/watch-http.v1.json",
           "01-product-half-finished/backend/contracts/json-schema/common/classification.v1.schema.json",
@@ -451,12 +470,16 @@
     {
       "id": "platform-base",
       "kind": "底层",
+      "role": "infra",
       "paths": [
         "01-product-half-finished/backend/services/personal-aios-integration/src/contracts.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/src/deployment-time.ts",
+        "01-product-half-finished/backend/services/personal-aios-integration/src/harness-contract.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/src/host-configuration.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/src/http-body.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/src/owner-authority.ts",
+        "01-product-half-finished/backend/services/personal-aios-integration/src/platform-operation.ts",
+        "01-product-half-finished/backend/services/personal-aios-integration/src/sky-harness-contract.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/src/process-lock.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/src/publication.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/src/self-events.ts",
@@ -468,9 +491,12 @@
         "entries": [
           "01-product-half-finished/backend/services/personal-aios-integration/src/contracts.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/src/deployment-time.ts",
+          "01-product-half-finished/backend/services/personal-aios-integration/src/harness-contract.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/src/host-configuration.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/src/http-body.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/src/owner-authority.ts",
+          "01-product-half-finished/backend/services/personal-aios-integration/src/platform-operation.ts",
+          "01-product-half-finished/backend/services/personal-aios-integration/src/sky-harness-contract.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/src/process-lock.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/src/publication.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/src/self-events.ts",
@@ -493,8 +519,56 @@
       }
     },
     {
+      "id": "acp-harness",
+      "kind": "适配",
+      "role": "adapter",
+      "cap_group": "acp-harness",
+      "paths": [
+        "01-product-half-finished/backend/services/personal-aios-integration/src/acp/",
+        "01-product-half-finished/backend/services/personal-aios-integration/tests/acp-harness-unit.test.ts"
+      ],
+      "responsibility": "在平台运行端口与 ACP v1 会话、事件和权限请求之间转换。",
+      "interface": {
+        "entries": [
+          "01-product-half-finished/backend/services/personal-aios-integration/src/acp/harness.ts"
+        ],
+        "contracts": [],
+        "tests": [
+          "01-product-half-finished/backend/services/personal-aios-integration/tests/acp-harness-unit.test.ts"
+        ],
+        "inputs": "Absolute cwd, command/args/env or Stream/AgentApp connector, optional run MCP binding and permission TTL, AgentHarnessPort calls.",
+        "outputs": "paios.harness.v1 runs, ordered native events, permission outcomes and asynchronous close.",
+        "errors": "ACP_OPTIONS_INVALID (400), ACP_RUN_NOT_FOUND and ACP_APPROVAL_NOT_FOUND (404), ACP_CONNECTION_CLOSED (503)."
+      }
+    },
+    {
+      "id": "sky-harness",
+      "kind": "功能",
+      "role": "core",
+      "paths": [
+        "01-product-half-finished/backend/services/personal-aios-integration/src/sky-harness/",
+        "01-product-half-finished/backend/services/personal-aios-integration/tests/sky-harness.test.ts"
+      ],
+      "responsibility": "Mac Sky Harness 会话、通话让权和临时授权。",
+      "interface": {
+        "entries": [
+          "01-product-half-finished/backend/services/personal-aios-integration/src/sky-harness/index.ts"
+        ],
+        "contracts": [
+          "01-product-half-finished/backend/services/personal-aios-integration/src/sky-harness/index.ts"
+        ],
+        "tests": [
+          "01-product-half-finished/backend/services/personal-aios-integration/tests/sky-harness.test.ts"
+        ],
+        "inputs": "Owner context, tool arguments, paired Mac events and injected ports.",
+        "outputs": "Session receipts, event origins and L5 references.",
+        "errors": "Owner, device, session, sequence and grant contract errors."
+      }
+    },
+    {
       "id": "integration-core",
       "kind": "底层",
+      "role": "core",
       "paths": [
         "01-product-half-finished/backend/services/personal-aios-integration/package-lock.json",
         "01-product-half-finished/backend/services/personal-aios-integration/package.json",
@@ -511,7 +585,9 @@
         "01-product-half-finished/backend/services/personal-aios-integration/src/capability/",
         "01-product-half-finished/backend/services/personal-aios-integration/src/capture-ref.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/src/completion-relay.ts",
-        "01-product-half-finished/backend/services/personal-aios-integration/src/effect-consent.ts",
+        "01-product-half-finished/backend/services/personal-aios-integration/src/execution-identity.ts",
+        "01-product-half-finished/backend/services/personal-aios-integration/src/harness-port.ts",
+        "01-product-half-finished/backend/services/personal-aios-integration/src/harness-router.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/src/hermes-client.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/src/ingress.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/src/archive-admission-entry.ts",
@@ -558,6 +634,8 @@
         "01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-vault.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-video-runtime.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-view.ts",
+        "01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-proxy.ts",
+        "01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-tasks.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-vision.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-voice-migration.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-voice-runtime.ts",
@@ -659,6 +737,9 @@
         "01-product-half-finished/backend/services/personal-aios-integration/tests/gpt-live-session.test.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/tests/gpt-live-settings-authority.test.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/tests/gpt-live-settings.test.ts",
+        "01-product-half-finished/backend/services/personal-aios-integration/tests/acp-harness-e2e.test.ts",
+        "01-product-half-finished/backend/services/personal-aios-integration/tests/sky-harness-e2e.test.ts",
+        "01-product-half-finished/backend/services/personal-aios-integration/tests/harness-router.test.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/tests/health-store.test.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/tests/hermes-progress.test.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/tests/http-body-budget.test.ts",
@@ -735,6 +816,8 @@
         "01-product-half-finished/backend/services/personal-aios-integration/tests/model-settings-runtime.test.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/tests/model-settings-stored-integrity.test.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/tests/model-settings-view.test.ts",
+        "01-product-half-finished/backend/services/personal-aios-integration/tests/model-settings-proxy.test.ts",
+        "01-product-half-finished/backend/services/personal-aios-integration/tests/model-settings-tasks.test.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/tests/model-settings-voice-fixture.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/tests/model-settings.test.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/tests/model-usage-admission.test.ts",
@@ -807,7 +890,6 @@
         "01-product-half-finished/backend/services/personal-aios-integration/tests/self-events.test.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/tests/self-metrics.test.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/tests/send-consent-fixture.ts",
-        "01-product-half-finished/backend/services/personal-aios-integration/tests/send-consent-migration.test.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/tests/server.test.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/tests/session-converter.test.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/tests/session-finalization.test.ts",
@@ -916,24 +998,31 @@
       "responsibility": "用户事件准入、Hermes 运行、工具合同、输出与投递、路由，是产品事实的中枢。",
       "interface": {
         "entries": [
+          "01-product-half-finished/backend/services/personal-aios-integration/src/capability/harness-mcp.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/src/capability/receipt.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/src/archive-admission-entry.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/src/ingress-entry.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/src/l5-entry.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/src/tool-contracts-entry.ts",
+          "01-product-half-finished/backend/services/personal-aios-integration/src/execution-identity.ts",
+          "01-product-half-finished/backend/services/personal-aios-integration/src/harness-port.ts",
+          "01-product-half-finished/backend/services/personal-aios-integration/src/harness-router.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-authority-entry.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-call-intent-entry.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-contract-entry.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-destination-entry.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-import-entry.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-migration-entry.ts",
+          "01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-proxy.ts",
+          "01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-tasks.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-video-entry.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/src/model-usage-entry.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/src/activity-journal-entry.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/src/assembly-entry.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/src/capability/activity-entry.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/src/capability/capability-entry.ts",
-          "01-product-half-finished/backend/services/personal-aios-integration/src/capability/send-consent-entry.ts",
+          "01-product-half-finished/backend/services/personal-aios-integration/src/capability/platform-operations.ts",
+          "01-product-half-finished/backend/services/personal-aios-integration/src/capability/send-consent.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/src/hermes-client-entry.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/src/main-entry.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/src/meeting/selection-entry.ts",
@@ -951,11 +1040,16 @@
           "01-product-half-finished/backend/services/personal-aios-integration/tests/archive-stream-read.test.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/tests/l5-records-layout.test.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/tests/tier-work-integration.test.ts",
+          "01-product-half-finished/backend/services/personal-aios-integration/tests/acp-harness-e2e.test.ts",
+          "01-product-half-finished/backend/services/personal-aios-integration/tests/sky-harness-e2e.test.ts",
+          "01-product-half-finished/backend/services/personal-aios-integration/tests/harness-router.test.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/tests/gpt-live-settings.test.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/tests/gpt-live-session.test.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/tests/unknown-clock-core.test.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/tests/model-settings-migration-cli.test.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/tests/model-settings-route.test.ts",
+          "01-product-half-finished/backend/services/personal-aios-integration/tests/model-settings-proxy.test.ts",
+          "01-product-half-finished/backend/services/personal-aios-integration/tests/model-settings-tasks.test.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/tests/model-settings-import.test.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/tests/model-usage-prices-cli.test.ts",
           "01-product-half-finished/backend/services/personal-aios-integration/tests/model-settings-adopt.test.ts",
@@ -967,7 +1061,6 @@
           "01-product-half-finished/backend/phase0/gateway/tests/errand-spool.test.ts",
           "01-product-half-finished/backend/phase0/gateway/tests/first-run-owner.test.ts",
           "01-product-half-finished/backend/phase0/gateway/tests/whole-product-hermes-owner.test.ts",
-          "01-product-half-finished/backend/phase0/gateway/tests/send-consent-release.test.ts",
           "01-product-half-finished/backend/phase0/gateway/tests/self-mcp.test.ts",
           "01-product-half-finished/backend/phase0/gateway/tests/presentation-context.test.ts",
           "01-product-half-finished/backend/phase0/gateway/tests/rayneo-persistent-production-entrypoint.test.ts"
@@ -980,6 +1073,8 @@
     {
       "id": "activity-cards",
       "kind": "适配",
+      "role": "adapter",
+      "cap_group": "activity-cards",
       "paths": [
         "01-product-half-finished/backend/services/personal-aios-integration/src/activity-title.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/src/activity.ts",
@@ -1005,6 +1100,7 @@
     {
       "id": "memory-l5",
       "kind": "底层",
+      "role": "core",
       "paths": [
         "01-product-half-finished/backend/services/personal-aios-integration/src/archive-conversation-reset.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/src/archive-deletion-authority.ts",
@@ -1087,6 +1183,7 @@
     {
       "id": "voice-voiceprint",
       "kind": "底层",
+      "role": "core",
       "paths": [
         "01-product-half-finished/backend/services/personal-aios-integration/src/ambient/",
         "01-product-half-finished/backend/services/personal-aios-integration/src/tts.ts",
@@ -1154,6 +1251,7 @@
     {
       "id": "payment",
       "kind": "功能",
+      "role": "core",
       "paths": [
         "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/PersonalAIOSPhase0/OpenSource/apple-health-exporter/app/App/YimiPaymentCard.swift",
         "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/PersonalAIOSPhase0/OpenSource/apple-health-exporter/app/App/YimiPaymentModel.swift",
@@ -1204,6 +1302,7 @@
     {
       "id": "care-health",
       "kind": "底层",
+      "role": "core",
       "paths": [
         "01-product-half-finished/backend/services/personal-aios-integration/src/care/",
         "01-product-half-finished/backend/services/personal-aios-integration/src/contacts/",
@@ -1234,6 +1333,7 @@
     {
       "id": "location-nav",
       "kind": "底层",
+      "role": "core",
       "paths": [
         "01-product-half-finished/backend/phase0/gateway/src/amap-navigation.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/src/location.ts",
@@ -1265,6 +1365,7 @@
     {
       "id": "visual-media",
       "kind": "底层",
+      "role": "core",
       "paths": [
         "01-product-half-finished/backend/services/personal-aios-integration/src/avatar-tool.ts",
         "01-product-half-finished/backend/services/personal-aios-integration/src/media/",
@@ -1321,18 +1422,19 @@
     {
       "id": "gateway",
       "kind": "适配",
+      "role": "infra",
       "paths": [
         "01-product-half-finished/backend/phase0/gateway/README.md",
         "01-product-half-finished/backend/phase0/gateway/package.json",
         "01-product-half-finished/backend/phase0/gateway/pnpm-lock.yaml",
         "01-product-half-finished/backend/phase0/gateway/pnpm-workspace.yaml",
-        "01-product-half-finished/backend/phase0/gateway/src/apple-production-enrollment-bundle.ts",
         "01-product-half-finished/backend/phase0/gateway/src/apple-production-enrollment-owner.ts",
         "01-product-half-finished/backend/phase0/gateway/src/bark-notifier.ts",
         "01-product-half-finished/backend/phase0/gateway/src/core-profile-release.ts",
         "01-product-half-finished/backend/phase0/gateway/src/demo-state-projector.ts",
         "01-product-half-finished/backend/phase0/gateway/src/desktop-files.ts",
         "01-product-half-finished/backend/phase0/gateway/src/desktop-relay.ts",
+        "01-product-half-finished/backend/phase0/gateway/src/sky-harness-relay.ts",
         "01-product-half-finished/backend/phase0/gateway/src/errand-spool.ts",
         "01-product-half-finished/backend/phase0/gateway/src/gateway-binding.ts",
         "01-product-half-finished/backend/phase0/gateway/src/gateway-runtime-paths.ts",
@@ -1360,17 +1462,11 @@
         "01-product-half-finished/backend/phase0/gateway/src/presentation-validate.ts",
         "01-product-half-finished/backend/phase0/gateway/src/product-resource-keys.ts",
         "01-product-half-finished/backend/phase0/gateway/src/public-api-origins.ts",
-        "01-product-half-finished/backend/phase0/gateway/src/qwen38-provider-adapter.ts",
         "01-product-half-finished/backend/phase0/gateway/src/rayneo-demo-owner-projection.ts",
-        "01-product-half-finished/backend/phase0/gateway/src/rayneo-livekit-owner-alias-issuer.ts",
         "01-product-half-finished/backend/phase0/gateway/src/rayneo-persistent-production-entrypoint.ts",
-        "01-product-half-finished/backend/phase0/gateway/src/rayneo-realtime-audio-controller.ts",
-        "01-product-half-finished/backend/phase0/gateway/src/rayneo-realtime-video-bridge.ts",
-        "01-product-half-finished/backend/phase0/gateway/src/rayneo-session-turn-context.ts",
         "01-product-half-finished/backend/phase0/gateway/src/realtime-accepted-user-activity-production.ts",
         "01-product-half-finished/backend/phase0/gateway/src/realtime-e2ee-ciphertext-resolver.ts",
         "01-product-half-finished/backend/phase0/gateway/src/realtime-public-control-apple-cycling-telemetry.ts",
-        "01-product-half-finished/backend/phase0/gateway/src/realtime-public-control-assistant-bridge.ts",
         "01-product-half-finished/backend/phase0/gateway/src/realtime-public-control-controller.ts",
         "01-product-half-finished/backend/phase0/gateway/src/realtime-public-control-external-alias.ts",
         "01-product-half-finished/backend/phase0/gateway/src/realtime-public-control-external-effect-executor.ts",
@@ -1390,20 +1486,14 @@
         "01-product-half-finished/backend/phase0/gateway/src/sdk-room.ts",
         "01-product-half-finished/backend/phase0/gateway/src/self-errands.ts",
         "01-product-half-finished/backend/phase0/gateway/src/self-mcp.ts",
-        "01-product-half-finished/backend/phase0/gateway/src/send-consent-release.ts",
         "01-product-half-finished/backend/phase0/gateway/src/shared-session-orchestrator.ts",
         "01-product-half-finished/backend/phase0/gateway/src/source-media-admission.ts",
         "01-product-half-finished/backend/phase0/gateway/src/source-media-clock.ts",
         "01-product-half-finished/backend/phase0/gateway/src/source-media-permission.ts",
         "01-product-half-finished/backend/phase0/gateway/src/source-media-receipt-clock.ts",
         "01-product-half-finished/backend/phase0/gateway/src/staging-effect-sink.ts",
-        "01-product-half-finished/backend/phase0/gateway/src/t03-apple-cycling-lease-authority.ts",
-        "01-product-half-finished/backend/phase0/gateway/src/t03-apple-cycling-owner-bundle.ts",
-        "01-product-half-finished/backend/phase0/gateway/src/t03-governance-device-credential-production-adapter.ts",
-        "01-product-half-finished/backend/phase0/gateway/src/t03-governance-device-credential-runtime.ts",
         "01-product-half-finished/backend/phase0/gateway/src/terminal-execution-owners.ts",
         "01-product-half-finished/backend/phase0/gateway/src/watch-http.ts",
-        "01-product-half-finished/backend/phase0/gateway/src/windows-ai-context-compiler.ts",
         "01-product-half-finished/backend/phase0/gateway/tests/activity-update-contract.test.ts",
         "01-product-half-finished/backend/phase0/gateway/tests/activity-wire.test.ts",
         "01-product-half-finished/backend/phase0/gateway/tests/apple-production-enrollment-owner.test.ts",
@@ -1482,18 +1572,11 @@
         "01-product-half-finished/backend/phase0/gateway/tests/presentation-context.test.ts",
         "01-product-half-finished/backend/phase0/gateway/tests/presentation-relay.test.ts",
         "01-product-half-finished/backend/phase0/gateway/tests/public-api-origins.test.ts",
-        "01-product-half-finished/backend/phase0/gateway/tests/qualified-t03-authority-fixture.ts",
-        "01-product-half-finished/backend/phase0/gateway/tests/qwen38-provider-adapter.test.ts",
         "01-product-half-finished/backend/phase0/gateway/tests/rayneo-demo-owner-projection.test.ts",
-        "01-product-half-finished/backend/phase0/gateway/tests/rayneo-livekit-owner-alias-issuer.test.ts",
         "01-product-half-finished/backend/phase0/gateway/tests/rayneo-persistent-production-entrypoint.test.ts",
-        "01-product-half-finished/backend/phase0/gateway/tests/rayneo-realtime-audio-controller.test.ts",
-        "01-product-half-finished/backend/phase0/gateway/tests/rayneo-realtime-video-bridge.test.ts",
-        "01-product-half-finished/backend/phase0/gateway/tests/rayneo-session-turn-context.test.ts",
         "01-product-half-finished/backend/phase0/gateway/tests/realtime-accepted-user-activity-production.test.ts",
         "01-product-half-finished/backend/phase0/gateway/tests/realtime-e2ee-ciphertext-resolver.test.ts",
         "01-product-half-finished/backend/phase0/gateway/tests/realtime-public-control-apple-cycling-telemetry.test.ts",
-        "01-product-half-finished/backend/phase0/gateway/tests/realtime-public-control-assistant-bridge.test.ts",
         "01-product-half-finished/backend/phase0/gateway/tests/realtime-public-control-controller.test.ts",
         "01-product-half-finished/backend/phase0/gateway/tests/realtime-public-control-external-effect-executor.test.ts",
         "01-product-half-finished/backend/phase0/gateway/tests/realtime-public-control-external-effect-production.test.ts",
@@ -1511,7 +1594,6 @@
         "01-product-half-finished/backend/phase0/gateway/tests/realtime-public-control-terminal-codec.test.ts",
         "01-product-half-finished/backend/phase0/gateway/tests/scope-confirmation-wire.test.ts",
         "01-product-half-finished/backend/phase0/gateway/tests/self-mcp.test.ts",
-        "01-product-half-finished/backend/phase0/gateway/tests/send-consent-release.test.ts",
         "01-product-half-finished/backend/phase0/gateway/tests/shared-module-dependencies.test.ts",
         "01-product-half-finished/backend/phase0/gateway/tests/shared-session-orchestrator.test.ts",
         "01-product-half-finished/backend/phase0/gateway/tests/sim-client-cli.test.ts",
@@ -1521,10 +1603,6 @@
         "01-product-half-finished/backend/phase0/gateway/tests/source-media-receipt-clock.test.ts",
         "01-product-half-finished/backend/phase0/gateway/tests/staging-call-simulator.test.ts",
         "01-product-half-finished/backend/phase0/gateway/tests/staging-effect-sink.test.ts",
-        "01-product-half-finished/backend/phase0/gateway/tests/t03-apple-cycling-lease-authority.test.ts",
-        "01-product-half-finished/backend/phase0/gateway/tests/t03-apple-cycling-owner-bundle.test.ts",
-        "01-product-half-finished/backend/phase0/gateway/tests/t03-governance-device-credential-production-adapter.test.ts",
-        "01-product-half-finished/backend/phase0/gateway/tests/t03-governance-device-credential-runtime.test.ts",
         "01-product-half-finished/backend/phase0/gateway/tests/terminal-execution-owners.test.ts",
         "01-product-half-finished/backend/phase0/gateway/tests/terminal-wire.test.ts",
         "01-product-half-finished/backend/phase0/gateway/tests/thinking-mode-contract.test.ts",
@@ -1539,7 +1617,6 @@
         "01-product-half-finished/backend/phase0/gateway/tests/whole-product-l3-resource.test.ts",
         "01-product-half-finished/backend/phase0/gateway/tests/whole-product-provisioning.test.ts",
         "01-product-half-finished/backend/phase0/gateway/tests/whole-product-public-owner-fixture.ts",
-        "01-product-half-finished/backend/phase0/gateway/tests/windows-ai-context-compiler.test.ts",
         "01-product-half-finished/backend/phase0/gateway/tools/",
         "01-product-half-finished/backend/phase0/gateway/tsconfig.json"
       ],
@@ -1578,6 +1655,7 @@
     {
       "id": "voice-call",
       "kind": "功能",
+      "role": "core",
       "paths": [
         "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/PersonalAIOSPhase0/OpenSource/apple-health-exporter/app/App/YimiCallView.swift",
         "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/PersonalAIOSPhase0/OpenSource/apple-health-exporter/app/Core/ARTCCallClient.swift",
@@ -1585,12 +1663,11 @@
         "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/Sources/DesktopCallEngine.swift",
         "01-product-half-finished/backend/phase0/gateway/src/avatar-appearance-images.ts",
         "01-product-half-finished/backend/phase0/gateway/src/avatar-appearance-wire.ts",
-        "01-product-half-finished/backend/phase0/gateway/src/avatar-call-playout-entry.ts",
-        "01-product-half-finished/backend/phase0/gateway/src/avatar-call-playout.ts",
         "01-product-half-finished/backend/phase0/gateway/src/avatar-profile.ts",
         "01-product-half-finished/backend/phase0/gateway/src/call-avatar-wire.ts",
         "01-product-half-finished/backend/phase0/gateway/src/call-camera-transform.ts",
         "01-product-half-finished/backend/phase0/gateway/src/call-handoff.ts",
+        "01-product-half-finished/backend/phase0/gateway/src/call-owner-onset.ts",
         "01-product-half-finished/backend/phase0/gateway/src/call-playout.ts",
         "01-product-half-finished/backend/phase0/gateway/src/call-silence.ts",
         "01-product-half-finished/backend/phase0/gateway/src/call-speech-identity.ts",
@@ -1624,7 +1701,6 @@
       "responsibility": "语音/视频通话会话、轮次与打断、PCM、思考模式、数字人播放。",
       "interface": {
         "entries": [
-          "01-product-half-finished/backend/phase0/gateway/src/avatar-call-playout-entry.ts",
           "01-product-half-finished/backend/phase0/gateway/src/avatar-appearance-images.ts",
           "01-product-half-finished/backend/phase0/gateway/src/avatar-appearance-wire.ts",
           "01-product-half-finished/backend/phase0/gateway/src/avatar-profile.ts",
@@ -1662,6 +1738,7 @@
     {
       "id": "voice-front",
       "kind": "适配",
+      "role": "core",
       "paths": [
         "01-product-half-finished/backend/services/qwen-embedded/"
       ],
@@ -1691,6 +1768,7 @@
     {
       "id": "rtc-platform",
       "kind": "底层",
+      "role": "core",
       "paths": [
         "01-product-half-finished/backend/services/realtime-core/"
       ],
@@ -1698,7 +1776,6 @@
       "interface": {
         "entries": [
           "01-product-half-finished/backend/services/realtime-core/src/device-lease-state-machine.ts",
-          "01-product-half-finished/backend/services/realtime-core/src/final-transcript-evidence-service.ts",
           "01-product-half-finished/backend/services/realtime-core/src/production-authority-factory.ts",
           "01-product-half-finished/backend/services/realtime-core/src/production-owner-ports.ts",
           "01-product-half-finished/backend/services/realtime-core/src/public-control-projection.ts",
@@ -1710,7 +1787,6 @@
         ],
         "tests": [
           "01-product-half-finished/backend/services/realtime-core/tests/device-lease.test.ts",
-          "01-product-half-finished/backend/services/realtime-core/tests/final-transcript-evidence-service.test.ts",
           "01-product-half-finished/backend/services/realtime-core/tests/production-authority-factory.test.ts",
           "01-product-half-finished/backend/services/realtime-core/tests/production-owner-ports.test.ts",
           "01-product-half-finished/backend/services/realtime-core/tests/public-control-projection.test.ts",
@@ -1724,6 +1800,7 @@
     {
       "id": "phone-executor",
       "kind": "适配",
+      "role": "core",
       "paths": [
         "integrations/connectors/phone_executor/PhoneObservation.java",
         "integrations/connectors/phone_executor/README.md",
@@ -1811,6 +1888,7 @@
     {
       "id": "deploy-cloud",
       "kind": "底层",
+      "role": "infra",
       "paths": [
         "deploy/README.md",
         "deploy/cloud/.env.example",
@@ -1852,6 +1930,7 @@
         "deploy/cloud/hermes_routes.py",
         "deploy/cloud/licenses/",
         "deploy/cloud/migrate.py",
+        "deploy/cloud/readonly_sqlite.py",
         "deploy/cloud/mijia.requirements.lock.txt",
         "deploy/cloud/model-settings-adopt.ts",
         "deploy/cloud/model-settings-call-intent.ts",
@@ -1865,7 +1944,10 @@
         "deploy/cloud/model-settings-project.ts",
         "deploy/cloud/model-settings-route.ts",
         "deploy/cloud/nginx.conf",
+        "deploy/cloud/egress-sidecar/",
         "deploy/cloud/openai-connect-relay/",
+        "deploy/cloud/paios-cloud-backup.service",
+        "deploy/cloud/paios-cloud-backup.timer",
         "deploy/cloud/paios_roaming_guard.js.in",
         "deploy/cloud/prepare-build.py",
         "deploy/cloud/prepare-secrets.py",
@@ -1877,13 +1959,16 @@
         "deploy/cloud/test_data_reset_reviewed_smoke.py",
         "deploy/cloud/test_prepare_secrets.py",
         "deploy/cloud/vendor/",
+        "deploy/cloud/watchdog-timing.single-host.json",
         "deploy/us-migration.md",
         "tests/hermes/test_mac_model_settings_atomic_restore.py"
       ],
       "responsibility": "compose、镜像、Hermes 初始化与配置、前端 nginx、迁移、密钥准备。",
       "interface": {
         "entries": [
+          "deploy/cloud/build_images.py",
           "deploy/cloud/migrate.py",
+          "deploy/cloud/readonly_sqlite.py",
           "deploy/cloud/data_reset.py",
           "deploy/cloud/data_reset_backup.py",
           "deploy/cloud/data_reset_delete.py",
@@ -1917,6 +2002,7 @@
     {
       "id": "client-iphone",
       "kind": "适配",
+      "role": "core",
       "paths": [
         "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/PersonalAIOSPhase0/OpenSource/apple-health-exporter/app/App/AppModel.swift",
         "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/PersonalAIOSPhase0/OpenSource/apple-health-exporter/app/App/Assets.xcassets/",
@@ -2125,6 +2211,7 @@
     {
       "id": "client-watch",
       "kind": "适配",
+      "role": "core",
       "paths": [
         "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/PersonalAIOSPhase0/OpenSource/apple-health-exporter/app/WatchApp/Assets.xcassets/",
         "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/PersonalAIOSPhase0/OpenSource/apple-health-exporter/app/WatchApp/Info.plist",
@@ -2193,6 +2280,7 @@
     {
       "id": "client-mac",
       "kind": "适配",
+      "role": "core",
       "paths": [
         "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/Brand/",
         "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/VoiceWake/",
@@ -2235,6 +2323,8 @@
         "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/Sources/DesktopSessionTransport.swift",
         "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/Sources/DesktopSettingsView.swift",
         "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/Sources/DesktopShortcuts.swift",
+        "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/Sources/DesktopSilentAudioBridge.swift",
+        "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/Sources/DesktopSilentTestHarness.swift",
         "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/Sources/DesktopSpike.swift",
         "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/Sources/DesktopStatusIcon.swift",
         "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/Sources/DesktopStreamSpike.swift",
@@ -2276,6 +2366,7 @@
     {
       "id": "mac-desktopkit",
       "kind": "适配",
+      "role": "core",
       "paths": [
         "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/DesktopKit/",
         "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/Helpers/AndroidControl.swift"
@@ -2283,21 +2374,25 @@
       "responsibility": "Mac 内的 Redroid 安卓宿主、桌面控制组件。",
       "interface": {
         "entries": [
-          "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/DesktopKit/Sources/DesktopKit/AndroidRedroidHost.swift"
+          "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/DesktopKit/Sources/DesktopKit/AndroidRedroidHost.swift",
+          "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/DesktopKit/Sources/DesktopKit/SkyHarness/SkyHarnessAgent.swift",
+          "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/DesktopKit/Sources/DesktopKit/SkyHarness/SkyHarnessPorts.swift"
         ],
         "contracts": [],
         "tests": [
           "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/DesktopKit/Tests/DesktopKitTests/AndroidRedroidTests.swift",
-          "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/DesktopKit/Tests/DesktopKitTests/AndroidRedroidProvisioningTests.swift"
+          "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/DesktopKit/Tests/DesktopKitTests/AndroidRedroidProvisioningTests.swift",
+          "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/DesktopKit/Tests/DesktopKitTests/SkyHarnessTests.swift"
         ],
-        "inputs": "Android host status, lifecycle and provisioning requests.",
-        "outputs": "Host state and results of start, stop and provisioning operations.",
-        "errors": "Permission, process, provisioning and cancellation failures are surfaced."
+        "inputs": "Android host status, lifecycle and provisioning requests. SkyHarness launch, steer, status and stop RPCs, screen frames and PCM.",
+        "outputs": "Host state and results of start, stop and provisioning operations. SkyHarness status, action results and ordered L5 events and media references.",
+        "errors": "Permission, process, provisioning and cancellation failures, SkyHarness target denial, audio, capture, realtime, CUA and L5 errors."
       }
     },
     {
       "id": "client-glasses",
       "kind": "适配",
+      "role": "core",
       "paths": [
         "01-product-half-finished/glasses-android/.gitignore",
         "01-product-half-finished/glasses-android/PAYMENT-LANE-4B.md",
@@ -2397,6 +2492,7 @@
     {
       "id": "avatar-worker",
       "kind": "适配",
+      "role": "infra",
       "paths": [
         "deploy/pc1-avatar/"
       ],
@@ -2405,6 +2501,7 @@
     {
       "id": "capability-packages",
       "kind": "底层",
+      "role": "infra",
       "paths": [
         "capability/packages/load.py",
         "capability/packages/secrets.py",
@@ -2429,6 +2526,7 @@
     {
       "id": "capability-core",
       "kind": "底层",
+      "role": "infra",
       "paths": [
         "capability/contracts/",
         "capability/hosts/",
@@ -2441,6 +2539,7 @@
       "interface": {
         "entries": [
           "capability/sdk/python/entry.py",
+          "capability/sdk/python/streamable_http.py",
           "capability/sdk/python/yimi_receipt.py",
           "capability/sdk/ts/receipt.ts",
           "capability/contracts/send-recipient.ts",
@@ -2462,11 +2561,11 @@
         "tests": [
           "tests/hermes/test_capability_entry.py",
           "tests/hermes/test_mac_packages.py",
+          "capability/sdk/python/test_streamable_http.py",
           "capability/sdk/python/test_yimi_receipt.py",
           "01-product-half-finished/backend/services/personal-aios-integration/tests/capability-contracts.test.ts",
           "tests/hermes/test_capability_messaging.py",
           "tests/hermes/test_send_identity.py",
-          "01-product-half-finished/backend/services/personal-aios-integration/tests/send-consent-migration.test.ts",
           "tests/hermes/test_capability_wiring.py",
           "tests/hermes/test_meeting_assistant.py",
           "tests/hermes/test_yimi_gateway.py",
@@ -2489,6 +2588,8 @@
     {
       "id": "kernel-bridge",
       "kind": "适配",
+      "role": "adapter",
+      "cap_group": "kernel-bridge",
       "paths": [
         "integrations/hermes/capability_entry.py",
         "integrations/hermes/yimi_call_context.py",
@@ -2519,6 +2620,8 @@
     {
       "id": "package-amap",
       "kind": "适配",
+      "role": "adapter",
+      "cap_group": "package-amap",
       "paths": [
         "capability/packages/amap/"
       ],
@@ -2527,6 +2630,8 @@
     {
       "id": "package-desktop",
       "kind": "适配",
+      "role": "adapter",
+      "cap_group": "package-desktop",
       "paths": [
         "capability/packages/desktop/"
       ],
@@ -2553,6 +2658,8 @@
     {
       "id": "package-didi",
       "kind": "适配",
+      "role": "adapter",
+      "cap_group": "didi-bridge",
       "paths": [
         "capability/packages/didi/fake/",
         "capability/packages/didi/tests/"
@@ -2562,6 +2669,8 @@
     {
       "id": "package-flyai",
       "kind": "适配",
+      "role": "adapter",
+      "cap_group": "package-flyai",
       "paths": [
         "capability/packages/flyai/"
       ],
@@ -2570,6 +2679,8 @@
     {
       "id": "package-luckin",
       "kind": "适配",
+      "role": "adapter",
+      "cap_group": "luckin-bridge",
       "paths": [
         "capability/packages/luckin/fake/",
         "capability/packages/luckin/tests/test_contract.py"
@@ -2579,6 +2690,8 @@
     {
       "id": "package-mcd",
       "kind": "适配",
+      "role": "adapter",
+      "cap_group": "mcd-bridge",
       "paths": [
         "capability/packages/mcd/fake/",
         "capability/packages/mcd/tests/test_contract.py"
@@ -2588,14 +2701,31 @@
     {
       "id": "package-meeting-assistant",
       "kind": "适配",
+      "role": "adapter",
+      "cap_group": "meeting-assistant",
       "paths": [
         "capability/packages/meeting-assistant/"
       ],
+      "interface": {
+        "entries": [
+          "capability/packages/meeting-assistant/server/server.py"
+        ],
+        "contracts": [
+          "capability/packages/meeting-assistant/plugin.json",
+          "capability/packages/meeting-assistant/mcp.json",
+          "capability/packages/meeting-assistant/server/schemas.json"
+        ],
+        "tests": [
+          "tests/hermes/test_meeting_assistant.py"
+        ]
+      },
       "responsibility": "在本地 Keynote 文件上整理并执行经确认的会议文字修改；改完由用户检查后自行投屏。"
     },
     {
       "id": "package-messaging",
       "kind": "适配",
+      "role": "adapter",
+      "cap_group": "messaging-bridge",
       "paths": [
         "capability/packages/messaging/"
       ],
@@ -2621,6 +2751,8 @@
     {
       "id": "package-mijia",
       "kind": "适配",
+      "role": "adapter",
+      "cap_group": "mijia-bridge",
       "paths": [
         "capability/packages/mijia/tests/"
       ],
@@ -2629,6 +2761,8 @@
     {
       "id": "package-owner-mac",
       "kind": "适配",
+      "role": "adapter",
+      "cap_group": "owner-mac-bridge",
       "paths": [
         "capability/packages/owner-mac/"
       ],
@@ -2654,6 +2788,8 @@
     {
       "id": "package-phone",
       "kind": "适配",
+      "role": "adapter",
+      "cap_group": "phone-bridge",
       "paths": [
         "capability/packages/phone/"
       ],
@@ -2682,6 +2818,8 @@
     {
       "id": "package-ts-delivery",
       "kind": "适配",
+      "role": "adapter",
+      "cap_group": "package-ts-delivery",
       "paths": [
         "capability/packages/ts-delivery/"
       ],
@@ -2690,6 +2828,8 @@
     {
       "id": "package-ts-erasure",
       "kind": "适配",
+      "role": "adapter",
+      "cap_group": "package-ts-erasure",
       "paths": [
         "capability/packages/ts-erasure/"
       ],
@@ -2698,6 +2838,8 @@
     {
       "id": "package-ts-health",
       "kind": "适配",
+      "role": "adapter",
+      "cap_group": "package-ts-health",
       "paths": [
         "capability/packages/ts-health/fake/",
         "capability/packages/ts-health/tests/"
@@ -2707,6 +2849,8 @@
     {
       "id": "package-ts-location",
       "kind": "适配",
+      "role": "adapter",
+      "cap_group": "package-ts-location",
       "paths": [
         "capability/packages/ts-location/"
       ],
@@ -2715,6 +2859,8 @@
     {
       "id": "package-ts-memory",
       "kind": "适配",
+      "role": "adapter",
+      "cap_group": "package-ts-memory",
       "paths": [
         "capability/packages/ts-memory/fake/",
         "capability/packages/ts-memory/mcp.json",
@@ -2727,6 +2873,8 @@
     {
       "id": "package-ts-model-settings",
       "kind": "适配",
+      "role": "adapter",
+      "cap_group": "package-ts-model-settings",
       "paths": [
         "capability/packages/ts-model-settings/"
       ],
@@ -2735,6 +2883,8 @@
     {
       "id": "package-ts-personal",
       "kind": "适配",
+      "role": "adapter",
+      "cap_group": "package-ts-personal",
       "paths": [
         "capability/packages/ts-personal/"
       ],
@@ -2743,14 +2893,28 @@
     {
       "id": "package-ts-personality",
       "kind": "适配",
+      "role": "adapter",
+      "cap_group": "package-ts-personality",
       "paths": [
         "capability/packages/ts-personality/"
       ],
       "responsibility": "依米自己的性格偏好区：平台版本文档、只读提案及撤销"
     },
     {
+      "id": "package-ts-sky-harness",
+      "kind": "适配",
+      "role": "adapter",
+      "cap_group": "package-ts-sky-harness",
+      "paths": [
+        "capability/packages/ts-sky-harness/"
+      ],
+      "responsibility": "通过共享平台工具启动、引导、查询和结束 Mac Sky Harness 会话。"
+    },
+    {
       "id": "package-ts-schedule",
       "kind": "适配",
+      "role": "adapter",
+      "cap_group": "package-ts-schedule",
       "paths": [
         "capability/packages/ts-schedule/"
       ],
@@ -2759,6 +2923,8 @@
     {
       "id": "package-wechat-mac",
       "kind": "适配",
+      "role": "adapter",
+      "cap_group": "messaging-bridge",
       "paths": [
         "capability/packages/wechat-mac/tests/"
       ],
@@ -2767,6 +2933,8 @@
     {
       "id": "package-ts-host",
       "kind": "底层",
+      "role": "adapter",
+      "cap_group": "package-ts-host",
       "paths": [
         "capability/packages/ts-host/"
       ],
@@ -2790,6 +2958,7 @@
     {
       "id": "platform-data",
       "kind": "适配",
+      "role": "infra",
       "paths": [
         "01-product-half-finished/backend/services/platform-data/"
       ],
@@ -2800,12 +2969,9 @@
           "01-product-half-finished/backend/services/platform-data/src/avatar-profile-entry.ts",
           "01-product-half-finished/backend/services/platform-data/src/backup-authority-entry.ts",
           "01-product-half-finished/backend/services/platform-data/src/conversation-reset-entry.ts",
-          "01-product-half-finished/backend/services/platform-data/src/final-transcript-evidence-entry.ts",
           "01-product-half-finished/backend/services/platform-data/src/idempotency-entry.ts",
-          "01-product-half-finished/backend/services/platform-data/src/memory-runtime-entry.ts",
           "01-product-half-finished/backend/services/platform-data/src/postgres-pool-entry.ts",
           "01-product-half-finished/backend/services/platform-data/src/realtime-authority-entry.ts",
-          "01-product-half-finished/backend/services/platform-data/src/realtime-conversation-turn-entry.ts",
           "01-product-half-finished/backend/services/platform-data/src/realtime-credential-fence-entry.ts",
           "01-product-half-finished/backend/services/platform-data/src/realtime-e2ee-replay-entry.ts",
           "01-product-half-finished/backend/services/platform-data/src/realtime-external-effect-entry.ts",
@@ -2824,16 +2990,11 @@
           "01-product-half-finished/backend/services/platform-data/tests/apple-physical-canary-binding-postgres.test.ts",
           "01-product-half-finished/backend/services/platform-data/tests/avatar-profile-pg.integration.test.ts",
           "01-product-half-finished/backend/services/platform-data/tests/conversation-reset.test.ts",
-          "01-product-half-finished/backend/services/platform-data/tests/final-transcript-evidence-postgres-pg.integration.test.ts",
-          "01-product-half-finished/backend/services/platform-data/tests/final-transcript-evidence-postgres.test.ts",
           "01-product-half-finished/backend/services/platform-data/tests/formal-watch-binding-pg.integration.test.ts",
           "01-product-half-finished/backend/services/platform-data/tests/idempotency-outbox.test.ts",
-          "01-product-half-finished/backend/services/platform-data/tests/memory-runtime-pg.integration.test.ts",
           "01-product-half-finished/backend/services/platform-data/tests/postgres-pool.test.ts",
           "01-product-half-finished/backend/services/platform-data/tests/public-operation-receipts-source.pg.integration.test.ts",
           "01-product-half-finished/backend/services/platform-data/tests/realtime-authority-pg.integration.test.ts",
-          "01-product-half-finished/backend/services/platform-data/tests/realtime-conversation-turn-postgres-pg.integration.test.ts",
-          "01-product-half-finished/backend/services/platform-data/tests/realtime-conversation-turn-postgres.test.ts",
           "01-product-half-finished/backend/services/platform-data/tests/realtime-credential-fence.test.ts",
           "01-product-half-finished/backend/services/platform-data/tests/realtime-e2ee-durable-replay-postgres.test.ts",
           "01-product-half-finished/backend/services/platform-data/tests/realtime-external-effect-pg.integration.test.ts",
@@ -2850,51 +3011,9 @@
       }
     },
     {
-      "id": "memory-domain",
-      "kind": "底层",
-      "paths": [
-        "01-product-half-finished/backend/services/memory-os/",
-        "01-product-half-finished/backend/tests/memory/"
-      ],
-      "responsibility": "记忆领域规则",
-      "interface": {
-        "entries": [
-          "01-product-half-finished/backend/services/memory-os/src/admission.ts",
-          "01-product-half-finished/backend/services/memory-os/src/canonical-issuer.ts",
-          "01-product-half-finished/backend/services/memory-os/src/canonical-ref.ts",
-          "01-product-half-finished/backend/services/memory-os/src/context-consumer-adapter.ts",
-          "01-product-half-finished/backend/services/memory-os/src/explicit-user-remember-service.ts",
-          "01-product-half-finished/backend/services/memory-os/src/final-transcript-explicit-remember-adapter.ts",
-          "01-product-half-finished/backend/services/memory-os/src/memory-application-service.ts",
-          "01-product-half-finished/backend/services/memory-os/src/production-memory-ready.ts"
-        ],
-        "contracts": [
-          "01-product-half-finished/backend/services/memory-os/src/domain.ts",
-          "01-product-half-finished/backend/services/memory-os/src/ports.ts"
-        ],
-        "tests": [
-          "01-product-half-finished/backend/phase0/gateway/tests/whole-product-l3-resource.test.ts",
-          "01-product-half-finished/backend/services/platform-data/tests/memory-append-only-lifecycle.test.ts",
-          "01-product-half-finished/backend/tests/memory/production-memory-ready.test.ts",
-          "01-product-half-finished/backend/tests/memory/explicit-user-remember-service.test.ts",
-          "01-product-half-finished/backend/tests/memory/final-transcript-explicit-remember-adapter.test.ts"
-        ],
-        "inputs": "Memory candidates, scoped recall queries, confirmed evidence, and expected-current references.",
-        "outputs": "Candidate, quarantine or rejection decisions, canonical commit receipts, and scoped memory context.",
-        "errors": "Missing or conflicting evidence, invalid identity or authority, and stale or forbidden state are rejected."
-      }
-    },
-    {
-      "id": "cold-object-store",
-      "kind": "适配",
-      "paths": [
-        "01-product-half-finished/backend/services/connector-runtime/"
-      ],
-      "responsibility": "冷对象发布适配"
-    },
-    {
       "id": "database-migrations",
       "kind": "底层",
+      "role": "infra",
       "paths": [
         "01-product-half-finished/backend/migrations/"
       ],
@@ -2903,6 +3022,7 @@
     {
       "id": "e2e-live",
       "kind": "测试工具",
+      "role": "test",
       "paths": [
         "tests/e2e-live/"
       ],
@@ -2911,6 +3031,7 @@
     {
       "id": "hermes-tests",
       "kind": "测试工具",
+      "role": "test",
       "paths": [
         "tests/hermes/capability_clone_probe.py",
         "tests/hermes/capability_consent_model_probe.py",
@@ -3135,6 +3256,7 @@
     {
       "id": "environment-beijing",
       "kind": "环境",
+      "role": "infra",
       "paths": [
         "deploy/cloud/host/",
         "deploy/tencent/"
@@ -3144,12 +3266,14 @@
     {
       "id": "environment-pc1",
       "kind": "环境",
+      "role": "infra",
       "paths": [],
       "responsibility": "PC1 CI 构建与考试环境"
     },
     {
       "id": "environment-mac",
       "kind": "环境",
+      "role": "infra",
       "paths": [
         "deploy/mac-product/"
       ],
@@ -3158,6 +3282,8 @@
     {
       "id": "wechat-send",
       "kind": "功能",
+      "role": "adapter",
+      "cap_group": "messaging-bridge",
       "paths": [
         "capability/packages/wechat-mac/server/*.py",
         "capability/packages/wechat-mac/plugin.json",
@@ -3198,7 +3324,11 @@
         "tests": [
           "tests/hermes/test_wechat_send_binding.py",
           "tests/hermes/test_capability_messaging.py",
-          "tests/hermes/test_capability_wiring.py"
+          "tests/hermes/test_capability_wiring.py",
+          "tests/hermes/test_owner_execution_tools.py",
+          "01-product-half-finished/backend/services/personal-aios-integration/tests/capability-wiring.test.ts",
+          "capability/packages/wechat-mac/tests/test_native_receipts.py",
+          "capability/packages/wechat-mac/tests/application-gateway.test.ts"
         ],
         "inputs": "A recipient, message or attachment, and an approved send operation.",
         "outputs": "One native send attempt and its action receipt, without claiming recipient delivery.",
@@ -3208,26 +3338,55 @@
     {
       "id": "excel",
       "kind": "功能",
+      "role": "core",
       "paths": [],
-      "responsibility": "Excel（100 行计算、保留原表、放回指定文件夹）"
+      "responsibility": "Excel（100 行计算、保留原表、放回指定文件夹）",
+      "interface": {
+        "entries": [],
+        "contracts": [],
+        "tests": [
+          "tests/hermes/test_office_package_edit.py"
+        ]
+      }
     },
     {
       "id": "phone-errand-query",
       "kind": "功能",
+      "role": "core",
       "paths": [
         "integrations/hermes/personal_aios/errands/food-delivery/SKILL.md"
       ],
-      "responsibility": "手机跑腿（香辣蟹外卖价格＋三家推荐，不下单）"
+      "responsibility": "手机跑腿（香辣蟹外卖价格＋三家推荐，不下单）",
+      "interface": {
+        "entries": [],
+        "contracts": [],
+        "tests": [
+          "capability/packages/phone/tests/test_contract.py",
+          "integrations/connectors/phone_executor/test_checkout_guard.py",
+          "integrations/connectors/phone_executor/test_partial_findings.py",
+          "01-product-half-finished/backend/services/personal-aios-integration/tests/capability-wiring.test.ts"
+        ]
+      }
     },
     {
       "id": "vision",
       "kind": "功能",
+      "role": "core",
       "paths": [],
-      "responsibility": "看图"
+      "responsibility": "看图",
+      "interface": {
+        "entries": [],
+        "contracts": [],
+        "tests": [
+          "tests/hermes/test_model_usage.py",
+          "01-product-half-finished/backend/services/personal-aios-integration/tests/model-settings-executor.test.ts"
+        ]
+      }
     },
     {
       "id": "navigation",
       "kind": "功能",
+      "role": "core",
       "paths": [
         "01-product-half-finished/glasses-android/app/src/main/java/com/personalaios/glasses/AMapStreetSource.kt",
         "01-product-half-finished/glasses-android/app/src/main/java/com/personalaios/glasses/MiniMapState.kt",
@@ -3247,6 +3406,7 @@
     {
       "id": "iphone-camera",
       "kind": "功能",
+      "role": "core",
       "paths": [
         "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/PersonalAIOSPhase0/OpenSource/apple-health-exporter/app/App/YimiCameraRequestView.swift",
         "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/PersonalAIOSPhase0/OpenSource/apple-health-exporter/app/Core/AssistantCameraJPEG.swift"
@@ -3256,6 +3416,7 @@
     {
       "id": "voiceprint",
       "kind": "功能",
+      "role": "core",
       "paths": [
         "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/PersonalAIOSPhase0/OpenSource/apple-health-exporter/app/App/YimiVoiceprintView.swift",
         "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/PersonalAIOSPhase0/OpenSource/apple-health-exporter/app/Core/AssistantVoiceprint.swift",
@@ -3287,6 +3448,7 @@
     {
       "id": "video-avatar",
       "kind": "功能",
+      "role": "core",
       "paths": [
         "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/PersonalAIOSPhase0/OpenSource/apple-health-exporter/app/Core/YimiCallAvatarPresentation.swift",
         "01-product-half-finished/glasses-android/app/src/main/java/com/personalaios/glasses/AvatarAudio.kt",
@@ -3322,6 +3484,7 @@
     {
       "id": "chat-mac",
       "kind": "功能",
+      "role": "core",
       "paths": [
         "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/Sources/DesktopChatView.swift"
       ],
@@ -3343,6 +3506,7 @@
     {
       "id": "chat-iphone",
       "kind": "功能",
+      "role": "core",
       "paths": [
         "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/PersonalAIOSPhase0/OpenSource/apple-health-exporter/app/App/YimiChatView.swift"
       ],
@@ -3366,27 +3530,62 @@
     {
       "id": "memory",
       "kind": "功能",
+      "role": "core",
       "paths": [
         "capability/packages/ts-memory/skills/ts-memory/SKILL.md",
         "integrations/hermes/personal_aios/errands/memory-recap/SKILL.md"
       ],
-      "responsibility": "记住、回忆和定向遗忘一件事"
+      "responsibility": "记住、回忆和定向遗忘一件事",
+      "interface": {
+        "entries": [],
+        "contracts": [],
+        "tests": [
+          "01-product-half-finished/backend/services/personal-aios-integration/tests/ts-packages.test.ts",
+          "01-product-half-finished/backend/services/personal-aios-integration/tests/memory-tools.test.ts"
+        ]
+      }
     },
     {
       "id": "self-voiceprint-query",
       "kind": "功能",
+      "role": "core",
       "paths": [],
       "responsibility": "查询自己的声纹与运行数据"
     },
     {
       "id": "reminders",
       "kind": "功能",
-      "paths": [],
-      "responsibility": "定时提醒、创建和取消周期提醒"
+      "role": "core",
+      "paths": [
+        "01-product-half-finished/backend/services/personal-aios-integration/src/reminders/",
+        "01-product-half-finished/backend/services/personal-aios-integration/tests/reminders-scheduler.test.ts",
+        "01-product-half-finished/backend/services/personal-aios-integration/tests/scheduled-tasks.test.ts"
+      ],
+      "responsibility": "平台统一定时调度，共享单定时器持久化出箱，管理固定提醒、推理与工坊构建任务",
+      "interface": {
+        "entries": [
+          "01-product-half-finished/backend/services/personal-aios-integration/src/reminders/store.ts",
+          "01-product-half-finished/backend/services/personal-aios-integration/src/reminders/tool.ts",
+          "01-product-half-finished/backend/services/personal-aios-integration/src/reminders/index.ts",
+          "01-product-half-finished/backend/services/personal-aios-integration/src/reminders/engine.ts",
+          "01-product-half-finished/backend/services/personal-aios-integration/src/reminders/schedule.ts",
+          "01-product-half-finished/backend/services/personal-aios-integration/src/reminders/tasks.ts",
+          "01-product-half-finished/backend/services/personal-aios-integration/src/reminders/task-tool.ts"
+        ],
+        "contracts": [],
+        "tests": [
+          "01-product-half-finished/backend/services/personal-aios-integration/tests/reminders-scheduler.test.ts",
+          "01-product-half-finished/backend/services/personal-aios-integration/tests/scheduled-tasks.test.ts"
+        ],
+        "inputs": "paios_reminder and paios_scheduled_task list/create/update/pause/resume/remove, plus task run. Principal, device and call key, fixed text or prompt and skills, schedule_context for owner and build origin. Offset fire_at or five-field cron with optional IANA time_zone and repeat. Builds are one-shot.",
+        "outputs": "Reminder views, active one-shot count and limit, removal receipt, ordered phone snapshot, durable scheduled deliveries and change notifications. Scheduled task views with enabled state, queued occurrence or removal receipt, durable admissions with original owner and build context.",
+        "errors": "REMINDER_TOOL_INVALID, REMINDER_TEXT_INVALID, REMINDER_SCHEDULE_INVALID, REMINDER_TIME_IN_PAST, REMINDER_LIMIT_EXCEEDED, REMINDER_CALL_CONFLICT, REMINDER_NOT_FOUND, REMINDER_STATE_INVALID, REMINDER_OWNER_REQUIRED, REMINDER_NOT_CONFIGURED, REMINDER_STORE_PATH_UNSAFE, REMINDER_STORE_SCHEMA_UNSUPPORTED. SCHEDULE_TOOL_INVALID, SCHEDULE_INVALID, SCHEDULE_TIME_IN_PAST, SCHEDULE_CALL_CONFLICT, SCHEDULE_NOT_FOUND, SCHEDULE_STATE_INVALID, SCHEDULE_OWNER_REQUIRED, SCHEDULE_REASONING_OWNER_REQUIRED, BUILD_TASK_OWNER_REQUIRED, BUILD_SELFCHECK_ORIGIN_REQUIRED, SCHEDULE_NOT_CONFIGURED, SCHEDULE_STORE_PATH_UNSAFE, SCHEDULE_STORE_SCHEMA_UNSUPPORTED."
+      }
     },
     {
       "id": "health-query",
       "kind": "功能",
+      "role": "core",
       "paths": [
         "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/PersonalAIOSPhase0/OpenSource/apple-health-exporter/app/Core/AssistantHealthSync.swift",
         "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/PersonalAIOSPhase0/OpenSource/apple-health-exporter/app/Core/AssistantHealthWire.swift",
@@ -3426,12 +3625,14 @@
     {
       "id": "glasses-photo",
       "kind": "功能",
+      "role": "core",
       "paths": [],
       "responsibility": "眼镜拍一张，看看我面前现在是什么"
     },
     {
       "id": "watch-talk",
       "kind": "功能",
+      "role": "core",
       "paths": [
         "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/PersonalAIOSPhase0/OpenSource/apple-health-exporter/app/WatchApp/YimiWatchTalkView.swift",
         "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/PersonalAIOSPhase0/OpenSource/apple-health-exporter/app/WatchCore/WatchTalkClient.swift",
@@ -3461,6 +3662,7 @@
     {
       "id": "watch-ride",
       "kind": "功能",
+      "role": "core",
       "paths": [
         "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/PersonalAIOSPhase0/OpenSource/apple-health-exporter/app/WatchApp/WatchRideFigures.swift",
         "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/PersonalAIOSPhase0/OpenSource/apple-health-exporter/app/WatchApp/WatchRideHandler.swift",
@@ -3500,18 +3702,21 @@
     {
       "id": "watch-heart-rate",
       "kind": "功能",
+      "role": "core",
       "paths": [],
       "responsibility": "手表刚测的心率及测量时间"
     },
     {
       "id": "watch-glasses-heart-rate",
       "kind": "功能",
+      "role": "core",
       "paths": [],
       "responsibility": "手表到眼镜的骑行心率、速度同时显示"
     },
     {
       "id": "device-activity-cards",
       "kind": "功能",
+      "role": "core",
       "paths": [
         "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/PersonalAIOSPhase0/OpenSource/apple-health-exporter/app/WatchApp/YimiWatchCardViews.swift",
         "01-product-half-finished/glasses-android/app/src/main/java/com/personalaios/glasses/ActivityHud.kt",
@@ -3543,6 +3748,7 @@
     {
       "id": "glasses-ambient",
       "kind": "功能",
+      "role": "core",
       "paths": [
         "01-product-half-finished/glasses-android/app/src/main/java/com/personalaios/glasses/AmbientMode.kt",
         "01-product-half-finished/glasses-android/app/src/main/java/com/personalaios/glasses/ClientWakeSettings.kt",
@@ -3555,12 +3761,15 @@
     {
       "id": "cross-device-mac",
       "kind": "功能",
+      "role": "core",
       "paths": [],
       "responsibility": "手机让 Mac 办事、看共享窗口、暂停操作"
     },
     {
       "id": "didi-price",
       "kind": "功能",
+      "role": "adapter",
+      "cap_group": "didi-bridge",
       "paths": [
         "capability/packages/didi/server/server.py",
         "capability/packages/didi/plugin.json",
@@ -3578,7 +3787,8 @@
         ],
         "tests": [
           "capability/packages/didi/tests/test_contract.py",
-          "tests/hermes/test_capability_wiring.py"
+          "tests/hermes/test_capability_wiring.py",
+          "01-product-half-finished/backend/services/personal-aios-integration/tests/capability-wiring.test.ts"
         ],
         "inputs": "Location and estimate operations with origin and destination parameters.",
         "outputs": "Price estimates, units and source information; ride preparation is gated.",
@@ -3588,6 +3798,7 @@
     {
       "id": "didi-ride",
       "kind": "功能",
+      "role": "core",
       "paths": [
         "integrations/hermes/personal_aios/errands/ride-hailing/"
       ],
@@ -3596,6 +3807,8 @@
     {
       "id": "mcd-price",
       "kind": "功能",
+      "role": "adapter",
+      "cap_group": "mcd-bridge",
       "paths": [
         "capability/packages/mcd/mcp.json",
         "capability/packages/mcd/plugin.json",
@@ -3624,6 +3837,8 @@
     {
       "id": "luckin-price",
       "kind": "功能",
+      "role": "adapter",
+      "cap_group": "luckin-bridge",
       "paths": [
         "capability/packages/luckin/mcp.json",
         "capability/packages/luckin/plugin.json",
@@ -3653,6 +3868,7 @@
     {
       "id": "snapshot-validation",
       "kind": "环境",
+      "role": "infra",
       "paths": [
         "01-product-half-finished/README_HALF_FINISHED.md",
         "01-product-half-finished/SHA256-MANIFEST.json",
@@ -3678,13 +3894,22 @@
         "docs/vp-call-report.md",
         "docs/vp-call-research.md",
         "logsRuntime/",
-        "out/"
+        "out/",
+        "01-product-half-finished/backend/services/connector-runtime/README.md",
+        "01-product-half-finished/backend/services/connector-runtime/helper/cold-cas-helper.cs",
+        "01-product-half-finished/backend/services/connector-runtime/package.json",
+        "01-product-half-finished/backend/services/connector-runtime/tsconfig.json",
+        "01-product-half-finished/backend/services/memory-os/README.md",
+        "01-product-half-finished/backend/services/memory-os/package.json",
+        "01-product-half-finished/backend/services/memory-os/pnpm-lock.yaml",
+        "01-product-half-finished/backend/services/memory-os/tsconfig.json"
       ],
       "responsibility": "历史源码快照与交接校验环境"
     },
     {
       "id": "oss-export",
       "kind": "测试工具",
+      "role": "test",
       "paths": [
         "tools/oss-export/",
         "tools/oss-scan/"
@@ -3694,6 +3919,7 @@
     {
       "id": "iphone-mirroring-tools",
       "kind": "测试工具",
+      "role": "test",
       "paths": [
         "tools/iphone-mirroring/"
       ],
@@ -3702,6 +3928,7 @@
     {
       "id": "voice-trial-tools",
       "kind": "测试工具",
+      "role": "test",
       "paths": [
         "tools/voice/"
       ],
@@ -3710,6 +3937,7 @@
     {
       "id": "call-handoff-eval",
       "kind": "测试工具",
+      "role": "test",
       "paths": [
         "scripts/call-handoff-eval/"
       ],
@@ -3718,6 +3946,7 @@
     {
       "id": "gateway-memory-profile",
       "kind": "测试工具",
+      "role": "test",
       "paths": [
         "scripts/gw-memory/"
       ],
@@ -3726,6 +3955,7 @@
     {
       "id": "mac-ssh-spike",
       "kind": "测试工具",
+      "role": "test",
       "paths": [
         "spikes/"
       ],
@@ -3734,6 +3964,7 @@
     {
       "id": "prototype-web",
       "kind": "功能",
+      "role": "core",
       "paths": [
         "prototypes/yimi-web/"
       ],
@@ -3742,6 +3973,7 @@
     {
       "id": "prototype-avatar",
       "kind": "功能",
+      "role": "core",
       "paths": [
         "prototypes/yimi-avatar/"
       ],
@@ -3750,6 +3982,7 @@
     {
       "id": "development-skills",
       "kind": "底层",
+      "role": "infra",
       "paths": [
         "01-product-half-finished/development-skills/"
       ],
@@ -3758,6 +3991,7 @@
     {
       "id": "repository-workspace",
       "kind": "环境",
+      "role": "infra",
       "paths": [
         ".aoci/",
         ".dockerignore",
@@ -3787,6 +4021,7 @@
     {
       "id": "artifact-pruning",
       "kind": "测试工具",
+      "role": "test",
       "paths": [
         "tools/prune-local-artifacts.sh"
       ],
@@ -3795,10 +4030,27 @@
     {
       "id": "module-graph",
       "kind": "测试工具",
+      "role": "test",
       "paths": [
         "tools/dependencies/"
       ],
-      "responsibility": "从代码算模块依赖（TS、Python、Swift、Kotlin 引用加地图里的跨进程依赖），给出改动影响、跨模块统计和边界检查。"
+      "responsibility": "从代码算模块依赖（TS、Python、Swift、Kotlin 引用加地图里的跨进程依赖），给出改动影响、跨模块统计和边界检查。",
+      "interface": {
+        "entries": [
+          "tools/dependencies/graph.mjs"
+        ],
+        "contracts": [
+          "tools/dependencies/modules.json",
+          "tools/dependencies/ratchet.json",
+          "tools/dependencies/exceptions.json"
+        ],
+        "tests": [
+          "tools/dependencies/dependency-boundaries.test.mjs"
+        ],
+        "inputs": "Checkout root, tools/dependencies/{modules.json,exceptions.json,ratchet.json}, and CLI command (graph|impact|stats|--check).",
+        "outputs": "JSON dependency graph, changed-file impact and selected tests, cross-module commit statistics, boundary check diagnostics, and ratchet measures.",
+        "errors": "Exit code 2 on invalid CLI arguments, exit code 1 on multiple owners or failed --check boundaries, and Error/TypeError on unreadable or invalid JSON or source files."
+      }
     }
   ],
   "dependencies": [
@@ -3812,13 +4064,13 @@
       "from": "integration-core",
       "to": "hermes-plugin",
       "how": "HTTP 运行 API",
-      "ref": "integrations/hermes/personal_aios/run_api.py:358|/v1/paios/vision"
+      "ref": "integrations/hermes/personal_aios/run_api.py:347|/v1/paios/vision"
     },
     {
       "from": "integration-core",
       "to": "hermes-plugin",
       "how": "HTTP 提醒 API",
-      "ref": "integrations/hermes/personal_aios/cron.py:446|/personal-aios/reminders"
+      "ref": "integrations/hermes/personal_aios/cron.py:438|/personal-aios/reminders"
     },
     {
       "from": "hermes-plugin",
@@ -3830,25 +4082,25 @@
       "from": "hermes-plugin",
       "to": "integration-core",
       "how": "HTTP 工具 RPC",
-      "ref": "deploy/cloud/hermes-init.py:596|/internal/self/mcp"
+      "ref": "deploy/cloud/hermes-init.py:588|/internal/self/mcp"
     },
     {
       "from": "hermes-plugin",
       "to": "hermes-native",
       "how": "原生钩子",
-      "ref": "integrations/hermes/personal_aios/effects.py:84|register_middleware"
+      "ref": "integrations/hermes/personal_aios/effects.py:74|register_middleware"
     },
     {
       "from": "hermes-plugin",
       "to": "phone-executor",
       "how": "MCP",
-      "ref": "deploy/cloud/hermes-init.py:561|mcp_servers']['phone']"
+      "ref": "deploy/cloud/hermes-init.py:555|mcp_servers']['phone']"
     },
     {
       "from": "hermes-plugin",
       "to": "phone-executor",
       "how": "MCP",
-      "ref": "integrations/connectors/phone_executor/server.py:1103|async def phone_task("
+      "ref": "integrations/connectors/phone_executor/server.py:1109|async def phone_task("
     },
     {
       "from": "persona-skills",
@@ -3866,7 +4118,7 @@
       "from": "deploy-cloud",
       "to": "gateway",
       "how": "compose 服务",
-      "ref": "deploy/cloud/compose.yaml:202|gateway:"
+      "ref": "deploy/cloud/compose.yaml:201|gateway:"
     },
     {
       "from": "deploy-cloud",
@@ -3878,7 +4130,7 @@
       "from": "deploy-cloud",
       "to": "workshop",
       "how": "compose 服务",
-      "ref": "deploy/cloud/compose.yaml:306|workshop: &workshop"
+      "ref": "deploy/cloud/compose.yaml:309|workshop: &workshop"
     },
     {
       "from": "deploy-cloud",
@@ -3890,19 +4142,19 @@
       "from": "deploy-cloud",
       "to": "owner-mac",
       "how": "compose 服务（frp）",
-      "ref": "deploy/cloud/compose.yaml:154|frpc:"
+      "ref": "deploy/cloud/compose.yaml:153|frpc:"
     },
     {
       "from": "self-release",
       "to": "deploy-cloud",
       "how": "调用迁移/compose",
-      "ref": "deploy/cloud/release.py:242|'migrate'"
+      "ref": "deploy/cloud/release.py:260|'migrate'"
     },
     {
       "from": "staging",
       "to": "deploy-cloud",
       "how": "调用 compose",
-      "ref": "deploy/cloud/migrate.py:280|def compose_cloud("
+      "ref": "deploy/cloud/migrate.py:289|def compose_cloud("
     },
     {
       "from": "gateway",
@@ -3974,13 +4226,13 @@
       "from": "client-mac",
       "to": "gateway",
       "how": "HTTPS 配对/能力",
-      "ref": "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/Sources/DesktopPairing.swift:118|/v1/terminals/capabi"
+      "ref": "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/Sources/DesktopPairing.swift:145|/v1/terminals/capabi"
     },
     {
       "from": "client-mac",
       "to": "gateway",
       "how": "HTTPS 配对/能力",
-      "ref": "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/Sources/DesktopPairing.swift:161|/v1/devices/mac/enrollment/exchange"
+      "ref": "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/Sources/DesktopPairing.swift:189|/v1/devices/mac/enrollment/exchange"
     },
     {
       "from": "client-watch",
@@ -4046,7 +4298,7 @@
       "from": "vision",
       "to": "integration-core",
       "how": "Vision model role",
-      "ref": "01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-vision.ts:18|auxiliary.vision"
+      "ref": "01-product-half-finished/backend/services/personal-aios-integration/src/model-settings-vision.ts:14|auxiliary.vision"
     },
     {
       "from": "capability-packages",

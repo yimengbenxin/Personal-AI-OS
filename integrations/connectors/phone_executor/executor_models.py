@@ -1,3 +1,9 @@
+# AI_NATIVE_SPEC
+# role: core
+# responsibility: Resolve task model settings, local OCR artifacts and scoped inference transports.
+# invariants: OCR reuse depends on artifact paths and bearer injection is restricted to the configured origin.
+# forbidden: Do not persist transient credentials in model profiles.
+# entry_usage: Use prepare_ocr(settings) before device acquisition and await resolve(tier) for task settings.
 """Resolve one executor task from the platform's model settings authority."""
 import os
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager

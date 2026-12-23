@@ -1,3 +1,4 @@
+import {TEST_HANG_TIMEOUT_MS} from './support/harness.ts';
 import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -23,7 +24,7 @@ import {commandDigest,type AssertionInput,type EvidenceRef,type L3Receipt,type L
 const require=createRequire(new URL('../../platform-data/package.json',import.meta.url));
 const {Pool}=require('pg') as {Pool:new(c:Record<string,unknown>)=>ConstructorParameters<typeof L3Service>[0]};
 const database=process.env.PAIOS_L3_TEST_DATABASE_URL;
-test('trusted source decision → app D → original serial admission → referenced native tool → real L3 receipt', {skip:!database,timeout:20000},async t=>{
+test('trusted source decision → app D → original serial admission → referenced native tool → real L3 receipt', {skip:!database,timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
  const url=new URL(database!);assert.equal(url.hostname,'127.0.0.1');assert.equal(url.port,'55439');assert.equal(url.username,'l3test');
  const admin=new Pool({connectionString:database,max:1,connectionTimeoutMillis:1000});
  const identity=await admin.query("SELECT current_user,current_database(),inet_server_port() AS port,version() AS version");

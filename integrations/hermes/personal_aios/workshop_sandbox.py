@@ -1,10 +1,11 @@
-"""Workshop package sandbox and credential/TLS startup authority."""
+"""Workshop package sandbox and loopback credential startup authority."""
 import json
 import hmac
+import logging
 import os
 from pathlib import Path
 import shlex
-import ssl
+import subprocess
 import uuid
 
 class BuilderRefusal(ValueError):
@@ -45,11 +46,35 @@ def test_tool(files):
     return {'success': result.get('returncode') == 0 and not result.get('error'), 'result': result}
 
 
-def check_capability(files):
-    """Validate portably on the builder, then obtain kernel evidence on the data-free worker."""
+def _run_capability_sandbox(action: str, payload: dict, *, terminal: dict | None,
+                            timeout: int, refusal: str) -> dict:
+    from hermes_cli.config import load_config
+    from . import workshop_ssh_argv
+    if action not in ('capability-check', 'capability-invoke'):
+        raise ValueError('Invalid capability sandbox action')
+    if terminal is None:
+        terminal = load_config()['terminal']
+    argv = workshop_ssh_argv(terminal) + ['workshop-scope ' + action]
+    try:
+        result = subprocess.run(argv, input=json.dumps(payload).encode(), capture_output=True, timeout=timeout)
+        code, output = result.returncode, result.stderr or result.stdout
+        if not code:
+            return json.loads(result.stdout)
+    except subprocess.TimeoutExpired as error:
+        code, output = 'timeout', error.stderr or error.stdout or b''
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        code = '0 (invalid JSON)'
+    # Only known diagnostics are safe to copy from untrusted output.
+    diagnostics = ('Permission denied', 'Operation not permitted', 'Host key verification failed',
+                   'Connection refused', 'sandbox_evidence_missing', 'package_path_invalid', 'mcp_tool_result_invalid')
+    summary = ', '.join(message for message in diagnostics if message.encode() in output)
+    logging.getLogger(__name__).warning('%s returncode=%s (%d bytes) %s', action, code, len(output), summary[:240])
+    raise BuilderRefusal(refusal)
+
+
+def check_capability(files: dict, *, terminal: dict | None = None) -> dict:
     import tempfile
     from hermes_cli.plugin_validate import validate_plugin_dir
-    from tools.terminal_tool import ensure_task_env, _evict_environment_for_task
     if not isinstance(files, dict) or not files or len(files) > 32:
         raise BuilderRefusal('Invalid capability package')
     for name, content in files.items():
@@ -67,20 +92,11 @@ def check_capability(files):
             path.write_text(content)
         if not validate_plugin_dir(Path(directory)).ok:
             raise BuilderRefusal('Hermes plugin validation failed')
-    task = 'register-' + uuid.uuid4().hex
-    try:
-        result = ensure_task_env(task).execute('python3 /opt/yimi/registration/runner.py --files',
-            timeout=300, stdin_data=json.dumps(files), bounded_capture=True)
-    finally:
-        _evict_environment_for_task(task)
-    if result.get('returncode') or result.get('error'):
-        raise BuilderRefusal('Registration sandbox failed')
-    return json.loads(result['output'])
+    return _run_capability_sandbox('capability-check', files, terminal=terminal, timeout=300,
+                                   refusal='Registration sandbox failed')
 
 
-def invoke_capability(request):
-    """Use the registration worker's kernel boundary for every installed-package call."""
-    from tools.terminal_tool import ensure_task_env, _evict_environment_for_task
+def invoke_capability(request: dict, *, terminal: dict | None = None) -> dict:
     if not isinstance(request, dict) or set(request) != {'files', 'call'}:
         raise BuilderRefusal('Invalid capability invocation')
     files = request['files']
@@ -88,16 +104,8 @@ def invoke_capability(request):
         raise BuilderRefusal('Capability package budget exceeded')
     if request['call'].get('method') not in ('tools/list', 'tools/call'):
         raise BuilderRefusal('Invalid capability method')
-    task = 'capability-' + uuid.uuid4().hex
-    try:
-        result = ensure_task_env(task).execute('python3 /opt/yimi/registration/runner.py --invoke-files',
-            timeout=120, stdin_data=json.dumps(request), bounded_capture=True)
-    finally:
-        _evict_environment_for_task(task)
-    if result.get('returncode') or result.get('error'):
-        raise BuilderRefusal('Capability execution sandbox failed')
-    return json.loads(result['output'])
-
+    return _run_capability_sandbox('capability-invoke', request, terminal=terminal, timeout=120,
+                                   refusal='Capability execution sandbox failed')
 
 
 def prepare_server():
@@ -108,21 +116,14 @@ def prepare_server():
     spec = importlib.util.spec_from_file_location('builder_config', '/opt/paios/workshop-builder-init.py')
     config = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(config)
-    config.prepare_builder_home(Path(os.environ['HERMES_HOME']))
-    os.environ['HOME'] = os.environ['HERMES_HOME']
+    home = Path(os.environ['HERMES_HOME'])
+    token_path = config.prepare_privileged(home)
+    os.environ['HOME'] = str(home)
     if os.geteuid() == 0:
         os.setgid(10000)
         os.setuid(10000)
-    secrets = Path(os.environ['PAIOS_SECRET_ROOT'])
     if __package__:
         from . import initialize_credentials
     else:
         from model_transport import initialize_credentials
-    initialize_credentials(Path(os.environ['HERMES_HOME']))
-    token = (secrets / 'workshop-builder.key').read_text().strip()
-    if not token:
-        raise BuilderRefusal('Builder credentials must be provisioned')
-    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    tls.load_cert_chain(os.environ.get('PAIOS_BUILDER_TLS_CERT_FILE', secrets / 'workshop-builder.crt'),
-                        os.environ.get('PAIOS_BUILDER_TLS_KEY_FILE', secrets / 'workshop-builder.tls.key'))
-    return token, tls
+    return config.prepare_runtime(home, token_path, initialize_credentials)

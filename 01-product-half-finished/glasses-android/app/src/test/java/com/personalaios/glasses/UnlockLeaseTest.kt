@@ -180,4 +180,15 @@ class UnlockLeaseTest {
         assertEquals(35000L, lease.state.connectionWaitUntil)
         assertEquals("正在连接依米…", lease.state.line(34999))
     }
+
+    @Test fun unknownOrLocalNamedServerReasonsFallbackToConfirmPromptWithoutPollutingLocalReasons() {
+        for (serverReason in listOf("future_server_reason", "offline", "connecting")) {
+            val lease = UnlockLease()
+            lease.connection(true); lease.wear(true)
+            lease.accept(lock(reason = serverReason), 100)
+            assertTrue("$serverReason must stay locked", lease.state.locked)
+            assertTrue("$serverReason must allow iPhone confirmation", lease.state.awaitingPhone)
+            assertEquals("依米已锁定 · 请在 iPhone 上确认", lease.state.line(100))
+        }
+    }
 }

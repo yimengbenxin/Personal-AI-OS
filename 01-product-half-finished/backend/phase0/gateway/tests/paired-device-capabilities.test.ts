@@ -187,3 +187,19 @@ test('aggregate refresh replaces the cached grant, retains binding readiness and
   assert.equal(after!.deviceId,before!.deviceId);assert.equal(after!.tokenSha256,before!.tokenSha256);
   assert.deepEqual(after!.capabilityRef,f.row.governance.capability_grant_refs[0]);assert.notDeepEqual(after!.capabilityRef,before!.capabilityRef);
 });
+
+test('declare and approve destroy the PG client when ROLLBACK throws',async()=>{
+  const released:(boolean|undefined)[]=[];
+  const failingPool={connect:async()=>({
+    query:async(sql:string)=>{
+      if(sql==='BEGIN')return {rows:[]};
+      if(sql==='ROLLBACK')throw new Error('connection dead during rollback');
+      throw new Error('query failed');
+    },
+    release:(destroy?:boolean)=>{released.push(destroy);},
+  })};
+  const service=createPairedDeviceCapabilities({pool:failingPool as never,identity,request:async()=>{},refresh:async()=>({governance:{},capabilities:[],allowedMediaCapabilities:[]})});
+  await assert.rejects(service.declare('paired-token',NEXT),/query failed/);
+  await assert.rejects(service.approve({principal_id:USER,device_id:DEVICE,capabilities:NEXT,grant_ref:{}}),/query failed/);
+  assert.deepEqual(released,[true,true]);
+});

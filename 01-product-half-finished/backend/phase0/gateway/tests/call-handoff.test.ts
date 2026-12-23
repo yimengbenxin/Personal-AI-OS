@@ -45,7 +45,8 @@ for(const handoff of [false,true])for(const dialect of ['nested-audio','flat-sma
     close(){this.readyState=3;this.emit('close');}terminate(){this.close();}
   }
   const resources=createQwenVoiceResources({configuration:{usable:true,provider:'dashscope',model:'configured-front',voice:'configured-voice',
-    dialect,region:'cn-beijing',endpoint:'wss://offline.example/realtime',apiKey:'synthetic',WebSocket:Socket},onError:(e:unknown)=>errors.push(e)} as never) as any;
+    dialect,region:'cn-beijing',endpoint:'wss://offline.example/realtime',apiKey:'synthetic',WebSocket:Socket,
+    call:{model:'configured-front',voice:'configured-voice',dialect,turn_manager:{enabled:true}}},onError:(e:unknown)=>errors.push(e)} as never) as any;
   const call=createVoiceCallSession({room:()=>({}),greeting:{enabled:false},createFront:callbacks=>resources.createFront(callbacks),
     createPlayout:()=>({open:async()=>{},push:pcm=>{frames.push(pcm);},interrupt:()=>{},drain:async()=>{},close:async()=>{}}),
     onState:()=>{},onTranscript:(_id,_turn,role,text)=>{if(role==='assistant')transcripts.push(text);},
@@ -67,21 +68,24 @@ for(const handoff of [false,true])for(const dialect of ['nested-audio','flat-sma
 type Front=Parameters<Parameters<typeof createVoiceCallSession>[0]['createFront']>[0];
 const note={difficulty:'需要比较多项条件',intent:'比较方案并说明取舍',thinking:'enabled' as const};
 const tick=async(t:test.TestContext)=>{t.mock.timers.tick(FIRST_AUDIO_CONFIRM_MS);await new Promise(r=>setImmediate(r));};
-function fixture(t:test.TestContext,reply:(front:Front)=>unknown=()=>({completed:true}),managed=false,delivery?:(front:Front,context?:{source_turn?:number})=>Promise<unknown>,continuous=false){
+function fixture(t:test.TestContext,reply:(front:Front)=>unknown=()=>({completed:true}),managed=false,delivery?:(front:Front,context?:{source_turn?:number})=>Promise<unknown>,continuous=false,mutable=false,holdOpen?:Promise<void>){
   t.mock.timers.enable({apis:['setTimeout','Date'],now:100000});
   let front!:Front;const contexts:string[]=[],deliveries:{text:string;valid:()=>boolean;context:{source_turn?:number}|undefined}[]=[];const turns:CallTurn[]=[],dispatches:CallTurn[]=[],events:Record<string,unknown>[]=[],errors:unknown[]=[],audioReceipts:unknown[]=[],played:number[]=[];let position=0,detected=false;
-  const commentary:{text:string;delegation_id:string|undefined}[]=[];
+  const scopes:string[]=[],connections:boolean[]=[];
+  const notes:import('../../../services/personal-aios-integration/src/voice/contracts.ts').BrainNote[]=[];
   const asset={path:'/synthetic',sha256:'0'.repeat(64)};
   const call=createVoiceCallSession({room:()=>({}),greeting:{enabled:false},
+    ...(mutable?{thinking_mode:{enabled:true,reader_instructions:'只朗读正文。',status_text:{greeting:'',waiting:'w',slow:'s',failed:'f',interrupted:'i',readout_mismatch:'m'}}}:{}),
     ...(managed?{turns:{config:{enabled:true,model:asset},score:async()=>1},
       identifySpeech:async()=>true,transcribeSpeech:async()=>'',classifySpeech:async()=>({stop:false,guests:'unchanged' as const}),
       openVad:async()=>({write:async(samples:Float32Array)=>{if(detected)return [];detected=true;return [{at:samples.length,start:0}];},close:async()=>{}})}:{}),
-    createFront:callbacks=>{front=callbacks;return {...(continuous?{continuous:true}:{}),connect:async()=>{},appendAudio:()=>{},appendImage:()=>{},
-      commentary:async(text,context)=>{commentary.push({text,delegation_id:context?.delegation_id});},
+    createFront:callbacks=>{front=callbacks;return {...(continuous?{continuous:true}:{}),connect:async()=>{connections.push(callbacks.delegationEnabled===true);},appendAudio:()=>{},appendImage:()=>{},
+      ...(mutable?{instructionsMutable:true,setInstructions:async(instructions:string)=>{scopes.push(instructions);}}:{}),
+      ...(continuous?{note:async(value:(typeof notes)[number])=>{notes.push(value);}}:{}),
       hear:async text=>{if(typeof text==='string')contexts.push(text);},requestReply:async()=>reply(front),respond:async(text,valid,context)=>{deliveries.push({text,valid:valid??(()=>true),context});return delivery?delivery(front,context):{completed:true};},context:async text=>{contexts.push(text);},close:()=>{}};},
-    createPlayout:()=>({open:async()=>{},push:(pcm,credit)=>{played.push(pcm[0]!);position+=pcm.length;credit?.release(pcm.length);},playedSamples:()=>position,interrupt:()=>{position=0;},drain:async()=>{},close:async()=>{}}),
+    createPlayout:()=>({open:async()=>{if(holdOpen)await holdOpen;},push:(pcm,credit)=>{played.push(pcm[0]!);position+=pcm.length;credit?.release(pcm.length);},playedSamples:()=>position,interrupt:()=>{position=0;},drain:async()=>{},close:async()=>{},...(mutable?{setCallAvatar:async()=>{}}:{})}),
     onState:()=>{},onTranscript:()=>{},onTurn:(turn,audio)=>{(turn.phase==='handoff'?dispatches:turns).push(turn);if(audio)audioReceipts.push(audio);},onDiagnostic:event=>events.push(event),onError:error=>errors.push(error)});
-  t.after(()=>call.closeAll());return {call,get front(){return front;},turns,dispatches,events,errors,audioReceipts,played,deliveries,contexts,commentary};
+  t.after(()=>call.closeAll());return {call,get front(){return front;},turns,dispatches,events,errors,audioReceipts,played,deliveries,contexts,notes,scopes,connections};
 }
 function audio(front:Front,id:string,text:string,mixed=false,sourceTurn?:number){
   const emit=(event:Record<string,unknown>)=>front.onEvent({...event,...(sourceTurn===undefined?{}:{__voiceContext:{source_turn:sourceTurn}})});
@@ -280,9 +284,38 @@ test('a late explicit provider delegation can hand off an already archived silen
   assert.equal(f.dispatches.length,1);assert.equal(f.dispatches[0]!.turn,0);assert.equal(f.dispatches[0]!.route,'handoff');
   assert.equal(f.dispatches[0]!.completed_before_handoff,true);assert.equal(f.dispatches[0]!.user,'请帮我查记录');
   assert.equal(await f.call.respond('查到的实际结果',{call_id:'late-explicit',identity:'owner',turn:0}),true);
-  assert.deepEqual(f.commentary,[{text:'查到的实际结果',delegation_id:'explicit-late'}]);assert.deepEqual(f.errors,[]);
+  assert.deepEqual(f.notes.map(({kind,text,task})=>({kind,text,task})),[{kind:'result',text:'查到的实际结果',task:'explicit-late'}]);assert.deepEqual(f.errors,[]);
 });
 
+
+test('Qwen duplex promotes once in place and hands off without making a terminal receipt',async t=>{
+  const openGate=Promise.withResolvers<void>(),f=fixture(t,undefined,true,undefined,true,true,openGate.promise);
+  t.after(()=>openGate.resolve());
+  const opening=f.call.open('qwen-duplex');
+  while(!f.connections.length)await new Promise(setImmediate);
+  for(let frame=0;frame<64;frame++){f.call.pushPcm(new Int16Array(512).fill(1000));await new Promise(setImmediate);}
+  assert.equal(f.call.active(),undefined);assert.equal(f.events.some(e=>e.voice_call_stage==='call_identity'&&e.verdict==='owner'),true);
+  assert.equal(f.scopes.length,0);
+  openGate.resolve();await opening;await new Promise(setImmediate);
+  assert.deepEqual(f.connections,[false]);assert.equal(f.scopes.length,1);assert.match(f.scopes[0]!,/【你和主脑】/);
+  assert.doesNotMatch(f.scopes[0]!,/不得发起任何委派|收到主脑交接的播报正文时，只读正文/);
+  f.front.onEvent({type:'response.created',response:{id:'handoff'}});
+  f.front.onInputTranscript!({text:'比较这两个方案',start_ms:500,end_ms:1000});
+  const receipt=f.front.onTool!('handoff_to_brain',note) as {accepted:boolean;status:string;terminal?:boolean};
+  assert.equal(receipt.accepted,true);assert.equal(receipt.status,'working');assert.equal(receipt.terminal,undefined);
+  await new Promise(setImmediate);assert.equal(f.dispatches.length,1);assert.equal(f.dispatches[0]!.user,'比较这两个方案');
+  assert.equal(await f.call.respond('已经查到两项',{call_id:'qwen-duplex',identity:'owner',progress:true,message_id:'progress'}),true);
+  assert.equal(f.notes.at(-1)!.kind,'progress');
+  audio(f.front,'handoff','我来核对一下。');await tick(t);assert.equal(f.played.length,1,'the acknowledgement remains audible during brain work');
+  await f.call.setAvatar('qwen-duplex',true);
+  await f.call.setConversationMode('qwen-duplex','thinking');
+  assert.equal(f.scopes.length,3);
+  for(const scope of f.scopes.slice(1)){
+    assert.match(scope,/【你和主脑】/);
+    assert.doesNotMatch(scope,/需要主脑时先调用 handoff_to_brain|<main_agent> 消息里只有 say|收到主脑交接的播报正文时，只读正文/);
+  }
+  assert.deepEqual(f.errors,[]);
+});
 
 test('waiting for a handoff adds no speech while a new utterance is being identified',async t=>{
   const f=fixture(t,front=>{front.onTool!('handoff_to_brain',note);audio(front,'wait-ack','等一下。');return {completed:true};},true);
@@ -296,6 +329,8 @@ test('waiting for a handoff adds no speech while a new utterance is being identi
 test('handoff waits silently until an actual delegated result is delivered',async t=>{
   const f=fixture(t,front=>{front.onTool!('handoff_to_brain',note);audio(front,'ack','等一下。');return {completed:true};});
   await f.call.open('status');await f.call.request('比较方案',{call_id:'status',identity:'owner'});await tick(t);
+  assert.equal(await f.call.respond('正在核对两种方案',{call_id:'status',identity:'owner',turn:0,progress:true}),false);
+  assert.deepEqual(f.contexts,['比较方案'],'manual fronts receive no progress in context');
   t.mock.timers.tick(1999);assert.equal(f.deliveries.length,0);
   t.mock.timers.tick(1);await new Promise(r=>setImmediate(r));
   assert.equal(f.deliveries.length,0);

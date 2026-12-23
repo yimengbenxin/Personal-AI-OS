@@ -2,7 +2,7 @@ import {readFileSync} from 'node:fs';
 import {readPackage} from './registry.ts';
 import type {EnabledPackageAuthority,PackageVersion,PackageContext} from './interfaces.ts';
 import type {StoragePort} from '../../memory/storage-entry.ts';
-import type {HermesClient} from '../../hermes-client.ts';
+import type {CapabilityHostPort} from '../../harness-port.ts';
 import type {CapabilityGateway} from '../gateway.ts';
 import {mcpIdentity,type PackageTool} from '../packages.ts';
 import {canonical,check,digest} from '../../contracts.ts';
@@ -12,9 +12,9 @@ import {BundledPackages} from './bundled.ts';
 export class EnabledPackages implements EnabledPackageAuthority {
   private tail:Promise<unknown>=Promise.resolve();
   private readonly uncertain=new Set<string>();
-  private storage:StoragePort;private gateway:CapabilityGateway;private native:HermesClient;
+  private storage:StoragePort;private gateway:CapabilityGateway;private native:CapabilityHostPort;
   private bundled:BundledPackages;
-  constructor(storage:StoragePort,gateway:CapabilityGateway,native:HermesClient,bundled=new BundledPackages(gateway,native)){
+  constructor(storage:StoragePort,gateway:CapabilityGateway,native:CapabilityHostPort,bundled=new BundledPackages(gateway,native)){
     this.storage=storage;this.gateway=gateway;this.native=native;
     this.bundled=bundled;
   }

@@ -18,7 +18,7 @@ def schemas():
     source = INTEGRATION.parents[2] / '01-product-half-finished/backend/services/personal-aios-integration/src/tool-contracts.ts'
     script = ('const {enabledToolSchemas}=await import(process.argv[1]);'
               'process.stdout.write(JSON.stringify(enabledToolSchemas({memory:true,actions:true,ambient:true,'
-              'visual:true,voiceprint:true,health:true,contacts:true,places:true,movement:true,desktop_queue:true})));')
+              'visual:true,voiceprint:true,health:true,contacts:true,reminders:true,scheduled_tasks:true,places:true,movement:true,desktop_queue:true,sky_harness:true})));')
     result = subprocess.run(['node', '--input-type=module', '-e', script, source.as_uri()],
                             capture_output=True, text=True, check=True, timeout=15)
     return json.loads(result.stdout)
@@ -37,7 +37,7 @@ def execution(request, home, monkeypatch, schemas, gate):
     gateway_path = home / 'gateway.json'
     product = json.loads(gateway_path.read_text())
     for key in ('enabled', 'gateway'):
-        for name in ('desktop', 'owner-mac'):
+        for name in ('desktop', 'owner-mac', 'ts-schedule', 'ts-sky-harness'):
             if name not in product['capability_packages'][key]:
                 product['capability_packages'][key].append(name)
     gateway_path.write_text(json.dumps(product))
@@ -69,7 +69,12 @@ def execution(request, home, monkeypatch, schemas, gate):
             disabled_toolsets=disabled, tools=[{'type': 'function', 'function': {'name': name}}
                                                          for name in names],
             _memory_manager=SimpleNamespace(get_all_tool_schemas=lambda: schemas))
-        child.valid_tool_names = {tool['function']['name'] for tool in child.tools}
+        platform_ts_tools = (
+            {name.removeprefix('mcp__platform_ts__') for name in config['personal_aios']['capability_tools']
+             if name.startswith('mcp__platform_ts__')}
+            if 'platform_ts' in config['mcp_servers'] and 'platform_ts' in enabled and 'platform_ts' not in disabled
+            else set())
+        child.valid_tool_names = {tool['function']['name'] for tool in child.tools} | platform_ts_tools
         native_names = {name for toolset in TOOLSETS for name in resolve_toolset(toolset)}
         yield SimpleNamespace(config=config, enabled=enabled, disabled=disabled, child=child,
             native_names=native_names | {schema['name'] for schema in schemas}, registry=registry, parent=parent,
@@ -103,6 +108,7 @@ def test_every_execution_skill_has_its_required_tools(execution):
         str(INTEGRATION.parents[2] / 'capability/packages/owner-mac/'))
     assert 'mcp__owner_mac__computer_use' in execution.config['personal_aios']['capability_tools']
     assert 'computer_use' not in execution.child.valid_tool_names
+    assert 'paios_sky_harness' in execution.child.valid_tool_names
     assert not missing
     assert 'memory' not in execution.child.valid_tool_names
     assert 'paios_effect_check' in execution.child.valid_tool_names
@@ -119,14 +125,15 @@ def test_wechat_execution_child_uses_the_send_capability(execution, gate, native
     assert 'paios_effect_check' in narrowed and 'memory' not in narrowed
     assert 'paios_effect_check' in execution.child.valid_tool_names
     handler = execution.registry.get_entry('paios_effect_check', scope=execution.scope).handler
-    effect = {'kind': 'send', 'recipient': 'wechat:fixture_account', 'task_type': 'wechat_send_file',
-              'requested': True, 'summary': 'fixture.xlsx'}
-    first = json.loads(native_runtime.execute('paios_effect_check', {'effect': effect}, handler,
+    first = json.loads(native_runtime.execute('paios_effect_check',
+        {'recipient': 'wechat:fixture_account', 'task_type': 'message.file'}, handler,
         session_id='child-one', tool_call_id='send-file-one'))
-    assert first == {'allowed': False, 'reason': '请直接调用发送能力包，首次发送时平台会确认。'}
+    assert first == {'revoked': True, 'recipient': 'wechat:fixture_account', 'task_type': 'message.file'}
     assert gate.calls[-1]['context'] == {'run_id': 'run-one', 'session_id': 'child-one',
                                         'tool_call_id': 'send-file-one'}
-    assert gate.calls[-1]['effect'] == effect
+    assert gate.calls[-1]['action'] == 'revoke'
+    assert gate.calls[-1]['effect'] == {'kind': 'send', 'recipient': 'wechat:fixture_account',
+                                        'task_type': 'message.file', 'requested': True}
     assert not gate.prompts and not gate.records
 
 
@@ -150,8 +157,8 @@ def test_wechat_child_cannot_obtain_consent_after_refusal(execution, gate, monke
     else:
         gate.owner = False
     handler = execution.registry.get_entry('paios_effect_check', scope=execution.scope).handler
-    result = json.loads(native_runtime.execute('paios_effect_check', {'effect': {
-        'kind': 'send', 'recipient': 'wechat:fixture_account', 'task_type': 'wechat_send_file', 'requested': True}},
+    result = json.loads(native_runtime.execute('paios_effect_check',
+        {'recipient': 'wechat:fixture_account', 'task_type': 'message.file'},
         handler, session_id='child-one', tool_call_id='send-file'))
     assert result['allowed'] is False
     assert not gate.records

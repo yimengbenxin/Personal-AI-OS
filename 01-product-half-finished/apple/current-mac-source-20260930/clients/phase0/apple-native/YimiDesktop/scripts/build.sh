@@ -2,6 +2,7 @@
 set -eu
 DESK_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 REPO_ROOT=$(git -C "$DESK_ROOT" rev-parse --show-toplevel)
+BUILD_COMMIT=$(git -C "$DESK_ROOT" rev-parse --verify HEAD 2>/dev/null || true)
 # A caller holding a shared slot sets this variable to avoid nested acquisition.
 HEAVY_WRAPPER=${PAIOS_HEAVY_WRAPPER:-}
 if [ "${PAIOS_HEAVY_SLOT_HELD:-0}" != 1 ] && [ -x "$HEAVY_WRAPPER" ]; then
@@ -17,7 +18,7 @@ xcodebuild -project "$DESK_ROOT/YimiDesktop.xcodeproj" -scheme YimiDesktop \
     -configuration Release -destination 'platform=macOS,arch=arm64' -jobs 3 \
     -derivedDataPath "$SCRATCH/DerivedData" \
     -clonedSourcePackagesDirPath "$SCRATCH/SourcePackages" \
-    ARCHS=arm64 ONLY_ACTIVE_ARCH=YES "$@" build
+    ARCHS=arm64 ONLY_ACTIVE_ARCH=YES PAIOS_BUILD_COMMIT="$BUILD_COMMIT" "$@" build
 APP="$DESK_ROOT/build/YimiDesktop.app"
 # Replace the previous product so removed resources never survive an update.
 rm -rf "$APP"

@@ -1,3 +1,4 @@
+import {scope, TEST_HANG_TIMEOUT_MS} from './support/harness.ts';
 import {waitForCondition} from './native-run-stream-fixture.ts';
 // Class consent end to end: thin plugin → authenticated gateway route → admission binding → class gate →
 // the one consent authority, for an owner request, a self-started action and a real native cron job.
@@ -29,7 +30,7 @@ function python(script:string,request:object,folder:string,name:string):Promise<
 
 // One platform per test: runtime, authenticated internal server, admission and the plugin's config.
 async function platform(t:import('node:test').TestContext){
-  const folder=await fs.mkdtemp(join(tmpdir(),'capability-consent-'));t.after(()=>fs.rm(folder,{recursive:true,force:true}));
+  const folder=await fs.mkdtemp(join(tmpdir(),'capability-consent-'));scope(t).defer(()=>fs.rm(folder,{recursive:true,force:true}));
   const storage=new PosixStorage(join(folder,'storage')),runs=new Map<string,NativeRun>();
   const native:NativeClient={create:async body=>{const run:NativeRun={run_id:`run:${runs.size+1}`,session_id:body.session_id,
     conversation_session_id:body.session_id,status:'running'};runs.set(run.run_id,run);return run;},
@@ -45,7 +46,7 @@ async function platform(t:import('node:test').TestContext){
   await runtime.attachCapabilityConsent({result:async()=>undefined,execute:async()=>{throw Error('unexpected execution');},receipt:async()=>{},followUp:async()=>{},
     spend:async()=>({action:'block',message:'PAYMENT_REQUIRED'}),selfChange:async()=>({action:'block',message:'RELEASE_REQUIRED'}),error:()=>{}},false);
   const server=createPersonalAIOSServer(runtime,{internal_token:internal,max_request_bytes:1048576,request_timeout_ms:10000});
-  t.after(async()=>{await server.closeAndDrain();await runtime.close();});
+  scope(t).defer(async()=>{await server.closeAndDrain();await runtime.close();});
   await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
   const address=server.address();assert.ok(address&&typeof address!=='string');
   const key=join(folder,'internal.key');await fs.writeFile(key,internal,{mode:0o600});
@@ -74,7 +75,7 @@ async function platform(t:import('node:test').TestContext){
 }
 
 test('ordinary physical actions need no additional confirmation',
-  {timeout:240000,skip:process.env.PAIOS_HERMES_PYTHON?false:'PAIOS_HERMES_PYTHON required'},async t=>{
+  {timeout:2 * TEST_HANG_TIMEOUT_MS,skip:process.env.PAIOS_HERMES_PYTHON?false:'PAIOS_HERMES_PYTHON required'},async t=>{
   const {runtime,admission,decide,ownerAsks,cron,phone}=await platform(t);
   const {event:owner,run:ownerRun}=await ownerAsks('现在打开客厅灯，以后每天早上八点也这样。','owner-session');
   const light={device:'客厅灯',service:'light',property:'on',value:true};

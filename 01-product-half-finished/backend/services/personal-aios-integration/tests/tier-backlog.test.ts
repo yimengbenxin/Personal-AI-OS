@@ -1,3 +1,4 @@
+import {TEST_HANG_TIMEOUT_MS} from './support/harness.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {promises as fs} from 'node:fs';
@@ -74,7 +75,7 @@ test('cold-only history does not delay eviction of a current overdue hot record'
   assert.equal(await f.storage.cold!.contains('objects',last.key),true);
 });
 
-test('bounded tier pages persist progress across ticks without reuploading verified records',{timeout:60000},async t=>{
+test('bounded tier pages persist progress across ticks without reuploading verified records',{timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
   const root=await fs.mkdtemp(join(tmpdir(),'tier-legacy-records-')),dav=await webdav(t,root);
   const storage=new PosixStorage(join(root,'hot'),{cold:dav.config,layout:'files'}),archive=new RawArchive(storage,1024*1024);
   archive.setSessionFolding(false);archive.setAlert(async()=>{});t.mock.method(console,'info',()=>{});

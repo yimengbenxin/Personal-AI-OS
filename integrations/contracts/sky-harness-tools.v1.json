@@ -1,0 +1,309 @@
+{
+  "version": 1,
+  "schema": "paios.sky-harness-tools.v1",
+  "tools": [
+    {
+      "name": "sky_harness_start",
+      "description": "Sky Harness start",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "schema": {
+            "const": "paios.sky_harness.launch.v1"
+          },
+          "goal": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S",
+            "maxLength": 2000
+          },
+          "context_summary": {
+            "type": "string",
+            "maxLength": 4000
+          },
+          "target_app": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "device_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$"
+          },
+          "harness_session_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "principal_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "conversation_session_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "run_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "livekit_context": {
+            "anyOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "call_id": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "device_id": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "continuity": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "owner_verified": {
+                    "const": true
+                  },
+                  "voice": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "recent_turns": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                },
+                "required": [
+                  "call_id",
+                  "device_id",
+                  "owner_verified",
+                  "recent_turns"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "model_grant": {
+            "type": "object",
+            "properties": {
+              "provider": {
+                "const": "dashscope"
+              },
+              "model": {
+                "type": "string",
+                "minLength": 1
+              },
+              "voice": {
+                "type": "string",
+                "minLength": 1
+              },
+              "dialect": {
+                "type": "string",
+                "minLength": 1
+              },
+              "realtime_url": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^wss://"
+              },
+              "ephemeral_token": {
+                "type": "string",
+                "minLength": 1
+              },
+              "expires_at": {
+                "type": "string",
+                "format": "date-time"
+              }
+            },
+            "required": [
+              "provider",
+              "model",
+              "voice",
+              "dialect",
+              "realtime_url",
+              "ephemeral_token",
+              "expires_at"
+            ],
+            "additionalProperties": false
+          },
+          "l5_sync": {
+            "type": "object",
+            "properties": {
+              "event_endpoint": {
+                "const": "/v1/sky-harness/events"
+              },
+              "media_chunk_endpoint": {
+                "const": "/v1/media/chunks"
+              },
+              "harness_session_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "conversation_session_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "call_id": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "event_endpoint",
+              "media_chunk_endpoint",
+              "harness_session_id",
+              "conversation_session_id"
+            ],
+            "additionalProperties": false
+          },
+          "authorized_send_recipients": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "type": "object",
+              "properties": {
+                "channel": {
+                  "const": "wechat"
+                },
+                "recipient": {
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "\\S",
+                  "maxLength": 200
+                }
+              },
+              "required": [
+                "channel",
+                "recipient"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "schema",
+          "goal",
+          "context_summary",
+          "device_id",
+          "principal_id",
+          "harness_session_id",
+          "conversation_session_id",
+          "run_id",
+          "livekit_context",
+          "model_grant",
+          "l5_sync"
+        ],
+        "additionalProperties": false
+      },
+      "x-paios": {
+        "class": "write",
+        "timeout_ms": 30000
+      }
+    },
+    {
+      "name": "sky_harness_steer",
+      "description": "Sky Harness steer",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "harness_session_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$"
+          },
+          "instruction": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S",
+            "maxLength": 2000
+          },
+          "authorized_send_recipient": {
+            "type": "object",
+            "properties": {
+              "channel": {
+                "const": "wechat"
+              },
+              "recipient": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S",
+                "maxLength": 200
+              }
+            },
+            "required": [
+              "channel",
+              "recipient"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "harness_session_id",
+          "instruction"
+        ],
+        "additionalProperties": false
+      },
+      "x-paios": {
+        "class": "write",
+        "timeout_ms": 30000
+      }
+    },
+    {
+      "name": "sky_harness_status",
+      "description": "Sky Harness status",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "harness_session_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "x-paios": {
+        "class": "read",
+        "timeout_ms": 30000
+      }
+    },
+    {
+      "name": "sky_harness_stop",
+      "description": "Sky Harness stop",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "harness_session_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$"
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "summary": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        },
+        "required": [
+          "harness_session_id"
+        ],
+        "additionalProperties": false
+      },
+      "x-paios": {
+        "class": "write",
+        "timeout_ms": 30000
+      }
+    }
+  ]
+}

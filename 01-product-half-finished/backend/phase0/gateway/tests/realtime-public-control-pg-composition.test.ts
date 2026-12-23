@@ -31,6 +31,7 @@ import type {
 import type { T04ProductionOwner } from '../src/realtime-public-control-t04-owner.ts';
 import type { RealtimeDeviceCredentialPort } from '../src/realtime-public-control-runtime.ts';
 import {
+  createProductionBootstrapConnectedOwner,
   createT11bT02ExternalEffectCoordinatorPort,
   createRealtimePublicControlPgComposition,
   type RealtimePublicControlPgInternalOwnedOptions,
@@ -1006,4 +1007,33 @@ test('readiness failure still closes partial composition resources once', async 
   await composition.close();
   await composition.close();
   assert.equal(executorCloseCalls, 1);
+});
+
+test('production bootstrap-connected owner never replays t04Owner on credential refresh', async () => {
+  const t04 = t04OwnerFixture();
+  const calls: string[] = [];
+  const owner = createProductionBootstrapConnectedOwner(t04.owner, {
+    onBootstrapConnected: async () => { calls.push('assistant.bootstrap'); },
+    onCredentialRefreshed: async (input) => { calls.push(`assistant.refresh:${input.transportReconnected}`); },
+  });
+  const baseInput = { request: {}, bearer: { principal: 'u', deviceId: 'd' }, governance: {}, authority: {}, currentBinding: {}, enabledMedia: { data: true, audio: true, video: false } } as never;
+  await owner.onBootstrapConnected!(baseInput);
+  assert.equal(t04.counts().hook, 1);
+  assert.deepEqual(calls, ['assistant.bootstrap']);
+
+  await owner.onCredentialRefreshed!({ ...(baseInput as object), transportReconnected: false } as never);
+  await owner.onCredentialRefreshed!({ ...(baseInput as object), transportReconnected: true } as never);
+  assert.equal(t04.counts().hook, 1, 't04Owner.onBootstrapConnected must never be replayed by credential refresh');
+  assert.deepEqual(calls, ['assistant.bootstrap', 'assistant.refresh:false', 'assistant.refresh:true']);
+
+  // Fallback when assistant omits onCredentialRefreshed: only transportReconnected triggers assistant.onBootstrapConnected, still never t04Owner.
+  calls.length = 0;
+  const legacyOwner = createProductionBootstrapConnectedOwner(t04.owner, {
+    onBootstrapConnected: async () => { calls.push('legacy.bootstrap'); },
+  });
+  await legacyOwner.onCredentialRefreshed!({ ...(baseInput as object), transportReconnected: false } as never);
+  assert.deepEqual(calls, []);
+  await legacyOwner.onCredentialRefreshed!({ ...(baseInput as object), transportReconnected: true } as never);
+  assert.deepEqual(calls, ['legacy.bootstrap']);
+  assert.equal(t04.counts().hook, 1);
 });

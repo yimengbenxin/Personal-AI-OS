@@ -31,7 +31,7 @@ metadata:
 
 - 环境故障：离线、未启动、网络、定位、资源不足或登录失效。先 `skill_view(name="personal_aios:cloud-phone")`，按当前 provider 的实际能力处理。`mac-resident` 只在主人 Mac 上检查并使用已连接的常驻安卓，不调用云手机生命周期工具；`agentbay` 才按该技能启动、恢复、保存或关闭云会话。不得擅自切换 provider、重建会话或扩大原授权；缺权限、设备未连接或需主人登录时如实说明。
 - App 操作经验：页面路径、隐藏标签、WebView、tier 的能力限制。先读该任务的真实技能，依据验证结果用 `skill_manage` 修改。普通本地技能可直接保存；镜像产品技能通过 personal_aios: 限定名读取；用同一限定名调用 skill_manage，由产品插件保存源码发布候选。返回 applied=false、release_candidate 或 patch 只证明候选已保存，线上未改；普通裸名本地技能与限定名镜像技能独立，不能把本地副本冒充镜像更新。只写可复用方法和验证范围，不写主人资料、授权、设备编号或链接。
-- 产品缺陷：执行器模型等待无界、失败归因缺失、工具合同或系统功能错误。复用 `skills_hub` repair 的现成 self-release 流水线，需要时参考 `personal_aios:engineering-handbook`。普通自检 child 不能直接调用 repair。已确认主人原任务的系统自检有主人持续修复指令授权；原生委派保留真实失败卡和 evidence_ref，现有 schedule-context 派生 build_input_ref 与 system_selfcheck 来源。此时用 `paios_schedule(action="create", build=true)` 创建一次性构建任务，不再次要求主人授权修自己；不传 skills、script、reminder_text，不伪造 owner、build_input_ref、build_origin 或主人原话，不把私有 transcript 和日志塞给工坊。访客、身份未确认或无原生系统自检来源时，不能借工具参数取得这项权限。构建 profile 再调用 `skills_hub(action="repair", value=去资料的问题和必要现象)`，产品技能改进附真实候选 patch。request_id 只证明受理，后续按 `skills_hub(action="release_status", value=真实request_id)` 核对测试、预发和上线。工坊输入明确记为 system self-check of 原失败卡，并携带真实 evidence_ref，不冒充主人原话。来源合同缺失或被拒绝时，报告未提交和确切缺口，不反复调用或声称修好。
+- 产品缺陷：执行器模型等待无界、失败归因缺失、工具合同或系统功能错误。复用 `skills_hub` repair 的现成 self-release 流水线，需要时参考 `personal_aios:engineering-handbook`。普通自检 child 不能直接调用 repair。已确认主人原任务的系统自检有主人持续修复指令授权；原生委派保留真实失败卡和 evidence_ref，现有 schedule-context 派生 build_input_ref 与 system_selfcheck 来源。此时用 `paios_scheduled_task(action="create", build=true)` 创建一次性构建任务，不再次要求主人授权修自己；不传 skills、script、reminder_text，不伪造 owner、build_input_ref、build_origin 或主人原话，不把私有 transcript 和日志塞给工坊。访客、身份未确认或无原生系统自检来源时，不能借工具参数取得这项权限。构建 profile 再调用 `skills_hub(action="repair", value=去资料的问题和必要现象)`，产品技能改进附真实候选 patch。request_id 只证明受理，后续按 `skills_hub(action="release_status", value=真实request_id)` 核对测试、预发和上线。工坊输入明确记为 system self-check of 原失败卡，并携带真实 evidence_ref，不冒充主人原话。来源合同缺失或被拒绝时，报告未提交和确切缺口，不反复调用或声称修好。
 - 外部服务故障：有证据表明 App、模型服务或其他供应方正在故障时，报告受影响服务、观测时间和证据，说明尚未恢复。不要切换模型、provider 或 endpoint。等服务恢复后再按原任务授权重试；需要定时复查时复用现有 cron 授权，未获准则报告等待条件，不循环调用。
 
 每一次手机交互，包括 tap、swipe、type、force-stop、clear，必须经 `phone_task` 或 personal_aios:cloud-phone 文档明确允许的生命周期工具，由执行侧持有 device lease 并通过 CheckoutStop。不能用原始 adb input、am force-stop、pm clear 等绕过租约和付款门。只读诊断连接不授权交互。
@@ -40,7 +40,7 @@ metadata:
 
 遵守主人明确的取消或不复跑要求。原动作结果确实未知时，使用现有工具只读查询一次原订单、行程或消息；不重复产生效果。修正后需要查询的纯只读任务可按原请求执行。
 phone_task 返回 started 后，此自检还没完成。保留返回的 job_id，在后台子代理内按原执行期限和工具预算读取 phone_status，直到同一 job_id 有持久终态；不要快速空轮询，不用另派 phone_task 代替状态查询。结果或预算仍不允许确认时，明确报告复跑尚未确认。原生注入 self_check_of 保留归属；不要去掉标记来重新触发自检。主线程收到这次复跑的 errand_result 时由原自检统一汇报。
-遇到需要主人提供的验证码、关键选择、首次发送确认、付款确认，或任务已取消或不再需要时，停在确切节点。retryable=true 不是重做授权。付款每次通过付款权威；首次向某人发送由 effectConsent 判定，不代确认、不另存确认。
+遇到需要主人提供的验证码、关键选择、首次发送确认、付款确认，或任务已取消或不再需要时，停在确切节点。retryable=true 不是重做授权。付款每次通过付款权威；首次向某人发送由平台发送同意权威判定，不代确认、不另存确认。
 
 自检本身失败、预算耗尽或复跑仍失败，就停止本次自检；向 owner 报告已知事实、证据缺口和下一步，不递归开启自检。自检子代理没有任务板工具，不尝试任何任务板写入或评论；将调查发现、evidence_ref 和下一步写入自检结果，交由主代理决定是否用自己的任务板工具登记开发待办。只有拿到真实 kanban receipt 才说已记录；本地笔记和 repair 候选不能冒充任务板收据。
 

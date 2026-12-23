@@ -1,6 +1,6 @@
 {
   "name": "@paios/personal-aios-integration",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "private": true,
   "type": "module",
   "engines": {
@@ -12,9 +12,11 @@
     "typecheck": "tsc --project tsconfig.json --noEmit"
   },
   "dependencies": {
+    "@agentclientprotocol/sdk": "2.15.0",
     "@modelcontextprotocol/sdk": "1.25.3",
     "ajv": "8.20.0",
     "ajv-formats": "3.0.1",
+    "croner": "11.1.0",
     "https-proxy-agent": "7.0.6",
     "onnxruntime-node": "1.24.3",
     "openai": "7.45.1",

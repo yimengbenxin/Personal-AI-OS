@@ -1,11 +1,6 @@
 import type {AdmissionEntry} from '../../admission.ts';
 import type {ConsentCall} from './decision.ts';
 import type {SendIdentity} from '../send-identity.ts';
-import {canonical} from '../../contracts.ts';
-
-/** The card covers the complete business arguments, not model claims or injected call identity. */
-export const physicalPreview=(args:Record<string,unknown>,injected:readonly string[])=>canonical(Object.fromEntries(
-  Object.entries(args).filter(([key])=>key!=='owner_requested'&&key!=='idempotency_key'&&!injected.includes(key))));
 
 /** Produced by the gateway after catalog resolution and trusted argument injection. */
 export interface FrozenCall {

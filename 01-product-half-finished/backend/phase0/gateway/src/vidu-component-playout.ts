@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: core
+ * responsibility: Stream call audio and actions to a Vidu live component.
+ * invariants: Opening requires a live ID and closing aborts pending work.
+ * forbidden: Do not reuse a superseded output or count queued samples as played.
+ * entry_usage: Use createViduComponentPlayout(options), await open(), then push audio and close the output.
+ */
 import {emitRuntimeEvent} from '../../../services/personal-aios-integration/src/self-events.ts';
 import {randomUUID} from 'node:crypto';
 import {createRequire} from 'node:module';

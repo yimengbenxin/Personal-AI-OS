@@ -8,7 +8,7 @@ import {PersonalAIOSRuntime, RunAdmission, sourceClient, nativeSubmission, type 
 import {PosixStorage} from '../src/storage.ts';
 import {RawArchive} from '../src/archive.ts';
 import {OutputAuthority} from '../src/output.ts';
-import {EVENT_SCHEMA, sha256} from '../src/contracts.ts';
+import {digest, EVENT_SCHEMA, sha256} from '../src/contracts.ts';
 import {packageCatalog} from '../src/capability/packages.ts';
 import {createTSMcpHost, type TSHostTool} from '../src/capability/ts/host.ts';
 import {PersonalityZone} from '../src/personality/zone.ts';
@@ -97,6 +97,24 @@ test('the real gateway rejects invalid text before any tool executes, without wr
     assert.deepEqual(receipt.effects, []);
   }
   assert.equal((await new PersonalityZone(f.storage).read('owner')).current, 0);
+});
+
+test('personality dispatch replays a stored native call key and preserves the legacy argument error', async t => {
+  const f = await fixture(t);
+  const args = {action: 'apply', expected_version: 0, content: '语气：平静克制'};
+  const decision = await f.capabilityCall('decide', f.wire(args, 'replay')) as {action: 'modify'; args: Record<string, unknown>};
+  assert.equal(decision.action, 'modify');
+  const context = decision.args._context as Parameters<typeof f.runtime.tool>[1]['context'];
+  const zone = new PersonalityZone(f.storage);
+  await zone.call('owner', args, digest(context));
+
+  const replay = await f.runtime.tool('paios_personality_zone', {context, args}) as Awaited<ReturnType<typeof zone.call>>;
+  assert.equal(replay.status, 'committed');
+  assert.equal(replay.current, 1);
+  assert.equal(replay.content, args.content);
+  await assert.rejects(f.runtime.tool('paios_personality_zone', {
+    context: {...context, tool_call_id: 'invalid-arguments'}, args: {action: 'invalid'}
+  }), {code: 'PERSONALITY_ARGUMENT_INVALID', status: 400});
 });
 
 for (const role of ['guest', 'owner_uncertain']) test(`${role} cannot read or change owner personality through either entry`, async t => {

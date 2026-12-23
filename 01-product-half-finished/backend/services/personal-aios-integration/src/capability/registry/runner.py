@@ -1,4 +1,5 @@
 """Trusted contract driver; package tests never supply their own monitoring evidence."""
+import argparse
 import json
 import os
 from pathlib import Path
@@ -16,20 +17,33 @@ if not SDK.is_dir():
     SDK = HERE.parents[6] / 'capability'
 
 
-def run(package, command, requests, fixtures=None, dependencies=None, secret_canaries=None):
+def validate_drop(drop_uid, drop_gid):
+    if drop_uid is None and drop_gid is None and os.geteuid() != 0:
+        return
+    if not all(type(value) is int and value > 0 for value in (drop_uid, drop_gid)):
+        raise ValueError('privileged_sandbox_drop_uid_required')
+
+
+def run(package, command, requests, fixtures=None, dependencies=None, secret_canaries=None, *,
+        drop_uid=None, drop_gid=None):
+    validate_drop(drop_uid, drop_gid)
+    privileged = os.geteuid() == 0
     for name in fixtures or {}:
         if Path(name).is_absolute() or any(part in ('..', '.') for part in name.split('/')):
             raise ValueError('fixture_path_invalid: files keys must be relative to /work (sample-a.pdf); tool args may use /work/sample-a.pdf')
     with tempfile.TemporaryDirectory(prefix='capability-contract-') as directory:
         scratch = Path(directory)
         (scratch / 'fixtures.json').write_text(json.dumps(fixtures or {}))
-        launch = ['unshare', '--user', '--map-root-user', '--net', '--mount', '--pid', '--fork',
+        launch = ['unshare', *([] if privileged else ['--user', '--map-root-user']),
+                  '--net', '--mount', '--pid', '--fork',
                   '--kill-child', '--mount-proc', sys.executable, '-B', str(HERE / 'isolate.py'), str(package),
                   str(scratch), str(SDK), json.dumps(command)]
         if secret_canaries:
             launch.extend([str(dependencies) if dependencies else '', json.dumps(secret_canaries)])
         elif dependencies:
             launch.append(str(dependencies))
+        if privileged:
+            launch.extend(['--drop-uid', str(drop_uid), '--drop-gid', str(drop_gid)])
         process = subprocess.Popen(launch, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, start_new_session=True)
         selector = selectors.DefaultSelector()
@@ -99,7 +113,23 @@ def request(id, method, params=None):
     return {'jsonrpc': '2.0', 'id': id, 'method': method, **({'params': params} if params is not None else {})}
 
 
-def check(package, dependencies=None, native_validation=True):
+def package_path(package, relative):
+    if not isinstance(relative, str) or Path(relative).is_absolute() or '..' in Path(relative).parts:
+        raise ValueError('package_path_invalid')
+    path = (package / relative).resolve()
+    root = package.resolve()
+    if path == root or not path.is_relative_to(root):
+        raise ValueError('package_path_invalid')
+    return path
+
+
+def server_command(package, entry):
+    args = entry['args']
+    package_path(package, args[0])
+    return [entry['command'], '/package/' + args[0], *args[1:]]
+
+
+def check(package, dependencies=None, native_validation=True, *, drop_uid=None, drop_gid=None):
     if native_validation:
         source = os.environ.get('PAIOS_HERMES_UPSTREAM_SOURCE', '/opt/hermes')
         sys.path.insert(0, source)
@@ -109,7 +139,7 @@ def check(package, dependencies=None, native_validation=True):
             raise ValueError('hermes_plugins_validate_failed:' + json.dumps(validation.to_dict()))
     manifest = json.loads((package / 'plugin.json').read_text())
     cap = manifest['extensions']['ai.yimi.capability']
-    contract = yaml.safe_load((package / cap['tests']['contract']).read_text())
+    contract = yaml.safe_load(package_path(package, cap['tests']['contract']).read_text())
     if contract.get('version') != 1 or not contract.get('cases') or len(contract['cases']) > 32:
         raise ValueError('contract_cases_required')
     server = json.loads((package / 'mcp.json').read_text())['mcpServers'][cap['runtime']['server']]
@@ -117,16 +147,15 @@ def check(package, dependencies=None, native_validation=True):
                                   else 'synthetic_credential_2718281828459045')
                 for index, secret in enumerate(cap['secrets'])}
     evidence = {'success': True, 'cases': [], 'errors': []}
-    for implementation, entry in [('fake', cap['staging']['fake']), ('server', server)]:
-        command = [entry['command'], *entry['args']]
-        # Packages execute from the writable work directory; their code stays read-only.
-        command[1] = '/package/' + command[1]
+    for implementation, command in [('fake', server_command(package, cap['staging']['fake'])),
+                                    ('server', server_command(package, server))]:
         for case in contract['cases']:
             rows = [request(1, 'initialize', {'protocolVersion': '2024-11-05', 'capabilities': {},
                       'clientInfo': {'name': 'registration', 'version': '1'}}),
                     {'jsonrpc': '2.0', 'method': 'notifications/initialized'}, request(2, 'tools/list'),
                     request(3, 'tools/call', {'name': case['tool'], 'arguments': case.get('args', {})})]
-            messages, audit, code = run(package, command, rows, case.get('files'), dependencies, canaries)
+            messages, audit, code = run(package, command, rows, case.get('files'), dependencies, canaries,
+                                        drop_uid=drop_uid, drop_gid=drop_gid)
             by_id = {row.get('id'): row for row in messages if 'id' in row}
             result = by_id.get(3, {}).get('result')
             if not isinstance(result, dict):
@@ -157,22 +186,23 @@ def check(package, dependencies=None, native_validation=True):
                 evidence['errors'].append(implementation + ':assertion:' + ','.join(mismatches) +
                     ':status=' + json.dumps(body.get('status')) + ':unknowns=' + json.dumps(body.get('unknowns')))
     # A separate regression script must pass in the same isolated filesystem/network.
-    _, audit, code = run(package, ['python3', '/package/scripts/test.py'], [], dependencies=dependencies, secret_canaries=canaries)
+    _, audit, code = run(package, ['python3', '/package/scripts/test.py'], [], dependencies=dependencies,
+                         secret_canaries=canaries, drop_uid=drop_uid, drop_gid=drop_gid)
     if code or audit['network']:
         evidence['errors'].append('regression_failed')
     evidence['success'] = not evidence['errors']
     return evidence
 
 
-def invoke(package, call, dependencies=None, raw=False):
+def invoke(package, call, dependencies=None, raw=False, *, drop_uid=None, drop_gid=None):
     manifest = json.loads((package / 'plugin.json').read_text())
     cap = manifest['extensions']['ai.yimi.capability']
     entry = json.loads((package / 'mcp.json').read_text())['mcpServers'][cap['runtime']['server']]
-    messages, audit, code = run(package, [entry['command'], '/package/' + entry['args'][0], *entry['args'][1:]],
+    messages, audit, code = run(package, server_command(package, entry),
         [request(1, 'initialize', {'protocolVersion': '2024-11-05', 'capabilities': {},
                                  'clientInfo': {'name': 'host', 'version': '1'}}),
          {'jsonrpc': '2.0', 'method': 'notifications/initialized'}, request(2, call['method'], call.get('params', {}))],
-        call.get('files'), dependencies)
+        call.get('files'), dependencies, drop_uid=drop_uid, drop_gid=drop_gid)
     if raw:
         return {'messages': messages, 'audit': audit, 'exit': code}
     if code or audit['network']:
@@ -195,17 +225,29 @@ if __name__ == '__main__':
     try:
         if sys.argv[1] in ('--files', '--invoke-files'):
             # Only the trusted workshop bridge invokes this mode, after upstream validation.
+            parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+            parser.add_argument('--drop-uid', type=int)
+            parser.add_argument('--drop-gid', type=int)
+            options, extra = parser.parse_known_args(sys.argv[2:])
+            if extra:
+                raise ValueError('invalid_sandbox_arguments')
+            validate_drop(options.drop_uid, options.drop_gid)
+            if os.geteuid() == 0:
+                os.umask(0o022)
             payload = json.load(sys.stdin)
             files = payload['files'] if sys.argv[1] == '--invoke-files' else payload
             with tempfile.TemporaryDirectory(prefix='capability-upload-') as directory:
+                # Only the readable subtree is bind-mounted. Its parent remains private.
+                package = Path(directory) / 'package'
+                package.mkdir()
                 for name, content in files.items():
                     if Path(name).is_absolute() or any(part in ('..', '.', '') for part in name.split('/')):
                         raise ValueError('package_path_invalid')
-                    path = Path(directory) / name
+                    path = package / name
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text(content)
-                result = (invoke(Path(directory), payload['call'], os.environ.get('PAIOS_CAPABILITY_TEST_DEPS'))
-                          if sys.argv[1] == '--invoke-files' else check(Path(directory), native_validation=False))
+                result = (invoke(package, payload['call'], os.environ.get('PAIOS_CAPABILITY_TEST_DEPS'), **vars(options))
+                          if sys.argv[1] == '--invoke-files' else check(package, native_validation=False, **vars(options)))
                 print(json.dumps(result))
             sys.exit(0)
         package = Path(sys.argv[1]).resolve()
@@ -215,6 +257,6 @@ if __name__ == '__main__':
             print(json.dumps(invoke(package, call, dependencies, raw=True)))
         else:
             print(json.dumps(check(package, dependencies)))
-    except (ValueError, OSError, subprocess.SubprocessError, KeyError, TypeError) as error:
+    except (argparse.ArgumentError, ValueError, OSError, subprocess.SubprocessError, KeyError, TypeError) as error:
         print(json.dumps({'success': False, 'cases': [], 'errors': [str(error)]}))
         sys.exit(1)

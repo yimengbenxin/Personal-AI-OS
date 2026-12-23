@@ -12,6 +12,7 @@ export interface LocalSpeechConfig {
   num_threads:number;timeout_ms:number;
   vad:{model:ModelFile};asr:{model:ModelFile;tokens:ModelFile};speaker:{model:ModelFile};
   tagging?:{model:ModelFile;labels:ModelFile};
+  denoiser?:{model:ModelFile};
   kws?:{encoder:ModelFile;decoder:ModelFile;joiner:ModelFile;tokens:ModelFile;keywords:KeywordSpec[];call_keywords?:KeywordSpec[];score:number;threshold:number};
 }
 /** Detector policy owned by the engine and recorded in every VAD model descriptor. */
@@ -32,8 +33,9 @@ export interface ThreadConfig {
   num_threads:number;max_streams:number;call_only?:boolean;speaker_only?:boolean;vad:{model:string;threshold:number;min_speech_ms:number;min_silence_ms:number;max_speech_ms:number};asr:{model:string;tokens:string;language:'zh'};speaker:{model:string};
   kws?:{encoder:string;decoder:string;joiner:string;tokens:string;keywords:string;score:number;threshold:number};
   tagging?:{model:string;labels:string};
+  denoiser?:{model:string};
 }
-export type SpeechCall={op:'transcribe'|'embed';samples:Float32Array;words_only?:true}|{op:'tag';samples:Float32Array}|{op:'vad_open'|'kws_open'}|{op:'vad_write';stream:number;samples:Float32Array}|
+export type SpeechCall={op:'transcribe';samples:Float32Array;words_only?:true}|{op:'embed';samples:Float32Array;denoise?:true}|{op:'tag';samples:Float32Array}|{op:'vad_open'|'kws_open'}|{op:'vad_write';stream:number;samples:Float32Array}|
   {op:'kws_write';stream:number;samples:Float32Array;final:boolean}|{op:'vad_close'|'kws_close';stream:number};
 export type ThreadRequest=SpeechCall&{id:number};
 export type ThreadReply={id:number;ok:true;value:unknown}|{id:number;ok:false;code:string;status:number};
@@ -62,7 +64,7 @@ export function parseKeywordSpecs(value:unknown,error='SPEECH_CONFIG_INVALID'):K
   });
 }
 export function parseLocalSpeechConfig(value:unknown):LocalSpeechConfig {
-  const c=record(value,['num_threads','timeout_ms','vad','asr','speaker','kws','tagging'],['num_threads','timeout_ms','vad','asr','speaker']);
+  const c=record(value,['num_threads','timeout_ms','vad','asr','speaker','kws','tagging','denoiser'],['num_threads','timeout_ms','vad','asr','speaker']);
   const threads=c.num_threads,timeout=c.timeout_ms;
   check(Number.isSafeInteger(threads)&&Number(threads)>=1&&Number(threads)<=4&&Number.isSafeInteger(timeout)&&Number(timeout)>0&&
     Number(timeout)<=600000,'SPEECH_CONFIG_INVALID');
@@ -70,6 +72,7 @@ export function parseLocalSpeechConfig(value:unknown):LocalSpeechConfig {
   const parsed:LocalSpeechConfig={num_threads:Number(threads),timeout_ms:Number(timeout),vad:{model:file(vad.model)},
     asr:{model:file(asr.model),tokens:file(asr.tokens)},speaker:{model:file(speaker.model)}};
   if(c.tagging!==undefined){const tagging=record(c.tagging,['model','labels']);parsed.tagging={model:file(tagging.model),labels:file(tagging.labels)};}
+  if(c.denoiser!==undefined){const denoiser=record(c.denoiser,['model']);parsed.denoiser={model:file(denoiser.model)};}
   if(c.kws===undefined)return parsed;
   const k=record(c.kws,['encoder','decoder','joiner','tokens','keywords','call_keywords','score','threshold'],['encoder','decoder','joiner','tokens']);
   // Keyword score and threshold default to the calibrated pair; both remain configurable.
@@ -98,6 +101,7 @@ export class LocalSpeechEngine implements SpeechEngine {
   readonly asr_model:{id:string;sha256:string};
   readonly speaker_model:{id:string;sha256:string;dim:number};
   readonly tagging_model:{id:string;sha256:string;labels_sha256:string}|undefined;
+  readonly denoiser_model:{id:string;sha256:string}|undefined;
   readonly vad_model:{id:string;version:string;device:string;native_metadata:{onnx_sha256:string}&Record<string,string|number>};
   /** Runtime and pinned-model identity of transcription output. */
   readonly version:string;
@@ -110,12 +114,13 @@ export class LocalSpeechEngine implements SpeechEngine {
 
   /** `thread` replaces the native module with a controlled one (tests); pins are verified either way. */
   static async open(config:LocalSpeechConfig,options:{thread?:URL}={}):Promise<LocalSpeechEngine> {
-    const k=config.kws,t=config.tagging;
-    for(const model of [config.vad.model,config.asr.model,config.asr.tokens,config.speaker.model,...(k?[k.encoder,k.decoder,k.joiner,k.tokens]:[]),...(t?[t.model,t.labels]:[])])
+    const k=config.kws,t=config.tagging,d=config.denoiser;
+    for(const model of [config.vad.model,config.asr.model,config.asr.tokens,config.speaker.model,...(k?[k.encoder,k.decoder,k.joiner,k.tokens]:[]),...(t?[t.model,t.labels]:[]),...(d?[d.model]:[])])
       await verifyModelFile(model);
     const workerData:ThreadConfig={num_threads:config.num_threads,max_streams:MAX_STREAMS,vad:{model:config.vad.model.path,...VAD_POLICY},
       asr:{model:config.asr.model.path,tokens:config.asr.tokens.path,language:'zh'},speaker:{model:config.speaker.model.path},
       ...(t?{tagging:{model:t.model.path,labels:t.labels.path}}:{}),
+      ...(d?{denoiser:{model:d.model.path}}:{}),
       ...(k?{kws:{encoder:k.encoder.path,decoder:k.decoder.path,joiner:k.joiner.path,tokens:k.tokens.path,score:k.score,
         threshold:k.threshold,keywords:k.keywords.map(w=>`${w.tokens} @${w.label}\n`).join('')}}:{})};
     const thread=options.thread??new URL('./engine-thread.ts',import.meta.url);
@@ -137,6 +142,7 @@ export class LocalSpeechEngine implements SpeechEngine {
     this.asr_model={id:'sense-voice',sha256:config.asr.model.sha256};
     this.speaker_model={id:basename(config.speaker.model.path).replace(/\.onnx$/u,''),sha256:config.speaker.model.sha256,dim:ready.dim};
     this.tagging_model=config.tagging?{id:'zipformer-audioset',sha256:config.tagging.model.sha256,labels_sha256:config.tagging.labels.sha256}:undefined;
+    this.denoiser_model=config.denoiser?{id:basename(config.denoiser.model.path).replace(/\.onnx$/u,''),sha256:config.denoiser.model.sha256}:undefined;
     this.vad_model={id:'silero-vad',version:`sherpa-onnx@${ready.version}`,device:'cpu',
       native_metadata:{onnx_sha256:config.vad.model.sha256,...VAD_POLICY,...(config.tagging?{sound_window_samples:48000,lookback_samples:1024+16*VAD_POLICY.min_speech_ms}:{})}};
     this.version=`sherpa-onnx@${ready.version}+${digest(['care-audio-annotations-v2',VAD_POLICY,workerData.asr.language,config.asr.model.sha256,config.asr.tokens.sha256,
@@ -156,13 +162,15 @@ export class LocalSpeechEngine implements SpeechEngine {
     return this.embedOn(this.speakerWorker,samples,signal);
   }
   /** One speaker session for both lanes; it never waits for ambient ASR. */
-  async embedCall(samples:Float32Array,signal?:AbortSignal):Promise<Float32Array> {
+  async embedCall(samples:Float32Array,signal?:AbortSignal,options?:{denoise?:boolean}):Promise<Float32Array> {
     check(!this.closing,'SPEECH_ENGINE_CLOSED',503);
     check(!signal?.aborted,'SPEECH_CANCELLED',409);
-    return this.embedOn(this.speakerWorker,samples,signal);
+    const denoise=options?.denoise===true;
+    if(denoise)check(this.denoiser_model,'SPEECH_DENOISER_NOT_CONFIGURED',503);
+    return this.embedOn(this.speakerWorker,samples,signal,denoise);
   }
-  private async embedOn(worker:SpeechWorker,samples:Float32Array,signal?:AbortSignal):Promise<Float32Array> {
-    const vector=await worker.call<Float32Array>({op:'embed',samples},signal);
+  private async embedOn(worker:SpeechWorker,samples:Float32Array,signal?:AbortSignal,denoise=false):Promise<Float32Array> {
+    const vector=await worker.call<Float32Array>({op:'embed',samples,...(denoise?{denoise:true as const}:{})},signal);
     check(vector instanceof Float32Array&&vector.length===this.speaker_model.dim,'SPEECH_EMBEDDING_INVALID',502);
     return vector;
   }

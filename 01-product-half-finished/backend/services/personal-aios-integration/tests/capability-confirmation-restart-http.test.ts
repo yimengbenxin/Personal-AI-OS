@@ -1,3 +1,4 @@
+import {scope, TEST_HANG_TIMEOUT_MS} from './support/harness.ts';
 import {waitForCondition} from './native-run-stream-fixture.ts';
 import {succeeded} from '../../../../../capability/sdk/ts/receipt.ts';
 import test from 'node:test';
@@ -33,11 +34,11 @@ async function seed(f:any,verdict:'approve'|'deny'){
   payload_sha256:'0'.repeat(64),arrival_seq:1,state:'completed',idempotency_key:'run-key',created_at_ms:Date.now(),deadline_ms:Date.now()+60000,policy_version:'fixture'}};
  const frozen={tool_name:'mcp__messaging__send_message',task_id:'native-child',package:'messaging',invocation:'interactive',
   args:{action:'send',target:'fixture@example.invalid',message:'Synthetic never transmitted'},idempotency_key:'frozen-key',admission,check_with:'message_status',
-  consent:{context,effect:'send',target:'email:fixture@example.invalid',task_type:'send_message:email:send',owner_requested:true,scope_allowed:true,consent_required:true}};
+  consent:{context,effect:'send',target:'email:fixture@example.invalid',task_type:'send_message:email:send',scope_allowed:true,consent_required:true}};
  const cards=new VoiceConfirmations(f.storage,{ttl_ms:60000});
  let delivered=0,granted=false;
- const service=new CapabilityConfirmations(f.storage,cards,{executionSlot:call=>JSON.stringify([call.admission.d.principal_id,'fixture-profile',call.consent.context.run_id,call.consent.context.child_id??null,call.consent.context.tool_call_id]),executionInput:call=>JSON.stringify(call.preparation?.input??call.args),result:async()=>undefined,execute:async()=>succeeded(),physicalPreview:()=>null,
-  gates:(_call:any,approved:boolean)=>({ownerOrigin:async()=>undefined,effectConsent:async()=>{granted ||= approved;
+ const service=new CapabilityConfirmations(f.storage,cards,{executionSlot:call=>JSON.stringify([call.admission.d.principal_id,'fixture-profile',call.consent.context.run_id,call.consent.context.child_id??null,call.consent.context.tool_call_id]),executionInput:call=>JSON.stringify(call.preparation?.input??call.args),result:async()=>undefined,execute:async()=>succeeded(),
+  gates:(_call:any,approved:boolean)=>({send:async()=>{granted ||= approved;
    return {status:granted?'allowed':'confirmation_required',scope:{test:true}};},
    spend:async()=>({action:'block',message:'not used'}),selfChange:async()=>({action:'block',message:'not used'})}),
   receipt:async()=>{},followUp:async()=>{delivered++;},error:(error:any)=>{throw error;}
@@ -70,17 +71,17 @@ function assembly(storage:any){
 async function listen(server:any){await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));return server.address().port;}
 test('control: actual integration HTTP server without historical confirmations stays healthy',{timeout:60000},async t=>{
  const f=await isolated(t),{value,nativeCalls}=assembly(f.storage);
- t.after(async()=>{await value.close();await f.storage.close();await rm(f.root,{recursive:true,force:true});});
+ scope(t).defer(()=>rm(f.root,{recursive:true,force:true}));scope(t).defer(async()=>{await value.close();await f.storage.close();});
  const port=await listen(value.server);const response=await fetch(`http://127.0.0.1:${port}/health`);
  assert.equal(response.status,200);assert.equal((await response.json()).service,'personal-aios-integration');
  await new Promise(resolve=>setTimeout(resolve,100));assert.equal(value.server.listening,true);
  assert.equal(nativeCalls.length,0);
 });
-for(const verdict of ['approve','deny'] as const)test(`completed ${verdict} history with an unpaired device keeps the actual Integration HTTP service healthy`,{timeout:60000},async t=>{
+for(const verdict of ['approve','deny'] as const)test(`completed ${verdict} history with an unpaired device keeps the actual Integration HTTP service healthy`,{timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
  const f=await isolated(t),{card}=await seed(f,verdict);
  const errors:string[]=[];t.mock.method(console,'error',(...args:any[])=>{errors.push(args.map(String).join(' '));});
  const {value,nativeCalls}=assembly(f.storage);
- t.after(async()=>{await value.close();await f.storage.close();await rm(f.root,{recursive:true,force:true});});
+ scope(t).defer(()=>rm(f.root,{recursive:true,force:true}));scope(t).defer(async()=>{await value.close();await f.storage.close();});
  const port=await listen(value.server);
  // Recovery is asynchronous after listen; wait for its durable terminal notification marker.
  let delivery:any;
@@ -92,7 +93,7 @@ for(const verdict of ['approve','deny'] as const)test(`completed ${verdict} hist
  assert.equal(nativeCalls.length,0,'recovery must not invoke a model or replay the effect');
 });
 
-test('simulated restart with Hermes not ready makes a pending first-send card immediately visible',{timeout:60000},async t=>{
+test('simulated restart with Hermes not ready makes a pending first-send card immediately visible',{timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
  const f=await isolated(t);
  const d={principal_id:'synthetic-owner',device_id:'owner-phone',device_type:'phone',processed_event_id:'d:pending-restart',
   origin:'explicit_user_prompt',media_type:'text',user_identity:'synthetic-owner',received_at:new Date().toISOString(),
@@ -102,7 +103,7 @@ test('simulated restart with Hermes not ready makes a pending first-send card im
   payload_sha256:'0'.repeat(64),arrival_seq:1,state:'completed',idempotency_key:'pending-run-key',created_at_ms:Date.now(),deadline_ms:Date.now()+60000,policy_version:'fixture'}};
  const frozen={tool_name:'mcp__messaging__send_message',task_id:'native-child',package:'messaging',invocation:'interactive',
   args:{action:'send',target:'email:lin@example.invalid',message:'你好'},idempotency_key:'pending-frozen-key',admission,check_with:'message_status',
-  consent:{context,effect:'send',target:'email:lin@example.invalid',task_type:'send_message:email:send',owner_requested:true,scope_allowed:true,consent_required:true}};
+  consent:{context,effect:'send',target:'email:lin@example.invalid',task_type:'send_message:email:send',scope_allowed:true,consent_required:true}};
  const seedCards=new VoiceConfirmations(f.storage,{ttl_ms:60000});
  const card=await seedCards.openCall(frozen as any,'pending-request','发给：小林\n内容：你好\n要发送吗？');
  seedCards.close();
@@ -119,14 +120,14 @@ test('simulated restart with Hermes not ready makes a pending first-send card im
   devices:[{principal_id:'synthetic-owner',device_id:'owner-phone',device_type:'phone',channel:'chat',consent_ref:'fixture',
    route_version:'r1',output_modes:['text'],token_sha256:sha256('owner-phone-token')}],
   session_folding:false,archive_tiering:{hot_days:2},http});
- t.after(async()=>{await restarted.close();await f.storage.close();await rm(f.root,{recursive:true,force:true});});
+ scope(t).defer(()=>rm(f.root,{recursive:true,force:true}));scope(t).defer(async()=>{await restarted.close();await f.storage.close();});
  await listen(restarted.server);
  await http.capability_ready;
  const phone=await restarted.runtime.authenticate('owner-phone-token');
- t.after(await restarted.runtime.watchCare(phone,async()=>true));
+ scope(t).defer(await restarted.runtime.watchCare(phone,async()=>true));
  const seen:any[][]=[];
  const stop=await restarted.runtime.watchVoiceConfirmations(phone,async rows=>{seen.push(rows);},error=>{throw error;});
- t.after(stop);
+ scope(t).defer(stop);
  await waitForCondition(()=>seen.some(rows=>rows.some(row=>row.confirmation_id===card.confirmation_id)));
  assert.deepEqual((await restarted.runtime.voiceConfirmations(phone)).map(row=>row.confirmation_id),[card.confirmation_id]);
  assert.equal(nativeCalls.length,0,'pending card recovery must not call Hermes');

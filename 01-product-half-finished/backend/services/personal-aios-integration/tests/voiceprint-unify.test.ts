@@ -1,3 +1,4 @@
+import {scope as cleanupScope} from './support/harness.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {mkdtemp,rm} from 'node:fs/promises';
@@ -13,7 +14,7 @@ const at=(n:number)=>new Date(Date.UTC(2026,9,17)+n).toISOString();
 async function setup(t:test.TestContext){
   const root=await mkdtemp(join(tmpdir(),'voiceprint-unify-')),storage=new PosixStorage(root);
   const registry=new VoiceprintRegistry(storage,model);
-  t.after(async()=>{await registry.close();await rm(root,{recursive:true,force:true});});
+  cleanupScope(t).defer(()=>rm(root,{recursive:true,force:true}));cleanupScope(t).defer(async()=>{await registry.close();});
   await registry.enrollOwner({speaker_model:model,channel:'file',mode:'replace',samples:Array.from({length:5},()=>({embedding:axis(1),speech_ms:2000}))});
   return {registry,storage};
 }
@@ -48,7 +49,7 @@ test('uncertain short requests cannot train a verified carrier and overlapping p
 test('channel calibration and AS-norm are explicit, payment retains raw enrolled thresholds',async t=>{
   const {storage}=await setup(t);
   const registry=new VoiceprintRegistry(storage,model,{scoring:{calibration:{call:{verified:.5,uncertain:.4}}}});
-  t.after(()=>registry.close());
+  cleanupScope(t).defer(()=>registry.close());
   assert.equal((await registry.identify(axis(.55),{mode:'call',channel:'call',speech_ms:2000,observed_at:at(0)}) as {band?:string}).band,'uncertain');
   assert.equal((await registry.identify(axis(.55),{mode:'payment',channel:'call',speech_ms:2000,observed_at:at(0)}) as {band?:string}).band,'uncertain');
   assert.deepEqual((await registry.status() as {learned_samples:object}).learned_samples,{},'calibrated-only matches are not independent learning evidence');
@@ -60,7 +61,7 @@ test('channel calibration and AS-norm are explicit, payment retains raw enrolled
 
 test('a call microphone and its payment use one raw voiceprint line when channel calibration exists',async t=>{
   const {storage}=await setup(t),registry=new VoiceprintRegistry(storage,model,{scoring:{cohort:[axis(.8),axis(.9)],calibration:{call:{verified:.9,uncertain:.4}}}});
-  t.after(()=>registry.close());
+  cleanupScope(t).defer(()=>registry.close());
   const scope={principal_id:'owner',device_id:'phone-1',microphone_id:'phone-mic'},probe=axis(.7);
   const call=await registry.identify(probe,{...scope,learning_call_id:'call-1',mode:'call',channel:'call',speech_ms:2000,observed_at:at(0)});
   const payment=await registry.identify(probe,{...scope,mode:'payment',channel:'phone_app',speech_ms:2000,observed_at:at(0)});

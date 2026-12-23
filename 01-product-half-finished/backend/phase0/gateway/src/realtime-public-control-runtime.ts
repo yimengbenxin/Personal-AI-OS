@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: infra
+ * responsibility: Coordinate public realtime control requests with governance and session authorities.
+ * invariants: Control operations validate bearer context and operation-specific bindings.
+ * forbidden: Do not bypass credential fences or expose plaintext encryption keys.
+ * entry_usage: Use createRealtimePublicControlRuntime(options) for bootstrap, refresh, stop, endContinuity and handoff.
+ */
 import type { IdempotencyRecord } from '../../../services/platform-data/src/idempotency-entry.ts';
 import { ApplePhysicalCanaryBindingPostgresError, assertAppleFormalWatchBindingReceipt, type AppleCompanionBindingPostgresPort } from '../../../services/platform-data/src/apple-device-binding-entry.ts';
 import {
@@ -11,7 +18,6 @@ import {
   type LiveKitCloudParticipantPort,
 } from './livekit-cloud-participant.ts';
 import { createHash } from 'node:crypto';
-import { validateAppleProductionEnrollmentBundle } from './apple-production-enrollment-bundle.ts';
 import {settleWithSignal,withinRealtimeReadiness} from './realtime-readiness.ts';
 
 export type JsonRecord = Record<string, unknown>;
@@ -252,6 +258,10 @@ export interface RealtimeBootstrapConnectedInput {
   readonly enabledMedia: RealtimeRequestedMedia;
 }
 
+export interface RealtimeCredentialRefreshedInput extends RealtimeBootstrapConnectedInput {
+  readonly transportReconnected: boolean;
+}
+
 export interface RealtimeCentralTextTransportDescriptor {
   readonly inputTopic: 'paios.central.text.v1';
   readonly outputTopic: 'paios.central.sealed-text.v1';
@@ -268,6 +278,9 @@ export interface RealtimeBootstrapConnectedPort {
   readonly callRejoinForDevice?: (deviceId: string) => {call_id:string;rejoin_deadline:string}|undefined;
   readonly onBootstrapConnected?: (
     input: RealtimeBootstrapConnectedInput,
+  ) => void | Promise<void>;
+  readonly onCredentialRefreshed?: (
+    input: RealtimeCredentialRefreshedInput,
   ) => void | Promise<void>;
   /** Structural alias for owners that name the callback after the port. */
   readonly bootstrapConnected?: (
@@ -859,6 +872,7 @@ export class RealtimePublicControlRuntime {
   readonly #participants = new Set<LiveKitCloudParticipantPort>();
   readonly #bootstrapGenerations = new WeakMap<LiveKitCloudParticipantPort, symbol>();
   readonly #participantGenerations = new WeakMap<LiveKitCloudParticipantPort, symbol>();
+  readonly #reconnectAttempts = new WeakMap<LiveKitCloudParticipantPort, { readonly generation: symbol; retired: boolean }>();
   readonly #handoff?: RealtimeHandoffAuthorityPort;
   readonly #operationReceipts?: RealtimePublicOperationReceiptPort;
   readonly #bootstrapConnected?: RealtimeBootstrapConnectedPort;
@@ -1184,7 +1198,7 @@ export class RealtimePublicControlRuntime {
     let releaseRegistered = false;
     let connected = false;
     try {
-      const signAndConnect = async (): Promise<{ readonly terminalToken: string }> => {
+      const signTokens = async (): Promise<{ readonly terminalToken: string; readonly gatewayToken: string }> => {
         assertCurrent();
         const terminalToken = await this.#tokenSigner.sign({
           room: authority.terminal_room_name,
@@ -1200,39 +1214,54 @@ export class RealtimePublicControlRuntime {
           ttlSeconds: credentialTtlSeconds,
           grants: authority.gateway.grants,
         });
-        const participantInput: LiveKitCloudParticipantConnectInput = {
-          projectUrl: authority.server_url,
-          roomName: authority.gateway.roomName,
-          identity: authority.gateway.identity,
-          token: gatewayToken,
-          grants: authority.gateway.grants,
-          binding: {
-            realtimeSessionRef: authority.realtime_session_ref,
-            deviceLeaseRef: authority.device_lease_ref,
-            continuityId: authority.continuity_id,
-            transportAliases: authority.transport_aliases,
-            connectionEpoch: authority.connection_epoch,
-          },
-          roomOptions: envelope.roomOptions,
-        };
-        // One paired device, one live session: an explicit new Start supersedes the session the gateway participant
-        // still serves (an app killed mid-session never sent its stop) instead of refusing with a binding conflict.
-        assertCurrent();
-        const held = participant.snapshot().connected ? participant.bindingSnapshot?.() : undefined;
-        if (value.bootstrap_mode === 'initial' && held !== undefined && !equalValue(held, participantInput.binding)) {
-          await participant.disconnect();
+        return { terminalToken, gatewayToken };
+      };
+      const signed = admissionTuple === undefined
+        ? await signTokens()
+        : await this.#credentialFenceAdmission!.withAdmission(admissionTuple, signTokens);
+      assertCurrent();
+      const participantInput: LiveKitCloudParticipantConnectInput = {
+        projectUrl: authority.server_url,
+        roomName: authority.gateway.roomName,
+        identity: authority.gateway.identity,
+        token: signed.gatewayToken,
+        grants: authority.gateway.grants,
+        binding: {
+          realtimeSessionRef: authority.realtime_session_ref,
+          deviceLeaseRef: authority.device_lease_ref,
+          continuityId: authority.continuity_id,
+          transportAliases: authority.transport_aliases,
+          connectionEpoch: authority.connection_epoch,
+        },
+        roomOptions: envelope.roomOptions,
+      };
+      // One paired device, one live session: an explicit new Start supersedes the session the gateway participant
+      // still serves (an app killed mid-session never sent its stop) instead of refusing with a binding conflict.
+      const held = participant.snapshot().connected ? participant.bindingSnapshot?.() : undefined;
+      const retiredReconnect = this.#reconnectAttempts.get(participant)?.retired === true;
+      if ((value.bootstrap_mode === 'initial' && held !== undefined && !equalValue(held, participantInput.binding)) || retiredReconnect) {
+        await participant.disconnect();
+        if (held !== undefined) {
           this.#releaseBinding({ realtime_session_ref: held.realtimeSessionRef, device_lease_ref: held.deviceLeaseRef,
             connection_epoch: held.connectionEpoch } as JsonRecord);
         }
-        assertCurrent();
-        this.#participantGenerations.set(participant, generation);
+      }
+      assertCurrent();
+      const previousOwner = this.#participantGenerations.get(participant);
+      this.#participantGenerations.set(participant, generation);
+      try {
         await participant.connect(participantInput);
-        connected = true;
-        return { terminalToken };
-      };
-      const signed = admissionTuple === undefined
-        ? await signAndConnect()
-        : await this.#credentialFenceAdmission!.withAdmission(admissionTuple, signAndConnect);
+      } catch (connectError) {
+        if (this.#participantGenerations.get(participant) === generation) {
+          if (previousOwner === undefined) this.#participantGenerations.delete(participant);
+          else this.#participantGenerations.set(participant, previousOwner);
+        }
+        throw connectError;
+      }
+      connected = true;
+      if (admissionTuple !== undefined) {
+        await this.#credentialFenceAdmission!.verifyReconnect(admissionTuple);
+      }
       assertCurrent();
       const terminalToken = signed.terminalToken;
       const releases = this.#e2eeReleases.get(bindingKeyValue) ?? new Set<() => void>();
@@ -1435,37 +1464,95 @@ export class RealtimePublicControlRuntime {
       authority.credential_generation,
       this.#credentialFenceAdmission !== undefined,
     );
-    const signCredential = async (): Promise<string> => {
-      const credential=await this.#tokenSigner.sign(credentialInput);
+    const needsReconnect = !binding.participant.snapshot().connected;
+    const signTokens = async (): Promise<{ readonly credential: string; readonly gatewayToken?: string }> => {
+      const credential = await this.#tokenSigner.sign(credentialInput);
       signal.throwIfAborted();
-      if(this.#bindings.get(refreshKey)?.bootstrapGeneration!==binding.bootstrapGeneration)fail('REALTIME_REFRESH_BINDING_CHANGED',409);
-      if(!binding.participant.snapshot().connected){
-        const original=binding.attachment.authority,gateway=original.gateway;
-        const token=await this.#tokenSigner.sign({room:gateway.roomName,identity:gateway.identity,name:gateway.identity,
-          grants:gateway.grants,ttlSeconds:credentialInput.ttlSeconds});
-        signal.throwIfAborted();
-        if(this.#bindings.get(refreshKey)?.bootstrapGeneration!==binding.bootstrapGeneration)fail('REALTIME_REFRESH_BINDING_CHANGED',409);
-        const cancelConnect=()=>{if(this.#bindings.get(refreshKey)?.bootstrapGeneration===binding.bootstrapGeneration&&this.#bootstrapGenerations.get(binding.participant)===binding.bootstrapGeneration)
-          void binding.participant.disconnect().catch(()=>{process.stderr.write('{"refresh_cleanup":"disconnect_failed"}\n');});};
-        signal.addEventListener('abort',cancelConnect,{once:true});
-        try {await binding.participant.connect({projectUrl:original.server_url,roomName:gateway.roomName,identity:gateway.identity,token,
-          grants:gateway.grants,binding:{realtimeSessionRef:binding.realtimeSessionRef,deviceLeaseRef:binding.deviceLeaseRef,
-            continuityId:binding.continuityId,connectionEpoch:binding.connectionEpoch,transportAliases:binding.transportAliases},
-          roomOptions:binding.roomOptions});}finally{signal.removeEventListener('abort',cancelConnect);}
-        signal.throwIfAborted();
-      }
-      return credential;
+      if (this.#bindings.get(refreshKey)?.bootstrapGeneration !== binding.bootstrapGeneration) fail('REALTIME_REFRESH_BINDING_CHANGED', 409);
+      if (!needsReconnect) return { credential };
+      const gateway = binding.attachment.authority.gateway;
+      const gatewayToken = await this.#tokenSigner.sign({
+        room: gateway.roomName, identity: gateway.identity, name: gateway.identity,
+        grants: gateway.grants, ttlSeconds: credentialInput.ttlSeconds,
+      });
+      signal.throwIfAborted();
+      if (this.#bindings.get(refreshKey)?.bootstrapGeneration !== binding.bootstrapGeneration) fail('REALTIME_REFRESH_BINDING_CHANGED', 409);
+      return { credential, gatewayToken };
     };
-    const credential = refreshTuple === undefined
-      ? await signCredential()
-      : await this.#credentialFenceAdmission!.withAdmission(refreshTuple,()=>settleWithSignal(signCredential,signal));
+    const signed = refreshTuple === undefined
+      ? await signTokens()
+      : await this.#credentialFenceAdmission!.withAdmission(refreshTuple, () => settleWithSignal(signTokens, signal));
+    signal.throwIfAborted();
+    if (this.#bindings.get(refreshKey)?.bootstrapGeneration !== binding.bootstrapGeneration) fail('REALTIME_REFRESH_BINDING_CHANGED', 409);
+    let transportReconnected = false;
+    if (needsReconnect) {
+      const original = binding.attachment.authority, gateway = original.gateway;
+      const attemptId = Symbol('refresh_reconnect');
+      const attempt = { generation: binding.bootstrapGeneration, retired: false };
+      this.#reconnectAttempts.set(binding.participant, attempt);
+      this.#participantGenerations.set(binding.participant, attemptId);
+      const ownsParticipant = () => this.#participantGenerations.get(binding.participant) === attemptId;
+      const cancelConnect = () => {
+        if (ownsParticipant()) {
+          void binding.participant.disconnect().catch(() => { process.stderr.write('{"refresh_cleanup":"disconnect_failed"}\n'); });
+        }
+      };
+      signal.addEventListener('abort', cancelConnect, { once: true });
+      let reconnected = false;
+      try {
+        await settleWithSignal(() => binding.participant.connect({
+          projectUrl: original.server_url, roomName: gateway.roomName, identity: gateway.identity, token: signed.gatewayToken!,
+          grants: gateway.grants, binding: {
+            realtimeSessionRef: binding.realtimeSessionRef, deviceLeaseRef: binding.deviceLeaseRef,
+            continuityId: binding.continuityId, connectionEpoch: binding.connectionEpoch, transportAliases: binding.transportAliases,
+          },
+          roomOptions: binding.roomOptions,
+        }), signal);
+        reconnected = true;
+        signal.throwIfAborted();
+        if (attempt.retired || this.#bindings.get(refreshKey)?.bootstrapGeneration !== binding.bootstrapGeneration) {
+          fail('REALTIME_REFRESH_BINDING_CHANGED', 409);
+        }
+        if (refreshTuple !== undefined) {
+          await settleWithSignal(() => this.#credentialFenceAdmission!.verifyReconnect(refreshTuple), signal);
+        }
+        if (attempt.retired || this.#bindings.get(refreshKey)?.bootstrapGeneration !== binding.bootstrapGeneration) {
+          fail('REALTIME_REFRESH_BINDING_CHANGED', 409);
+        }
+      } catch (error) {
+        if (reconnected && ownsParticipant()) {
+          await binding.participant.disconnect().catch(() => undefined);
+        }
+        throw error;
+      } finally {
+        signal.removeEventListener('abort', cancelConnect);
+        if (this.#reconnectAttempts.get(binding.participant) === attempt) {
+          this.#reconnectAttempts.delete(binding.participant);
+        }
+      }
+      transportReconnected = true;
+    }
+    const credential = signed.credential;
     signal.throwIfAborted();
     if (this.#bindings.get(refreshKey)?.bootstrapGeneration !== binding.bootstrapGeneration) fail('REALTIME_REFRESH_BINDING_CHANGED', 409);
     this.#bindings.set(refreshKey, Object.freeze({ ...binding, credentialGeneration: authority.credential_generation }));
-    // Reattach the accepted source on this binding; a refreshed token alone cannot restore formal ingress.
-    const hook=this.#bootstrapConnected?.onBootstrapConnected??this.#bootstrapConnected?.bootstrapConnected;
-    if(hook)await hook.call(this.#bootstrapConnected,{...binding.attachment,readinessSignal:signal,authority:{...binding.attachment.authority,
-      credential_expires_at:authority.credential_expires_at,credential_generation:authority.credential_generation}});
+    const refreshInput: RealtimeCredentialRefreshedInput = {
+      ...binding.attachment,
+      readinessSignal: signal,
+      transportReconnected,
+      authority: {
+        ...binding.attachment.authority,
+        credential_expires_at: authority.credential_expires_at,
+        credential_generation: authority.credential_generation,
+      },
+    };
+    const bootstrapConnected = this.#bootstrapConnected;
+    if (bootstrapConnected?.onCredentialRefreshed !== undefined) {
+      await bootstrapConnected.onCredentialRefreshed(refreshInput);
+    } else {
+      const hook = bootstrapConnected?.onBootstrapConnected ?? bootstrapConnected?.bootstrapConnected;
+      if (hook) await hook.call(bootstrapConnected, refreshInput);
+    }
     signal.throwIfAborted();
     if(this.#bindings.get(refreshKey)?.bootstrapGeneration!==binding.bootstrapGeneration)fail('REALTIME_REFRESH_BINDING_CHANGED',409);
     const callRejoin=this.#bootstrapConnected?.callRejoinForDevice?.(bearer.deviceId);
@@ -1645,6 +1732,10 @@ export class RealtimePublicControlRuntime {
     for (const key of keys) {
       const current = this.#bindings.get(key);
       if (current !== undefined) {
+        const activeAttempt = this.#reconnectAttempts.get(current.participant);
+        if (activeAttempt !== undefined && activeAttempt.generation === current.bootstrapGeneration) {
+          activeAttempt.retired = true;
+        }
         this.#bindings.delete(key);
         const latest = this.#latestByContinuity.get(current.continuityId);
         if (latest !== undefined && bindingKey(latest.realtimeSessionRef, latest.deviceLeaseRef, latest.connectionEpoch) === key) this.#latestByContinuity.delete(current.continuityId);

@@ -1,3 +1,9 @@
+# AI_NATIVE_SPEC
+# role: infra
+# responsibility: Validate and install target staging authority model-settings projections before staging model services start.
+# invariants: Enforces staging-* environment naming, ensures projection paths stay inside target staging secrets, checks layout version, and verifies configured credentials and revision.
+# forbidden: Do not load production model-settings projections or accept unconfigured/mismatched authority projections in staging.
+# entry_usage: Imported by migrate.py, staging_snapshot_restore.py, and staging model-settings tests.
 """Install a target authority projection before staging model services start."""
 import json
 import importlib.util

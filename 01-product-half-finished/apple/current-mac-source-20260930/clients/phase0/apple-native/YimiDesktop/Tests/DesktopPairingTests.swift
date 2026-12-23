@@ -187,6 +187,130 @@ final class DesktopPairingTests: XCTestCase {
         let optedIn = DesktopPairingController.registration(publicKey: authority, label: "我的电脑", ownerUnlockEnabled: true)
         XCTAssertEqual(Set(optedIn["capabilities"] as? [String] ?? []), capabilities.union(["owner_unlock"]))
     }
+
+    func testResolvedQRPairingOriginFallsBackToValidPackagedAndRejectsInvalidPlaceholder() throws {
+        XCTAssertEqual(
+            DesktopPairingController.resolvedQRPairingOrigin(stored: "  https://custom.example.test:9443  ", packaged: "https://gateway.example.invalid:9443"),
+            "https://custom.example.test:9443"
+        )
+        XCTAssertEqual(
+            DesktopPairingController.resolvedQRPairingOrigin(stored: "   ", packaged: "https://api.paios.example.com"),
+            "https://api.paios.example.com"
+        )
+        XCTAssertNil(DesktopPairingController.resolvedQRPairingOrigin(stored: "", packaged: "https://gateway.example.invalid:9443"))
+        XCTAssertNil(DesktopPairingController.resolvedQRPairingOrigin(stored: "", packaged: ""))
+        _ = DesktopPairingController.resolvedQRPairingOrigin(stored: "")
+
+        let id = "01900000-0000-7000-8000-000000000001"
+        let governance = RealtimeWireGovernance(purposeScopes: ["personal_assistant"], consentRecordRefs: [id], policyDecisionRefs: [id], purposeTokenRefs: [id], capabilityGrantRefs: [id])
+        let pairing = RealtimeDevicePairing(schema: RealtimeDevicePairing.schema, origin: "https://example.test", deviceID: id,
+            userID: "01900000-0000-7000-8000-000000000002", token: "test-pairing-token-00000000", governance: governance,
+            media: ["data"], pairedAt: "2026-10-17T00:00:00Z", deviceType: "mac", capabilities: ["display", "chat_ui", "desktop_tools"])
+        let encoded = try JSONEncoder().encode(pairing)
+        let persistence = PairingMemoryPersistence()
+        let store = try DesktopPairingStore(pairingStore: persistence, recipientStore: persistence)
+        RealtimePairingSessionIdentity.shared.invalidate()
+        try store.replacePairingData(encoded)
+        XCTAssertTrue(RealtimePairingSessionIdentity.shared.matches(CentralOwnerDataIdentity.pairing(pairing)))
+        try store.clear()
+        XCTAssertFalse(RealtimePairingSessionIdentity.shared.matches(CentralOwnerDataIdentity.pairing(pairing)))
+        persistence.data = encoded
+        _ = try DesktopPairingStore(pairingStore: persistence, recipientStore: persistence)
+        XCTAssertTrue(RealtimePairingSessionIdentity.shared.matches(CentralOwnerDataIdentity.pairing(pairing)))
+    }
+
+    @MainActor
+    func testManualEnrollmentCodeCancelsActiveQRPollingAndManualExchangeBlocksCompetingQR() async throws {
+        let persistence = PairingMemoryPersistence()
+        let store = try DesktopPairingStore(pairingStore: persistence, recipientStore: persistence)
+        let publicExport = try RealtimeE2EERecipientKeyManager(store: store).registrationExport()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [CapabilityDeclarationURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let manualGate = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var qrRequestCount = 0
+        var manualEntered = false
+
+        let id = "01900000-0000-7000-8000-000000000001"
+        let governance = RealtimeWireGovernance(purposeScopes: ["personal_assistant"], consentRecordRefs: [id], policyDecisionRefs: [id], purposeTokenRefs: [id], capabilityGrantRefs: [id])
+        let pairedArtifact = RealtimeDevicePairing(
+            schema: RealtimeDevicePairing.schema,
+            origin: "https://example.test",
+            deviceID: id,
+            userID: "01900000-0000-7000-8000-000000000002",
+            token: "test-pairing-token-00000000",
+            governance: governance,
+            media: ["data", "audio", "video"],
+            pairedAt: "2026-10-17T00:00:00Z",
+            deviceType: "mac",
+            capabilities: ["display", "speaker", "microphone", "camera", "notifications", "chat_ui", "desktop_tools"]
+        )
+        let pairedBytes = try JSONEncoder().encode(pairedArtifact)
+        let expiresAt = ISO8601DateFormatter().string(from: Date().addingTimeInterval(120))
+
+        CapabilityDeclarationURLProtocol.handler = { request in
+            switch request.url?.path {
+            case "/v1/devices/mac/pairing/request":
+                lock.withLock { qrRequestCount += 1 }
+                return try JSONSerialization.data(withJSONObject: [
+                    "schema": RealtimeMacPairingQR.schema,
+                    "origin": "https://example.test",
+                    "nonce": String(repeating: "n", count: 43),
+                    "public_key_sha256": publicExport.publicSha256,
+                    "expires_at": expiresAt,
+                    "poll_token": String(repeating: "p", count: 43)
+                ])
+            case "/v1/devices/mac/pairing/exchange":
+                return Data(#"{"status":"pending"}"#.utf8)
+            case "/v1/devices/mac/enrollment/exchange":
+                lock.withLock { manualEntered = true }
+                manualGate.wait()
+                return pairedBytes
+            default:
+                throw URLError(.badURL)
+            }
+        }
+        defer { manualGate.signal(); session.invalidateAndCancel(); CapabilityDeclarationURLProtocol.handler = nil }
+
+        let controller = try DesktopPairingController(store: store, session: session)
+        let qrTask = Task { await controller.beginQRPairing(origin: "https://example.test") }
+        for _ in 0..<200 where controller.qrData == nil { try await Task.sleep(for: .milliseconds(5)) }
+
+        XCTAssertTrue(controller.isQRPairing)
+        XCTAssertTrue(controller.isPairing)
+        XCTAssertFalse(controller.isManualPairing, "Manual Pair button must remain enabled during ordinary QR polling")
+
+        let manualCode = try String(decoding: JSONSerialization.data(withJSONObject: [
+            "schema": "paios.mac-enrollment.v1",
+            "origin": "https://example.test",
+            "token": String(repeating: "t", count: 43),
+            "expires_at": expiresAt
+        ]), as: UTF8.self)
+
+        let manualTask = Task { await controller.pair(code: manualCode) }
+        for _ in 0..<200 where !lock.withLock({ manualEntered }) { try await Task.sleep(for: .milliseconds(5)) }
+
+        XCTAssertFalse(controller.isQRPairing, "Submitting manual enrollment code must cancel active QR polling")
+        XCTAssertNil(controller.qrData)
+        XCTAssertTrue(controller.isManualPairing)
+
+        // Attempt to cancel QR or start a competing QR pairing during an active manual exchange: must NOT clear isManualPairing or start QR.
+        let qrRequestsBefore = lock.withLock { qrRequestCount }
+        controller.cancelQRPairing()
+        XCTAssertTrue(controller.isManualPairing, "cancelQRPairing() must not clear isManualPairing")
+        await controller.beginQRPairing(origin: "https://example.test")
+        XCTAssertEqual(lock.withLock { qrRequestCount }, qrRequestsBefore, "QR generation must not compete with an active manual exchange")
+
+        manualGate.signal()
+        await manualTask.value
+        qrTask.cancel()
+        await qrTask.value
+
+        XCTAssertEqual(controller.pairing, pairedArtifact)
+        XCTAssertFalse(controller.isManualPairing)
+        XCTAssertFalse(controller.isPairing)
+    }
 }
 
 final class CapabilityDeclarationURLProtocol: URLProtocol {

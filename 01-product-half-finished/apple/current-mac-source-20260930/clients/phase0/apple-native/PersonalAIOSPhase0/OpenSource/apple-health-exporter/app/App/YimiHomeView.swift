@@ -91,6 +91,11 @@ struct YimiHomeView: View {
             }
             if !vm.errands.isEmpty { errandCards.padding(.horizontal, 12).padding(.top, 14) }
             else if let activity { activityCard(activity).padding(.horizontal, 12).padding(.top, 14) }
+            if let route = vm.activeNavigation {
+                YimiAmapNavigationBar(route: route, onOpen: vm.openActiveNavigationInAmap)
+                    .padding(.horizontal, 12).padding(.top, 10)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
             conversationCard.padding(.horizontal, 12).padding(.top, 10)
             dock
         }
@@ -107,6 +112,7 @@ struct YimiHomeView: View {
         .animation(Yimi.Motion.component, value: activity?.title)
         .animation(Yimi.Motion.component, value: vm.errands)
         .animation(Yimi.Motion.component, value: vm.voiceConfirmations)
+        .animation(Yimi.Motion.component, value: vm.activeNavigation)
         .animation(Yimi.Motion.component, value: vm.ambientPhase)
         .confirmationDialog("打开随身模式？", isPresented: $explainingAmbient, titleVisibility: .visible) {
             Button("打开随身模式") {
@@ -186,49 +192,48 @@ struct YimiHomeView: View {
                                 .font(.caption).foregroundStyle(Yimi.ink)
                                 .accessibilityIdentifier("assistant.wakeStatus")
                         }
+                        // 「设备」 sits below the wake status in the same stack (owner 11-25: it used to cover it).
+                        if PairedRealtimeRequestBodyProvider().isReady {
+                            Menu {
+                                Button("她的样子", systemImage: "person.crop.square") { ui.path.append(.appearance) }
+                                    .accessibilityIdentifier("appearance.open")
+                                Toggle("本地唤醒「依米」", isOn: Binding(get: { vm.wakeEnabled }, set: { enabled in
+                                    Task { await vm.setWakeEnabled(enabled) }
+                                }))
+                                .accessibilityIdentifier("yimi.voice.wake.toggle")
+                                Button("添加眼镜", systemImage: "eyeglasses") { addingGlasses = true }
+                                Button("添加电脑", systemImage: "desktopcomputer") { addingComputer = true }
+                                    .accessibilityIdentifier("assistant.addComputer")
+            #if DEBUG
+                                Button("内部测试：扫描 Mac 二维码") { internalMacPairing = true }
+            #endif
+                                Button("设备", systemImage: "laptopcomputer.and.iphone") { showingTerminals = true }
+                                if vm.canManageWatchBinding {
+                                    Section("Apple Watch") {
+                                        Text(vm.watchBindingStatus)
+                                        Button("登记或更换 Watch", systemImage: "applewatch") {
+                                            Task { await vm.manageWatchBinding(revoke: false) }
+                                        }.disabled(vm.watchBindingBusy)
+                                            .accessibilityIdentifier("assistant.registerWatch")
+                                        Button("撤销 Watch", systemImage: "applewatch.slash", role: .destructive) {
+                                            Task { await vm.manageWatchBinding(revoke: true) }
+                                        }.disabled(vm.watchBindingBusy)
+                                            .accessibilityIdentifier("assistant.revokeWatch")
+                                    }
+                                }
+                            } label: {
+                                Label(vm.watchBindingBusy ? "正在更新设备…" : "设备", systemImage: "applewatch")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .padding(.horizontal, 12).frame(minHeight: 44)
+                                    .background(.ultraThinMaterial, in: Capsule())
+                            }
+                            .buttonStyle(PressScale()).foregroundStyle(Yimi.ink)
+                        }
                     }
                 }
                 Spacer()
             }
             .padding(12)
-        }
-        .overlay(alignment: .topTrailing) {
-            if PairedRealtimeRequestBodyProvider().isReady {
-                Menu {
-                    Button("她的样子", systemImage: "person.crop.square") { ui.path.append(.appearance) }
-                        .accessibilityIdentifier("appearance.open")
-                    Toggle("本地唤醒「依米」", isOn: Binding(get: { vm.wakeEnabled }, set: { enabled in
-                        Task { await vm.setWakeEnabled(enabled) }
-                    }))
-                    .accessibilityIdentifier("yimi.voice.wake.toggle")
-                    Button("添加眼镜", systemImage: "eyeglasses") { addingGlasses = true }
-                    Button("添加电脑", systemImage: "desktopcomputer") { addingComputer = true }
-                        .accessibilityIdentifier("assistant.addComputer")
-#if DEBUG
-                    Button("内部测试：扫描 Mac 二维码") { internalMacPairing = true }
-#endif
-                    Button("设备", systemImage: "laptopcomputer.and.iphone") { showingTerminals = true }
-                    if vm.canManageWatchBinding {
-                        Section("Apple Watch") {
-                            Text(vm.watchBindingStatus)
-                            Button("登记或更换 Watch", systemImage: "applewatch") {
-                                Task { await vm.manageWatchBinding(revoke: false) }
-                            }.disabled(vm.watchBindingBusy)
-                                .accessibilityIdentifier("assistant.registerWatch")
-                            Button("撤销 Watch", systemImage: "applewatch.slash", role: .destructive) {
-                                Task { await vm.manageWatchBinding(revoke: true) }
-                            }.disabled(vm.watchBindingBusy)
-                                .accessibilityIdentifier("assistant.revokeWatch")
-                        }
-                    }
-                } label: {
-                    Label(vm.watchBindingBusy ? "正在更新设备…" : "设备", systemImage: "applewatch")
-                        .font(.system(size: 14, weight: .semibold))
-                        .padding(.horizontal, 12).frame(minHeight: 44)
-                        .background(.ultraThinMaterial, in: Capsule())
-                }
-                .buttonStyle(PressScale()).foregroundStyle(Yimi.ink).padding(.trailing, 12).padding(.top, 64)
-            }
         }
         .clipShape(RoundedRectangle(cornerRadius: Yimi.Radius.hero, style: .continuous))
         .padding(.horizontal, 12).padding(.top, 6)
@@ -507,5 +512,53 @@ private struct YimiGlassesEnrollmentView: View {
         } catch {
             self.error = "无法生成二维码。请检查手机配对和网络后重试。"
         }
+    }
+}
+
+/// Shared active-navigation bar (owner-chosen Amap handoff) reused by Home and Chat.
+struct YimiAmapNavigationBar: View {
+    let route: NavRoute
+    let onOpen: () -> Void
+
+    private var modeLabel: String {
+        switch route.mode {
+        case "walking": return "步行导航"
+        case "bicycling": return "骑行导航"
+        default: return "导航中"
+        }
+    }
+
+    private var modeIcon: String {
+        switch route.mode {
+        case "walking": return "figure.walk"
+        case "bicycling": return "bicycle"
+        default: return "location.north.fill"
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: modeIcon)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(Yimi.klein)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(modeLabel)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Yimi.ink2)
+                Text(route.destination.name)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(Yimi.ink)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            Button("用高德地图导航", action: onOpen)
+                .font(.system(size: 13, weight: .semibold))
+                .buttonStyle(.borderedProminent)
+                .tint(Yimi.klein)
+                .accessibilityIdentifier("yimi.nav.openAmap")
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .background(Yimi.surface, in: RoundedRectangle(cornerRadius: Yimi.Radius.card, style: .continuous))
     }
 }

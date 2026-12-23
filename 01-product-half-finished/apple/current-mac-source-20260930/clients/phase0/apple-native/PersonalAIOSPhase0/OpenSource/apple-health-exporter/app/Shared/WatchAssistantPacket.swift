@@ -73,6 +73,7 @@ enum WatchCyclingWorkoutOrigin: String, Codable, Equatable, Sendable {
 struct WatchCyclingMetricEnvelope: Codable, Equatable, Sendable {
     static let currentVersion = 1
     static let currentKind = "watch_cycling_metric"
+    static let contextKey = "cycling_metric"
 
     let version: Int
     let kind: String

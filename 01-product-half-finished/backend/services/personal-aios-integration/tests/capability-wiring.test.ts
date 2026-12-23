@@ -1,3 +1,4 @@
+import {scope as cleanupScope, TEST_HANG_TIMEOUT_MS} from './support/harness.ts';
 import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -20,9 +21,10 @@ import {sha256,canonical,digest,ownerActionGrant,principalAttribution,ContractEr
 import {nativeApprovalId,VoiceConfirmations} from '../src/voiceprint/confirmation.ts';
 import {StaticFixtureDeviceAuthority,PHONE_CAPABILITIES,MAC_CAPABILITIES,GLASSES_CAPABILITIES} from '../src/source-authority.ts';
 import {createPersonalAIOSServer} from '../src/server.ts';
-import {createPersonalAIOSAssembly} from '../src/assembly.ts';
+import {createPersonalAIOSAssembly,ReminderScheduler,ScheduledTaskScheduler} from '../src/assembly.ts';
 import {packageCatalog,mcpIdentity} from '../src/capability/packages.ts';
 import {CapabilityGateway,toolEffect} from '../src/capability/gateway.ts';
+import {buildPlatformOperations} from '../src/capability/platform-operations.ts';
 import {enabledToolSchemas} from '../src/tool-contracts.ts';
 import {packageNames,cases} from './ts-packages-fixture.ts';
 import {recordFacts,receiptFacts,renderFacts} from '../src/capability/renderer.ts';
@@ -38,14 +40,19 @@ import {fileURLToPath} from 'node:url';
 import {deriveNativeProfileKey,NativeNotAcceptedError} from '../src/hermes-client.ts';
 import {zonedTimestamp} from '../src/deployment-time.ts';
 import type {NativeProfile} from '../src/owner-authority.ts';
-import {migrateSendConsents} from '../src/capability/send-consent-migration.ts';
-import {directory,records,recordScope} from './send-consent-fixture.ts';
+import {decideSend} from '../src/capability/send-consent.ts';
+import {directory,records} from './send-consent-fixture.ts';
 import {SEND_CONSENTS,sendIdentity} from '../src/capability/send-identity.ts';
 import {watchdogAlerts} from '../src/watchdog.ts';
 import {createErrandSpool} from '../../../phase0/gateway/src/errand-spool.ts';
 import {createOwnerMacSsh} from '../../../phase0/gateway/src/owner-mac-ssh.ts';
 import {openFixtureDatabase} from '../src/memory/fixture-database.ts';
 import type {L3Service} from '../src/memory/l3.ts';
+
+test('platform operation assembly rejects duplicate ids at startup',()=>{
+  const operation={id:'platform:duplicate' as const,run:async()=>null};
+  assert.throws(()=>buildPlatformOperations([operation],[operation]),{code:'PLATFORM_OPERATION_DUPLICATE'});
+});
 
 async function acknowledgeQueue(f:any,call:any,decision:any){
   const {delegate_pool:_,...body}=call;
@@ -85,7 +92,9 @@ async function fixture(t:test.TestContext,packages:string[],payment?:PaymentAuth
     poll_interval_ms:5,native_idempotency_retention_ms:86400000,policy_version:'wiring',...(native_retry?{native_retry}:{})});
   const errors:unknown[]=[];
   const archive=new RawArchive(storage,1048576);
-  const runtime=new PersonalAIOSRuntime({storage,native,admission,output:new OutputAuthority(storage),archive,
+  const scheduled_tasks=packages.includes('ts-schedule')?ScheduledTaskScheduler.open(join(folder,'scheduled-tasks')):undefined;
+  const reminders=packages.includes('ts-schedule')?ReminderScheduler.open(join(folder,'reminders')):undefined;
+  const runtime=new PersonalAIOSRuntime({storage,native,admission,output:new OutputAuthority(storage),archive,...(reminders&&scheduled_tasks?{reminders,scheduled_tasks}:{}),
     sourceAuthority:authority,skill:'fixture',max_read_bytes:1048576,...(l3?{l3}:{}),...(payment?{payment,payment_devices:async()=>[phone,mac]}:{}),
     ...(automaticOutput?{automatic_output:{onError:(error:unknown)=>errors.push(error)}}:{})});
   runtime.capabilityGateway.tools.clear();for(const [id,tool] of packageCatalog({enabled:packages,gateway:packages}))runtime.capabilityGateway.tools.set(id,tool);
@@ -94,7 +103,7 @@ async function fixture(t:test.TestContext,packages:string[],payment?:PaymentAuth
     request_timeout_ms:10000,capability_ready:ready});
   await new Promise<void>(r=>server.listen(0,'127.0.0.1',r));
   await ready;
-  t.after(async()=>{await server.closeAndDrain();await runtime.close();await rm(folder,{recursive:true,force:true});});
+  cleanupScope(t).defer(()=>rm(folder,{recursive:true,force:true}));cleanupScope(t).defer(async()=>{await server.closeAndDrain();await runtime.close();reminders?.close();scheduled_tasks?.close();});
   const address=server.address();assert.ok(address&&typeof address!=='string');const base=`http://127.0.0.1:${address.port}`;
   const source=await runtime.authenticate('device');let sequence=0;
   const bindings=new Map<string,{root_session:string;child_session:string;child_task:string;child_turn:string;profile:NativeProfile}>();
@@ -561,15 +570,13 @@ test('phone job keeps its authenticated worker across replay and rejects another
   const call=f.envelope(context,'mcp__phone__phone_task',{task_type:'read_app',goal:'read',owner_requested:false},'same-call');
   const first=await f.rpc('decide',call),replay=await f.rpc('decide',call);
   assert.equal(first.action,'modify');assert.equal(replay.args.job_id,first.args.job_id);
-  const key=digest({principal_id:'owner',job_id:first.args.job_id});
-  const reopened=new PosixStorage(join(f.folder,'data'));
-  const saved=JSON.parse(Buffer.from(await reopened.read('errand-origins',key)).toString());await reopened.close();
+  const saved=(await f.runtime.workRecords()).get('owner',first.args.job_id)!;
   assert.equal(saved.native_child_id,call.task_id);
   const legacy=await f.runtime.phoneTaskContext({run_id:context.run,session_id:context.session,tool_call_id:'legacy-call'});
-  const legacyKey=digest({principal_id:'owner',job_id:legacy.job_id}),before=await f.storage.read('errand-origins',legacyKey);
+  const before=(await f.runtime.workRecords()).get('owner',legacy.job_id);
   await assert.rejects(f.runtime.capabilityCall('decide',f.envelope(context,'mcp__phone__phone_task',
     {task_type:'read_app',goal:'read',owner_requested:false},'legacy-call')),/ERRAND_ORIGIN_WORKER_UNKNOWN/);
-  assert.deepEqual(await f.storage.read('errand-origins',legacyKey),before);
+  assert.deepEqual((await f.runtime.workRecords()).get('owner',legacy.job_id),before);
   await f.admission.observeHook({hook:'subagent_start',payload:{parent_session_id:context.session,
     parent_turn_id:`turn-${context.run}`,parent_subagent_id:'trusted-child',
     child_session_id:'other-session',child_subagent_id:'other-worker'}});
@@ -612,36 +619,15 @@ test('a live child can start phone work after its parent completes',async t=>{
   assert.equal((await f.rpc('decide',f.envelope(context,'mcp__phone__phone_task',args))).action,'modify');
 });
 
-test('execution boundaries block declared send surfaces and preserve first-recipient confirmation',async t=>{
+test('execution boundaries reject retired routes and preserve first-recipient confirmation',async t=>{
   const f=await fixture(t,['owner-mac','wechat-mac']),owner=await f.owner();
   const context=(await f.rpc('tool-context',f.envelope(owner,'mcp__owner_mac__computer_use',{}))).context;
   const effect={kind:'send',recipient:'wechat:name:fixture',task_type:'message.text',requested:true};
-  assert.equal((await f.effectCheck(context,effect)).body.status,'send_via_capability');
+  assert.equal((await f.effectCheck(context,effect)).status,400);
   assert.equal((await f.runtime.voiceConfirmations(f.source)).length,0);
-  f.runtime.capabilityGateway.tools.set('fixture-exec',{package:'exec',server:'fixture',name:'run',scopes:['owner'],
-    effect:'owner_data',retry:'forbidden',network:{egress:['search.fixture','messages.fixture']}});
-  f.runtime.capabilityGateway.tools.set('fixture-send',{package:'fake-messaging',server:'fixture',name:'send',scopes:['owner'],
-    effect:'send',retry:'after_check',network:{egress:['messages.fixture']}});
-  const boundary=async(input:object,token:string=internalToken)=>{
-    const response=await fetch(f.base+'/internal/capability/effect-boundary',{method:'POST',headers:{
-      Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({context,...input})});
-    return {status:response.status,body:await response.json() as any};
-  };
-  const terminal=await boundary({package:'exec',host:'messages.fixture'});
-  assert.equal(terminal.body.action,'block');assert.match(terminal.body.message,/fake-messaging/);
-  assert.equal((await boundary({package:'exec',host:'search.fixture'})).body.action,'allow');
-  assert.equal((await boundary({package:'exec',host:'other.fixture'})).body.action,'block');
-  const gui=await boundary({package:'owner-mac',application:'com.tencent.xinWeChat'});
-  assert.equal(gui.body.action,'block');
-  const guiReceipt=failed({next:{waiting_detail:gui.body.message}});
-  assert.match(guiReceipt.next.waiting_detail!,/wechat-mac/);
-  const wechat=[...f.runtime.capabilityGateway.tools].filter(([,tool])=>tool.package==='wechat-mac');
-  for(const [id] of wechat)f.runtime.capabilityGateway.tools.delete(id);
-  assert.equal((await boundary({package:'owner-mac',application:'com.tencent.xinWeChat'})).body.action,'block');
-  for(const [id,tool] of wechat)f.runtime.capabilityGateway.tools.set(id,tool);
-  assert.equal((await boundary({package:'owner-mac',application:'com.apple.finder'})).body.action,'allow');
-  assert.equal((await boundary({package:'exec',host:'search.fixture'},'synthetic-wrong-token')).status,401);
-  assert.equal((await boundary({package:'exec',host:'search.fixture',effect:'send'})).status,400);
+  const removed=await fetch(f.base+'/internal/capability/effect-boundary',{method:'POST',headers:{
+    Authorization:'Bearer device','Content-Type':'application/json'},body:JSON.stringify({context,package:'owner-mac',application:'com.tencent.xinWeChat'})});
+  assert.equal(removed.status,404);
 
   const call=f.envelope(owner,'mcp__wechat-mac__wechat_send_text',{
     recipient:'wechat:name:fixture',text:'fixture',owner_requested:true});
@@ -651,7 +637,6 @@ test('execution boundaries block declared send surfaces and preserve first-recip
   await f.runtime.confirmVoice(f.source,{confirmation_id:card.confirmation_id,choice:'approve'});
   assert.equal(f.executed.length,0);
   await f.settled(card.confirmation_id,call);assert.equal(f.executed.length,1);
-  assert.equal((await f.effectCheck(context,effect)).body.status,'send_via_capability');
   const repeat=f.envelope(owner,'mcp__wechat-mac__wechat_send_text',{
     recipient:'wechat:name:fixture',text:'another message',owner_requested:true},'repeat-send');
   assert.ok(['allow','modify'].includes((await f.rpc('decide',repeat)).action));
@@ -689,7 +674,7 @@ test('fake McDonald’s quote and order produce a private checkout card whose st
   const authority=PaymentAuthority.open(payments.directory,{config:payments.config,now:()=>payments.now});
   const f=await fixture(t,['mcd'],authority),owner=await f.owner(),frames:Record<string,any>[]=[];
   const logs:unknown[][]=[];for(const name of ['log','info','warn','error'] as const)t.mock.method(console,name,(...args:unknown[])=>{logs.push(args);});
-  t.after(await f.runtime.watchPayments(f.source,async frame=>{frames.push(frame);},owner.session));
+  cleanupScope(t).defer(await f.runtime.watchPayments(f.source,async frame=>{frames.push(frame);},owner.session));
   const paymentCall=f.envelope(owner,'paios_payment',{},'payment-request');
   const context=(await f.rpc('tool-context',paymentCall)).context;
   const request=await f.runtime.tool('paios_payment',{context,args:{action:'request',purpose:'午饭',app:'麦当劳',budget_yuan:22}}) as {intent_id:string};
@@ -918,7 +903,7 @@ test('Mac approval sends the original request once after parent completion and r
   await f.admission.observeHook({hook:'subagent_stop',payload:{child_session_id:call.session_id,
     child_subagent_id:call.task_id,child_status:'completed',duration_ms:1}});
   const mac=await f.runtime.authenticate('mac'),views:{confirmation_id:string;purpose?:string}[][]=[];
-  const stop=await f.runtime.watchVoiceConfirmations(mac,async pending=>{views.push(pending);},error=>{throw error;});t.after(stop);
+  const stop=await f.runtime.watchVoiceConfirmations(mac,async pending=>{views.push(pending);},error=>{throw error;});cleanupScope(t).defer(stop);
   await until(()=>views,all=>all.some(rows=>rows.some(row=>row.confirmation_id===card.confirmation_id&&row.purpose==='send')));
   await assert.rejects(f.runtime.confirmVoice(mac,{confirmation_id:card.confirmation_id,choice:'approve'}),/VOICE_CONFIRMATION_APP_UPDATE_REQUIRED/);
   assert.equal(f.executed.length,0);
@@ -965,7 +950,7 @@ for(const concurrentReceipt of [false,true])test(`approved send executes once wh
   const [card]=await f.runtime.voiceConfirmations(f.source);assert.ok(card);
   const ledger=f.runtime.capabilityGateway.ledger,carry=ledger.carry.bind(ledger),release=Promise.withResolvers<void>();
   let held=false;
-  t.after(()=>release.resolve());
+  cleanupScope(t).defer(()=>release.resolve());
   ledger.carry=async(binding,rows)=>{
     if(binding.run_id!==owner.run&&!held){held=true;await release.promise;}
     await carry(binding,rows);
@@ -1069,8 +1054,9 @@ test('stopped or unadmitted children cannot obtain or execute a send confirmatio
       assert.equal((await f.rpc('decide',{...fork,tool_name:'read_file',args:{path:'SKILL.md'}})).action,'block');
     }
     const {context}=await f.rpc('tool-context',call);
-    const effect={kind:'send',recipient:'email:fixture@example.com',task_type:'message.text',requested:true};
-    assert.equal((await f.runtime.effectConsent(context,effect)).status,'confirmation_required');
+    const childEntry=await f.runtime.assertNativeToolProfile(context,'default',true);
+    assert.equal((await decideSend({admission:f.admission,storage:f.storage,ownerOrigin:d=>(f.runtime as any).ownerOrigin(d)},
+      childEntry,context,{recipient:'email:fixture@example.com',task_type:'message.text'})).status,'confirmation_required');
     await assert.rejects(f.runtime.tool('paios_payment',{context:{...context,native_call:{...context.native_call,task_id:'unknown-child'}},
       args:{action:'request',purpose:'tea',app:'fixture'}}),/CAPABILITY_RUN_BINDING_REQUIRED/);
     if(stop!=='before-card'){
@@ -1079,7 +1065,7 @@ test('stopped or unadmitted children cannot obtain or execute a send confirmatio
     if(stop==='parent-stop')await f.runtime.cancelRun(f.source,owner.session,owner.processed);
     else assert.equal((await f.rpc('decide',f.rootEnvelope(owner,'delegate_task',{
       action:'stop',subagent_id:call.task_id}))).action,'allow');
-    await assert.rejects(f.runtime.effectConsent(context,effect),/CAPABILITY_RUN_BINDING_REQUIRED/);
+    await assert.rejects(f.runtime.assertNativeToolProfile(context,'default',true),/CAPABILITY_RUN_BINDING_REQUIRED/);
     await assert.rejects(f.runtime.tool('paios_payment',{context,args:{action:'request',purpose:'tea',app:'fixture'}}),
       /CAPABILITY_RUN_BINDING_REQUIRED/);
     if(stop!=='before-card'){
@@ -1107,7 +1093,7 @@ test('a guest child cannot obtain an owner send confirmation',async t=>{
   const decision=await f.rpc('decide',f.envelope(guest,'send_message',{
     action:'send',target:'email:fixture@example.com',message:'hello',owner_requested:true}));
   const {context}=await f.rpc('tool-context',f.envelope(guest,'paios_effect_check',{}));
-  assert.equal((await f.effectCheck(context,{kind:'send',recipient:'email:fixture@example.com',task_type:'message.text',requested:true})).status,403);
+  assert.equal((await f.effectCheck(context,{kind:'send',recipient:'email:fixture@example.com',task_type:'message.text',requested:true})).status,400);
   assert.equal((await f.effectCheck(context,{kind:'send',recipient:'email:fixture@example.com',task_type:'message.text',requested:true},'revoke')).status,403);
   assert.equal(decision.action,'block');assert.equal((await f.runtime.voiceConfirmations(f.source)).length,0);
   assert.equal(f.executed.length,0);
@@ -1129,9 +1115,10 @@ print(json.dumps(server.prepare_call(body['name'],body['args'])))`],
         env:{...process.env,PYTHONPATH:resolve(import.meta.dirname,'../../../../..')+':'+process.env.PAIOS_NATIVE_SOURCE_TEST_ROOT}});
     assert.equal(prepared.status,0,prepared.stderr);return JSON.parse(prepared.stdout);
   };
-  for(const record of records){const scoped={...record,principal_id:'owner',confirmed_by:'owner'};
-    await f.storage.publish('effect-consents',digest(recordScope(scoped)),Buffer.from(canonical(scoped)));}
-  assert.equal((await migrateSendConsents(f.storage,'owner',directory)).migrated,2);
+  for(const [index,task_type] of ['message.text','message.file'].entries()){
+    const scope={principal_id:'owner',kind:'send',recipient:'wechat:name:测试联系人',task_type};
+    await f.storage.publish(SEND_CONSENTS,digest(scope),Buffer.from(canonical({...records[index],...scope,confirmed_by:'owner'})));
+  }
   const bound=await f.owner();
   for(const tool of ['wechat_send_text','wechat_reply','wechat_send_file']){
     const decision=await f.rpc('decide',f.envelope(bound,'mcp__wechat-mac__'+tool,{recipient:'wechat:测试联系人',
@@ -1151,9 +1138,10 @@ print(json.dumps(server.prepare_call(body['name'],body['args'])))`],
   const stranger=await f.rpc('decide',f.envelope(bound,'mcp__wechat-mac__wechat_send_text',{
     recipient:'wechat:另一个人',text:'new-person',owner_requested:true}));
   assert.equal(stranger.action,'block');assert.equal((await f.runtime.voiceConfirmations(f.source)).length,1);
-  const raw=await f.runtime.effectConsent({run_id:bound.run,session_id:bound.session,tool_call_id:'forged-stable-key'},
-    {kind:'send',recipient:'wechat:name:测试联系人',task_type:'message.text',requested:true});
-  assert.equal(raw.status,'confirmation_required');assert.equal(f.executed.length,0);
+  const ungranted=await decideSend({admission:f.admission,storage:f.storage,ownerOrigin:d=>(f.runtime as any).ownerOrigin(d)},
+    undefined,{run_id:bound.run,session_id:bound.session,tool_call_id:'ungranted-stranger'},
+    {recipient:'wechat:name:另一个人',task_type:'message.text'});
+  assert.equal(ungranted.status,'confirmation_required');assert.equal(f.executed.length,0);
 });
 
 test('WeChat approval sends the displayed recipient and content once and reports a title mismatch',async t=>{
@@ -1285,8 +1273,8 @@ test('assembly executes an approved call once during recovery',async t=>{
   }finally{await restored.close();}
 });
 
-test('all eight TS packages share the actual HTTP catalog and trusted context injection',async t=>{
-  const names=['ts-delivery','ts-erasure','ts-health','ts-location','ts-memory','ts-model-settings','ts-personal','ts-schedule'];
+test('nine TS packages share the actual HTTP catalog and trusted context injection',async t=>{
+  const names=['ts-delivery','ts-erasure','ts-health','ts-location','ts-memory','ts-model-settings','ts-personal','ts-schedule','ts-sky-harness'];
   const f=await fixture(t,names),context=await f.owner();let total=0;
   for(const [identity,tool] of f.runtime.capabilityGateway.tools){
     const branch=tool.effect_by_arg&&Object.values(tool.effect_by_arg)[0];
@@ -1296,7 +1284,7 @@ test('all eight TS packages share the actual HTTP catalog and trusted context in
       _context:{run_id:'forged',session_id:'forged',tool_call_id:'forged'}}));
     assert.equal(result.action,'modify',identity);assert.equal(result.args._context.run_id,context.run);total++;
   }
-  assert.equal(total,31);
+  assert.equal(total,34);
   const catalog=await fetch(f.base+'/internal/hermes/gateway/catalog',{headers:{Authorization:'Bearer '+internalToken}}).then(r=>r.json()) as any;
   assert.ok(catalog.tools.includes('paios_health_query'));
 });
@@ -1589,43 +1577,33 @@ test('P3 legacy gate table replays through the HTTP gateway with the owner decis
     f.runtime.capabilityGateway.tools.set(identity,{package:'table',server:'table',name:row.tool,scopes:['owner'],
       effect,target:'$.recipient',task_type,retry:'forbidden',...(effect==='send'?{send_consent:{recipient:'channel' as const,kind:'message.text'}}:{})});
     const gatewayCall=f.envelope(bound,identity,{owner_requested:requested,recipient:target},tool_call_id);
-    let legacy:unknown,error:string|undefined;
-    try{
-      if(remembered){const id='remembered';await f.runtime.effectConsent(context,legacyEffect,true,false,id,{
-        confirmation_id:nativeApprovalId('owner',bound.run,id),confirmed_by:'owner',surface:{device_id:'phone',device_type:'phone'},confirmed_at:new Date().toISOString()});
-        // The equivalence table compares the trigger, using a grant in each implementation's own key schema.
-        const task_id=gatewayCall.task_id,profile=f.admission.find(bound.run,bound.session)!.native_binding.profile;
-        const issued=(await f.runtime.capabilityToolContext(gatewayCall,profile)).context;
-        if(effect!=='send')await f.runtime.effectConsent(issued,legacyEffect,true,false,id,{
-          confirmation_id:nativeApprovalId('owner',bound.run,id),confirmed_by:'owner',surface:{device_id:'phone',device_type:'phone'},confirmed_at:new Date().toISOString()});
-        if(effect==='send'){
-          const requestId=digest({key:digest(['owner',bound.run,task_id,tool_call_id]),context:issued,task_id});
-          const scope={principal_id:'owner',kind,task_type: 'message.text',recipient:target};
-          await f.storage.publish(SEND_CONSENTS,digest(scope),Buffer.from(canonical({...scope,confirmation_id:nativeApprovalId('owner',bound.run,requested?id:requestId),
-            confirmed_by:'owner',confirmed_at:new Date().toISOString()})));
-        }}
-      legacy=await f.runtime.effectConsent(context,legacyEffect);
-    }catch(caught){error=(caught as {code:string}).code;}
+    let send_decision:unknown,error:string|undefined;
+    if(effect==='send'){
+      const ports={admission:f.admission,storage:f.storage,ownerOrigin:(d:any)=>(f.runtime as any).ownerOrigin(d),
+        sendIdentity:{recipient:target,task_type:'message.text'}};
+      const sendCall={recipient:target,task_type:'message.text'};
+      try{
+        if(remembered){const id='remembered';await decideSend(ports,undefined,context,sendCall,true,id,{
+          confirmation_id:nativeApprovalId('owner',bound.run,id),confirmed_by:'owner',surface:{device_id:'phone',device_type:'phone'},confirmed_at:new Date().toISOString()});}
+        send_decision=await decideSend(ports,undefined,context,sendCall);
+      }catch(caught){error=(caught as {code:string}).code;}
+    }
     const wire=await f.rpc('decide',gatewayCall);
     const actual=disposition(wire);
-    cases.push({...row,effect:legacyEffect,manifest_effect:effect,scope_allowed:row.allowed,context,legacy,error,actual,wire,remembered});
+    cases.push({...row,effect:legacyEffect,manifest_effect:effect,scope_allowed:row.allowed,context,send_decision,error,actual,wire,remembered});
   }
   const expected=oracle('decisions',cases);
   const changed=cases.filter((row,i)=>row.actual!==expected[i]);
-  for(const row of changed){
-    // 主人 11-03：只有付款和首次发送确认。
-    assert.notEqual(row.manifest_effect,'send',JSON.stringify(row));assert.equal(row.actual,'allow');
-    row.owner_decision='主人 11-03：只有付款和首次发送确认';
-  }
+  assert.deepEqual(changed,[]);
   assert.equal(cases.length,612);
   if(process.env.PAIOS_WIRING_EVIDENCE)await writeFile(join(process.env.PAIOS_WIRING_EVIDENCE,'p3-gateway-equivalence.json'),
     JSON.stringify({total:612,unchanged:612-changed.length,owner_decided:changed.length,cases:cases.map((row,i)=>({...row,legacy_action:expected[i]}))},null,2));
 });
 
-test('TS 180-cell source table crosses the HTTP gateway and shared HTTP MCP before the original runtime',async t=>{
+test('TS 198-cell source table crosses the HTTP gateway and shared HTTP MCP before the original runtime',async t=>{
   // The new personality tool has no legacy predecessor; its self_change door is covered in personality-runtime.test.ts.
   const f=await tableScopes(t,packageNames.filter(name=>name!=='ts-personality')),schemas=enabledToolSchemas({memory:true,actions:true,ambient:true,visual:true,
-    voiceprint:true,health:true,contacts:true,places:true,movement:true,desktop_queue:true,model_settings:true});
+    voiceprint:true,health:true,contacts:true,reminders:true,scheduled_tasks:true,places:true,movement:true,desktop_queue:true,model_settings:true,sky_harness:true});
   f.runtime.toolSchemas=()=>schemas;
   const catalog=new Map(f.runtime.capabilityGateway.tools),cells:any[]=[];
   const client=new Client({name:'gateway-equivalence',version:'1'});
@@ -1664,8 +1642,8 @@ test('TS 180-cell source table crosses the HTTP gateway and shared HTTP MCP befo
       }
     }
   }finally{await client.close();}
-  assert.equal(cells.length,180);
-  if(process.env.PAIOS_WIRING_EVIDENCE)await writeFile(join(process.env.PAIOS_WIRING_EVIDENCE,'ts-gateway-equivalence.json'),JSON.stringify({total:180,cells},null,2));
+  assert.equal(cells.length,198);
+  if(process.env.PAIOS_WIRING_EVIDENCE)await writeFile(join(process.env.PAIOS_WIRING_EVIDENCE,'ts-gateway-equivalence.json'),JSON.stringify({total:cells.length,cells},null,2));
 });
 
 test('main and delegated memory calls commit, query and forget through the real gateway and PostgreSQL',
@@ -1674,11 +1652,11 @@ test('main and delegated memory calls commit, query and forget through the real 
   const db=await openFixtureDatabase({url:process.env.PAIOS_L3_TEST_DATABASE_URL!,schema,
     migration_file:fileURLToPath(new URL('../../../migrations/0009_hermes_l3.up.sql',import.meta.url))});
   const f=await fixture(t,['ts-memory','ts-erasure'],undefined,false,4<<20,db.l3);
-  t.after(async()=>{await f.runtime.close();await db.pool.query('DROP SCHEMA '+schema+' CASCADE');await db.close();});
+  cleanupScope(t).defer(async()=>{await f.runtime.close();await db.pool.query('DROP SCHEMA '+schema+' CASCADE');await db.close();});
   const client=new Client({name:'memory-owner-regression',version:'1'});
   await client.connect(new StreamableHTTPClientTransport(new URL(f.base+'/internal/capability/mcp'),
     {requestInit:{headers:{Authorization:'Bearer '+internalToken}}}) as Parameters<Client['connect']>[0]);
-  t.after(()=>client.close());
+  cleanupScope(t).defer(()=>client.close());
   let sequence=0;
   async function call(bound:Awaited<ReturnType<typeof f.owner>>,child:boolean,name:string,args:Record<string,unknown>){
     const identity='mcp__platform_ts__'+name,wire=(child?f.envelope:f.rootEnvelope)(bound,identity,args,`memory-${++sequence}`);
@@ -1761,7 +1739,7 @@ test('executor timeout and earlier overdue observation remain operational record
   await f.runtime.configureTimeline({directory:join(f.folder,'timeline')});
   const notices:string[]=[],observations:any[]=[];
   t.mock.method(console,'info',(line:string)=>observations.push(JSON.parse(line)));
-  t.after(await f.runtime.watchCare(f.source,async(_id,text)=>{notices.push(text);return true;}));
+  cleanupScope(t).defer(await f.runtime.watchCare(f.source,async(_id,text)=>{notices.push(text);return true;}));
   const call=f.envelope(bound,'mcp__phone__phone_task',{task_type:'read_app',goal:'Read synthetic status',owner_requested:true});
   const decision=await f.rpc('decide',call),job=decision.args.job_id;
   let running=true;const now=Date.now();
@@ -1793,9 +1771,9 @@ test('executor timeout and earlier overdue observation remain operational record
     poll_interval_ms:5,native_idempotency_retention_ms:86400000,policy_version:'wiring'});
   const restarted=new PersonalAIOSRuntime({storage,native:f.native,admission,output:new OutputAuthority(storage),archive:new RawArchive(storage,1048576),
     sourceAuthority:f.authority,skill:'fixture',max_read_bytes:1048576});
-  t.after(async()=>{await restarted.close();await storage.close();});
+  cleanupScope(t).defer(async()=>{await restarted.close();await storage.close();});
   await restarted.configureTimeline({directory:join(f.folder,'timeline')});
-  t.after(await restarted.watchCare(f.source,async(_id,text)=>{notices.push(text);return true;}));
+  cleanupScope(t).defer(await restarted.watchCare(f.source,async(_id,text)=>{notices.push(text);return true;}));
   for(let i=0;i<2;i++){const view=await restarted.watchdogSnapshot();await restarted.watchdogSync(['owner'],watchdogAlerts(view,Date.now()));}
   assert.equal(notices.filter(text=>text.includes('云手机任务报告了超时')).length,0);
   assert.equal(notices.filter(text=>text.includes('执行器重启')&&text.includes('中断')).length,0);
@@ -1819,10 +1797,10 @@ test('timeout observation survives an initial result-delivery failure',async t=>
     if(fail){fail=false;throw Object.assign(Error('unavailable'),{code:'EIO'});}
     return f.runtime.deliverErrand(result,()=>{});},
     failed:(result,code,at,cause)=>f.runtime.errandDeliveryFailed(result,code,at,cause)});
-  t.after(()=>spool.close());await spool.sweep();await spool.sweep();
+  cleanupScope(t).defer(()=>spool.close());await spool.sweep();await spool.sweep();
   await f.runtime.errandDeliveryFailed({principal_id:'owner',job_id:'job-ffffffffffff',task:'unbound',success:false,answer:'timeout',
     terminal_reason:'timed_out',watchdog_indexed:true,finished_at:new Date().toISOString()},'ERRAND_REPORT_NOT_DELIVERED',new Date().toISOString());
-  const notices:string[]=[];t.after(await f.runtime.watchCare(f.source,async(_id,text)=>{notices.push(text);return true;}));
+  const notices:string[]=[];cleanupScope(t).defer(await f.runtime.watchCare(f.source,async(_id,text)=>{notices.push(text);return true;}));
   const view=await f.runtime.watchdogSnapshot();await f.runtime.watchdogSync(['owner'],watchdogAlerts(view,Date.now()));
   assert.equal(notices.filter(text=>text.includes('云手机任务报告了超时')).length,0);
   assert.ok(observations.some(row=>row.event==='watchdog_observation'&&row.kind==='phone_timeout'));
@@ -1833,7 +1811,7 @@ test('executor snapshots monitor dispatched jobs and exclude historical or undis
   const observations:any[]=[];t.mock.method(console,'info',(line:string)=>observations.push(JSON.parse(line)));
   await f.runtime.configureTimeline({directory:join(f.folder,'timeline')});
   const notices:{principal:string;text:string}[]=[];
-  for(const source of [f.source,other])t.after(await f.runtime.watchCare(source,async(_id,text)=>{notices.push({principal:source.principal_id,text});return true;}));
+  for(const source of [f.source,other])cleanupScope(t).defer(await f.runtime.watchCare(source,async(_id,text)=>{notices.push({principal:source.principal_id,text});return true;}));
   const decide=(goal:string)=>f.rpc('decide',f.envelope(bound,'mcp__phone__phone_task',
     {task_type:'read_app',goal,owner_requested:true}));
   const overdue=(await decide('Read synthetic overdue')).args.job_id;
@@ -1893,7 +1871,7 @@ test('running phone receipts reach their bound ledger without entering terminal 
   await mkdir(dir,{recursive:true});
   const spool=createErrandSpool(dir,error=>{throw error;},{progress:async(principal,running,observations)=>{
     shown.push(...running);await f.runtime.errandProgress(principal,running,()=>{},observations);
-  }});t.after(()=>spool.close());
+  }});cleanupScope(t).defer(()=>spool.close());
   await writeFile(join(dir,`${job}.running.json`),JSON.stringify({principal_id:'owner',job_id:job,title:'read',app:'',
     state:'running',started_at:new Date().toISOString(),step:1,max_steps:20,
     capability_receipt:receipt('accepted',{job:{id:job,revision:2}})}));
@@ -1995,7 +1973,7 @@ test('a failed read waits for its live worker, starts one self-check, and that r
 });
 
 for(const shape of ['direct','list','legacy','imported'] as const)
-test(`a terminal phone result served as ${shape} survives its child's exit without another main report`,{timeout:15000},async t=>{
+test(`a terminal phone result served as ${shape} survives its child's exit without another main report`,{timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
   const f=await fixture(t,['phone'],undefined,true),owner=await f.owner();
   const job=(await f.rpc('decide',f.envelope(owner,'mcp__phone__phone_task',
     {task_type:'read_app',goal:'Read quotes',owner_requested:true},'read'))).args.job_id as string;
@@ -2027,7 +2005,7 @@ test(`a terminal phone result served as ${shape} survives its child's exit witho
     runtime=new PersonalAIOSRuntime({storage:f.storage,native:f.native,admission,output:new OutputAuthority(f.storage),
       archive:new RawArchive(f.storage,1048576),sourceAuthority:f.authority,skill:'fixture',max_read_bytes:1048576,
       automatic_output:{onError:error=>f.errors.push(error)}});
-    t.after(()=>runtime.close());
+    cleanupScope(t).defer(()=>runtime.close());
     const extra:string[]=[];
     const stop=await runtime.watchCare(f.source,async()=>true,undefined,undefined,undefined,
       {deliver:async value=>{extra.push(value.job_id);return true;},progress:async()=>true,reply:async()=>true});
@@ -2056,7 +2034,7 @@ test(`a terminal phone result served as ${shape} survives its child's exit witho
     highest_contiguous_seq:chunk.seq,status:'rendered',observed_at:new Date().toISOString()});
   assert.equal((await runtime.result(f.source,wake.session,value.result.processed_event_id)).result.delivery_status,'rendered');
   const delivered:string[]=[],runs=f.runs.size;
-  t.after(await runtime.watchCare(f.source,async()=>true,undefined,undefined,undefined,
+  cleanupScope(t).defer(await runtime.watchCare(f.source,async()=>true,undefined,undefined,undefined,
     {deliver:async value=>{delivered.push(value.job_id);return true;},progress:async()=>true,reply:async()=>true}));
   assert.equal(await runtime.deliverErrand(result,error=>f.errors.push(error)),'absorbed');
   assert.equal(await runtime.deliverErrand(result,error=>f.errors.push(error)),'absorbed');
@@ -2066,7 +2044,7 @@ test(`a terminal phone result served as ${shape} survives its child's exit witho
 });
 
 for(const mode of ['unserved','unserved_completion','unknown_completion','unknown_child','payment_intent','payment_reconciliation','payment_unknown'] as const)
-test(`a phone result reaches the main report once: ${mode}`,{timeout:60000},async t=>{
+test(`a phone result reaches the main report once: ${mode}`,{timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
   const f=await fixture(t,['phone'],undefined,true),owner=await f.owner();
   const job=(await f.rpc('decide',f.envelope(owner,'mcp__phone__phone_task',
     {task_type:'read_app',goal:'Read quotes',owner_requested:true},'read'))).args.job_id as string;
@@ -2121,7 +2099,7 @@ test(`a phone result reaches the main report once: ${mode}`,{timeout:60000},asyn
   }
   let mainReports=0;
   const reported=Promise.withResolvers<Awaited<ReturnType<typeof f.runtime.result>>>();
-  t.after(await f.runtime.watchCare(f.source,async()=>true,undefined,undefined,undefined,{
+  cleanupScope(t).defer(await f.runtime.watchCare(f.source,async()=>true,undefined,undefined,undefined,{
     deliver:async value=>{
       const accepted=await f.runtime.submitErrand({schema_version:'paios.event.v1',event_id:`errand:${value.job_id}`,
         device_id:f.source.device_id,device_type:f.source.device_type,captured_at:value.finished_at,source:{channel:f.source.channel},
@@ -2215,6 +2193,7 @@ test('HTTP spend uses the actual payment authority, requires a new signed decisi
   assert.equal(payments.authority.store.getPayment(second)!.state,'paid');
   assert.equal((await f.runtime.voiceConfirmations(f.source)).length,0,'ordinary effect cards never stand in for payment');
   assert.deepEqual(await f.storage.list('effect-consents'),[]);
+  assert.deepEqual(await f.storage.list(SEND_CONSENTS),[]);
 });
 
 for(const status of ['failed','error','timeout','timed_out','interrupted'] as const)
@@ -2280,7 +2259,7 @@ test('a live child retains its admitted phone identity after the parent ends',as
   const decision=await f.rpc('decide',phone);assert.equal(decision.action,'modify');
 });
 
-for(const legacy of [false,true,'unbound','root'] as const)test(`selfcheck phone result follows child receipt and end evidence, legacy=${legacy}`,{timeout:60000},async t=>{
+for(const legacy of [false,true,'unbound','root'] as const)test(`selfcheck phone result follows child receipt and end evidence, legacy=${legacy}`,{timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
   const f=await fixture(t,['phone'],undefined,true),owner=await f.owner();
   const admitted=await f.runtime.scheduledTask({principal_id:'owner',device_id:'phone',job_id:'failed-phone',
     occurrence_id:'selfcheck-once',captured_at:new Date().toISOString(),prompt:'Check source evidence',skills:['personal_aios:failure-selfcheck'],
@@ -2310,7 +2289,7 @@ for(const legacy of [false,true,'unbound','root'] as const)test(`selfcheck phone
   await f.rpc('receipt',{...status,result:to_mcp_result(terminal),status:'success',duration_ms:1,error_type:null,error_message:null});
   let mainReports=0;
   const reported=Promise.withResolvers<Awaited<ReturnType<typeof f.runtime.result>>>();
-  t.after(await f.runtime.watchCare(f.source,async()=>true,undefined,undefined,undefined,{
+  cleanupScope(t).defer(await f.runtime.watchCare(f.source,async()=>true,undefined,undefined,undefined,{
     deliver:async value=>{
       const accepted=await f.runtime.submitErrand({schema_version:'paios.event.v1',event_id:`errand:${value.job_id}`,
         device_id:f.source.device_id,device_type:f.source.device_type,captured_at:value.finished_at,source:{channel:f.source.channel},
@@ -2419,7 +2398,7 @@ test('tree stop cancels the original worker phone job and waits for its terminal
     poll_interval_ms:5,native_idempotency_retention_ms:86400000,policy_version:'wiring'});
   const restored=new PersonalAIOSRuntime({storage:f.storage,native:f.native,admission,output:new OutputAuthority(f.storage),
     archive:new RawArchive(f.storage,1048576),sourceAuthority:f.authority,skill:'fixture',max_read_bytes:1048576});
-  t.after(()=>restored.close());await restored.wireCapabilities({enabled:['phone'],gateway:['phone']});
+  cleanupScope(t).defer(()=>restored.close());await restored.wireCapabilities({enabled:['phone'],gateway:['phone']});
   await admission.recover();await restored.reconcileDelegations();
   assert.equal((await restored.cancelRun(f.source,owner.session,owner.processed)).status,'cancelled');
   assert.deepEqual(calls.map(call=>call.tool_name),['mcp__phone__phone_cancel','mcp__phone__phone_status']);
@@ -2442,13 +2421,16 @@ test('an old-shaped unrelated card cannot disable the real legacy slot scan',asy
 });
 
 test('the real tools HTTP boundary rejects an authenticated child context after its hook turn ends',async t=>{
-  const f=await fixture(t,[]),owner=await f.owner();
+  const f=await fixture(t,['messaging']),native=f.native.capability.bind(f.native);
+  f.native.capability=async(op,body:any)=>op==='resolve-send-recipient'?
+    {target:'wechat:name:测试联系人',legacy_recipients:['wechat:测试联系人']}:native(op,body);
+  const owner=await f.owner('revoke-active','把给测试联系人发微信的授权取消');
   const call=f.envelope(owner,'paios_open_reply',{},'ended-provider-tool');
   const {context}=await f.rpc('tool-context',call);
   const contextRoutes=['/effect-consent','/schedule-context','/phone-task-context'];
   const requestContext=(route:string)=>fetch(f.base+'/internal/hermes'+route,{method:'POST',headers:{
     'Content-Type':'application/json',Authorization:'Bearer '+deriveNativeProfileKey(internalToken,'default')},
-    body:JSON.stringify({context,...(route==='/effect-consent'?{effect:{kind:'login',task_type:'active-context',requested:true}}:{})})});
+    body:JSON.stringify({context,...(route==='/effect-consent'?{action:'revoke',effect:{kind:'send',recipient:'wechat:测试联系人',task_type:'message.text',requested:true}}:{})})});
   for(const route of contextRoutes){const active=await requestContext(route);assert.equal(active.status,200,await active.text());}
   await f.runtime.capabilityHook({hook:'on_session_end',payload:{session_id:call.session_id,task_id:call.task_id,
     turn_id:call.turn_id,interrupted:false}});
@@ -2480,8 +2462,8 @@ test('an approved phone job joins the original task tree before its first receip
     if(args[0]==='execute'){const body=args[1] as any;
       if(body.tool_name.endsWith('__phone_cancel')){cancelled.push(body.args.job_id);
         return to_mcp_result(receipt('unknown',{job:{id:body.args.job_id,revision:1},status:{reason_code:'cancel_pending'}}));}
-      jobId=body.args.job_id;jobRun=(await f.storage.read('errand-origins',digest({principal_id:'owner',job_id:jobId}))).toString();
-      jobRun=JSON.parse(jobRun).run_id;entered=true;await release.promise;}return execute(...args);
+      jobId=body.args.job_id;jobRun=(await f.runtime.workRecords()).get('owner',body.args.job_id)!.run_id;
+      entered=true;await release.promise;}return execute(...args);
   });
   try {
     await f.runtime.confirmVoice(f.source,{confirmation_id:cards[0]!.confirmation_id,choice:'approve'});
@@ -2575,7 +2557,7 @@ for(const outcome of ['blocked','error','paused','partial','sync-refused','sync-
     outcome==='missing'?'unknown':'already_terminal');
   if(outcome==='sync-unknown'){
     const warnings:string[]=[];
-    t.after(await f.runtime.watchCare(f.source,async(_id,text)=>{warnings.push(text);return true;}));
+    cleanupScope(t).defer(await f.runtime.watchCare(f.source,async(_id,text)=>{warnings.push(text);return true;}));
     await Promise.all([f.runtime.reconcileDelegations(),f.runtime.reconcileDelegations()]);
     assert.deepEqual(warnings,[]);assert.equal((await f.storage.list('native-completion-unknown')).length,1);
   }
@@ -2705,7 +2687,7 @@ test('full native delegate pool queues the original task until a slot is release
     poll_interval_ms:5,native_idempotency_retention_ms:86400000,policy_version:'wiring'});
   const runtime=new PersonalAIOSRuntime({storage:f.storage,native:f.native,admission,output:new OutputAuthority(f.storage),
     archive:new RawArchive(f.storage,1048576),sourceAuthority:f.authority,skill:'fixture',max_read_bytes:1048576});
-  t.after(()=>runtime.close());await admission.recover();
+  cleanupScope(t).defer(()=>runtime.close());await admission.recover();
   assert.deepEqual(await runtime.capabilityCall('decide',second),queued);
   f.native.messages=async session=>session===owner.session?[{id:12,role:'user',display_kind:'async_delegation_complete',
     content:`[ASYNC DELEGATION COMPLETE — ${unit}]\nA background subagent finished.\nresult`,timestamp:Date.now()/1000}]:[];
@@ -2765,7 +2747,7 @@ test('a lost delegate observation recovers its original dispatch after restart',
     poll_interval_ms:5,native_idempotency_retention_ms:86400000,policy_version:'wiring'});
   const runtime=new PersonalAIOSRuntime({storage:f.storage,native:f.native,admission,output:new OutputAuthority(f.storage),
     archive:new RawArchive(f.storage,1048576),sourceAuthority:f.authority,skill:'fixture',max_read_bytes:1048576});
-  t.after(()=>runtime.close());await admission.recover();
+  cleanupScope(t).defer(()=>runtime.close());await admission.recover();
   await runtime.tool('paios_open_reply',{context:{run_id:owner.run,session_id:owner.session,tool_call_id:'finish-lost-pool'},args:{reply_mode:'none'}});
   f.runs.get(owner.run)!.status='completed';await until(()=>!admission.find(owner.run),Boolean);
   await runtime.reconcileDelegations();
@@ -2799,7 +2781,7 @@ test('a lost queue decision cannot wake an unacknowledged request',async t=>{
   await f.runtime.close();
   const admission=new RunAdmission(f.storage,f.native,{max_pending_events:12,max_pending_bytes:1048576,max_event_age_ms:60000,
     poll_interval_ms:5,native_idempotency_retention_ms:86400000,policy_version:'wiring'});
-  t.after(()=>admission.close());await admission.recover();
+  cleanupScope(t).defer(()=>admission.close());await admission.recover();
   f.native.messages=async session=>session===owner.session?[{id:13,role:'tool',tool_name:'delegate_task',
     tool_call_id:second.tool_call_id,content:JSON.stringify({error:JSON.stringify({status:'queued',...queued})}),timestamp:Date.now()/1000}]:[];
   assert.deepEqual((await admission.delegateOffers((await admission.nativeCompletions()).completions)).map(row=>row.item.queue_id),[queued.queue_id]);
@@ -3010,7 +2992,7 @@ test(`native-completion report obligation handles ${mode} on the owner timeline`
   if(mode.startsWith('payment_')){
     const payDir=await mkdtemp(join(tmpdir(),'cap-pay-'));
     payment=PaymentAuthority.open(payDir);
-    t.after(async()=>{await payment!.close();await rm(payDir,{recursive:true,force:true});});
+    cleanupScope(t).defer(()=>rm(payDir,{recursive:true,force:true}));cleanupScope(t).defer(async()=>{await payment!.close();});
   }
   const f=await fixture(t,[],payment,true,4<<20,undefined,mode==='pre_accept'?{max_attempts:1,initial_backoff_ms:1,max_backoff_ms:1}:undefined);
   await f.runtime.configureTimeline({directory:join(f.folder,'timeline')});
@@ -3032,7 +3014,7 @@ test(`native-completion report obligation handles ${mode} on the owner timeline`
   if(mode==='pre_accept'){
     const origCreate=f.native.create.bind(f.native);
     f.native.create=async()=>{throw new NativeNotAcceptedError('gateway_draining',0);};
-    t.after(()=>{f.native.create=origCreate;});
+    cleanupScope(t).defer(()=>{f.native.create=origCreate;});
     await f.runtime.reconcileDelegations();
     const wakeD=await until(async()=>(await Promise.all((await f.storage.list('processed-events')).map(async k=>
       JSON.parse(Buffer.from(await f.storage.read('processed-events',k)).toString())))).find(row=>row.content.app_event?.native_completion?.unit===unit),Boolean);
@@ -3172,7 +3154,7 @@ test('native completion wakes once, waits for model observation, and replays unt
     poll_interval_ms:5,native_idempotency_retention_ms:86400000,policy_version:'wiring'});
   const restored=new PersonalAIOSRuntime({storage:f.storage,native:f.native,admission,output:new OutputAuthority(f.storage),
     archive:new RawArchive(f.storage,1048576),sourceAuthority:f.authority,skill:'fixture',max_read_bytes:1048576});
-  t.after(()=>restored.close());await admission.recover();
+  cleanupScope(t).defer(()=>restored.close());await admission.recover();
   const replay:string[]=[],stopReplay=await watch(restored,replay);
   await Promise.all([restored.reconcileDelegations(),restored.reconcileDelegations()]);
   assert.deepEqual(await until(()=>replay,rows=>rows.length>0),[wake.d.processed_event_id]);assert.equal(f.runs.size,4);
@@ -3183,7 +3165,7 @@ test('native completion wakes once, waits for model observation, and replays unt
   await restored.acknowledge(f.source,follow.session,wake.d.processed_event_id,{output_id:chunk.output_id,reply_id:chunk.reply_id,
     target_device_id:chunk.target_device_id,route_version:chunk.route_version,reply_epoch:chunk.reply_epoch,
     highest_contiguous_seq:value.text_chunk_count,status:'rendered',observed_at:new Date().toISOString()});
-  stopReplay();const after:string[]=[],stopAfter=await watch(restored,after);t.after(stopAfter);
+  stopReplay();const after:string[]=[],stopAfter=await watch(restored,after);cleanupScope(t).defer(stopAfter);
   await restored.reconcileDelegations();assert.deepEqual(after,[]);assert.deepEqual(replay,[wake.d.processed_event_id]);
 });
 
@@ -3208,7 +3190,7 @@ test('two native completion deliveries recover concurrently without crossing ses
     poll_interval_ms:5,native_idempotency_retention_ms:86400000,policy_version:'wiring'});
   const restored=new PersonalAIOSRuntime({storage:f.storage,native:f.native,admission,output:new OutputAuthority(f.storage),
     archive:new RawArchive(f.storage,1048576),sourceAuthority:f.authority,skill:'fixture',max_read_bytes:1048576});
-  t.after(()=>restored.close());await admission.recover();
+  cleanupScope(t).defer(()=>restored.close());await admission.recover();
   await Promise.all([restored.reconcileDelegations(),restored.reconcileDelegations()]);
   const wakes=await until(()=>[...f.runs.keys()].map(run=>admission.find(run)).filter(entry=>
     (entry?.d.content.app_event as any)?.native_completion),rows=>rows.length===2);
@@ -3312,7 +3294,7 @@ test('a lost main observation is unknown and never causes another model wake',as
     content:`[ASYNC DELEGATION COMPLETE — ${id}]\nA background subagent finished.\nprivate result`,timestamp:Date.now()/1000})):[];
   await f.runtime.tool('paios_open_reply',{context:{run_id:owner.run,session_id:owner.session,tool_call_id:'finish'},args:{reply_mode:'none'}});
   f.runs.get(owner.run)!.status='completed';await until(()=>!f.admission.find(owner.run),Boolean);
-  t.after(await f.runtime.watchCare(f.source,async(_id,text)=>{warnings.push(text);return true;}));
+  cleanupScope(t).defer(await f.runtime.watchCare(f.source,async(_id,text)=>{warnings.push(text);return true;}));
   await f.runtime.reconcileDelegations();
   const wake=await until(()=>[...f.runs.keys()].map(run=>f.admission.find(run)).find(entry=>
     (entry?.d.content.app_event as any)?.native_completion?.unit===unit),Boolean);
@@ -3341,7 +3323,7 @@ test('a lost main observation is unknown and never causes another model wake',as
     poll_interval_ms:5,native_idempotency_retention_ms:86400000,policy_version:'wiring'});
   const restored=new PersonalAIOSRuntime({storage:f.storage,native:f.native,admission,output:new OutputAuthority(f.storage),
     archive:new RawArchive(f.storage,1048576),sourceAuthority:f.authority,skill:'fixture',max_read_bytes:1048576});
-  t.after(()=>restored.close());await admission.recover();
+  cleanupScope(t).defer(()=>restored.close());await admission.recover();
   await restored.reconcileDelegations();assert.equal(f.runs.size,3);
 });
 
@@ -3361,7 +3343,7 @@ test('a user turn that receives sibling completions retires the queued wake',asy
   f.runs.get(owner.run)!.status='completed';await until(()=>!f.admission.find(owner.run),Boolean);
   const user=await f.owner(owner.session),received:string[]=[];
   // The phone takes the offer and then leaves: its delivery never settles, and the delegation sweep must not wait for it.
-  t.after(await f.runtime.watchCare(f.source,async()=>true,undefined,undefined,undefined,undefined,undefined,
+  cleanupScope(t).defer(await f.runtime.watchCare(f.source,async()=>true,undefined,undefined,undefined,undefined,undefined,
     {session:owner.session,event:async accepted=>{received.push(accepted.processed_event.processed_event_id);await new Promise(()=>{});}}));
   await Promise.all([f.runtime.reconcileDelegations(),f.runtime.reconcileDelegations()]);assert.equal(f.runs.size,2);
   const rows=await Promise.all((await f.storage.list('processed-events')).map(async key=>
@@ -3392,7 +3374,7 @@ test('a finished worker without a native completion row remains unknown and is n
     child_session_id:child.session_id,child_subagent_id:child.task_id,child_status:'completed',duration_ms:1}});
   await f.runtime.tool('paios_open_reply',{context:{run_id:owner.run,session_id:owner.session,tool_call_id:'finish'},args:{reply_mode:'none'}});
   f.runs.get(owner.run)!.status='completed';await until(()=>!f.admission.find(owner.run),Boolean);
-  t.after(await f.runtime.watchCare(f.source,async(_id,text)=>{warnings.push(text);return true;}));
+  cleanupScope(t).defer(await f.runtime.watchCare(f.source,async(_id,text)=>{warnings.push(text);return true;}));
   const now=Date.now;Date.now=()=>now()+60001;
   try{await f.runtime.reconcileDelegations();await f.runtime.reconcileDelegations();}finally{Date.now=now;}
   assert.equal(f.runs.size,1);assert.deepEqual(warnings,[]);assert.equal((await f.storage.list('native-completion-missing')).length,1);
@@ -3448,7 +3430,7 @@ test('an older unmonitored run remains unknown after restart',async t=>{
     poll_interval_ms:5,native_idempotency_retention_ms:86400000,policy_version:'wiring'});
   const restored=new PersonalAIOSRuntime({storage:f.storage,native:f.native,admission,output:new OutputAuthority(f.storage),
     archive:new RawArchive(f.storage,1048576),sourceAuthority:f.authority,skill:'fixture',max_read_bytes:1048576});
-  t.after(()=>restored.close());await admission.recover();
+  cleanupScope(t).defer(()=>restored.close());await admission.recover();
   assert.equal((await restored.cancelRun(f.source,owner.session,owner.processed)).status,'unknown');
 });
 
@@ -3851,7 +3833,7 @@ test('restart routes a persisted cross-session amendment by its original identit
     poll_interval_ms:5,native_idempotency_retention_ms:86400000,policy_version:'wiring'});
   const runtime=new PersonalAIOSRuntime({storage:f.storage,native:f.native,admission,output:new OutputAuthority(f.storage),
     archive:new RawArchive(f.storage,1048576),sourceAuthority:f.authority,skill:'fixture',max_read_bytes:1048576});
-  t.after(()=>runtime.close());await admission.recover();
+  cleanupScope(t).defer(()=>runtime.close());await admission.recover();
   await runtime.reconcileDelegations();await runtime.reconcileDelegations();
   const delivered=await until(()=>[...f.runs.keys()].map(run=>admission.find(run)).find(entry=>
     (entry?.d.content.app_event as any)?.amendment?.amendment_id===intent.amendment_id),Boolean);
@@ -3916,7 +3898,7 @@ test('amendments stay bound to one original child and retire only on its model r
     poll_interval_ms:5,native_idempotency_retention_ms:86400000,policy_version:'wiring'});
   const resumed=new PersonalAIOSRuntime({storage:f.storage,native:f.native,admission:restored,output:new OutputAuthority(f.storage),
     archive:new RawArchive(f.storage,1048576),sourceAuthority:f.authority,skill:'fixture',max_read_bytes:1048576});
-  t.after(()=>resumed.close());
+  cleanupScope(t).defer(()=>resumed.close());
   await resumed.capabilityHook({hook:'post_api_request',payload:{...retry.payload,request_user_texts:undefined}});
   const receipt=await restored.reconcileAmendment('owner',followup.session,intent.amendment_id);
   assert.equal(receipt.status,'processed');assert.equal(receipt.child_id,child.task_id);assert.equal(receipt.seq,intent.seq);
@@ -4065,7 +4047,7 @@ test('exec manifest identity injection binds main and child calls through receip
 test('meeting read_deck discovery crosses the package producer, capability gateway and platform without a fabricated target',async t=>{
   const f=await fixture(t,['meeting-assistant']),session='meeting-package-discovery';
   const devices=await Promise.all(['device','mac','glasses'].map(token=>f.runtime.authenticate(token)));
-  for(const device of devices)t.after(await f.runtime.watchCare(device,async()=>true,undefined,undefined,undefined,undefined,undefined,{session,deliver:async()=>{}}));
+  for(const device of devices)cleanupScope(t).defer(await f.runtime.watchCare(device,async()=>true,undefined,undefined,undefined,undefined,undefined,{session,deliver:async()=>{}}));
   await f.runtime.wearState(devices[2]!,true);
   const {readFileSync}=await import('node:fs'),{execFile}=await import('node:child_process'),{promisify}=await import('node:util');
   const demo=JSON.parse(readFileSync(new URL('../../../../../capability/packages/meeting-assistant/tests/demo.json',import.meta.url),'utf8')),

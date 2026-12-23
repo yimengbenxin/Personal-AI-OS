@@ -56,7 +56,7 @@ struct RideState: Codable, Sendable {
     let started_by: String
     var summary: RideSummary? = nil
 }
-struct NavStep: Codable, Sendable {
+struct NavStep: Codable, Equatable, Sendable {
     let index: Int
     let maneuver: String
     let instruction: String
@@ -65,7 +65,7 @@ struct NavStep: Codable, Sendable {
     let duration_s: Double
     let polyline: [MoveCoordinate]
 }
-struct NavRoute: Codable, Sendable {
+struct NavRoute: Codable, Equatable, Sendable {
     let nav_id: String
     let revision: Int
     let mode: String
@@ -73,7 +73,32 @@ struct NavRoute: Codable, Sendable {
     let total_m: Double
     let total_s: Double
     let steps: [NavStep]
-    struct Destination: Codable, Sendable { let name: String; let lat: Double; let lng: Double }
+    struct Destination: Codable, Equatable, Sendable { let name: String; let lat: Double; let lng: Double }
+}
+enum AmapNavigationHandoff {
+    static func routeURL(for route: NavRoute) -> URL? {
+        let destination = route.destination
+        guard destination.lat.isFinite, destination.lng.isFinite,
+              abs(destination.lat) <= 90, abs(destination.lng) <= 180 else { return nil }
+        let mode: String
+        switch route.mode {
+        case "walking": mode = "2"
+        case "bicycling": mode = "3"
+        default: mode = "0"
+        }
+        var components = URLComponents()
+        components.scheme = "iosamap"
+        components.host = "path"
+        components.queryItems = [
+            URLQueryItem(name: "sourceApplication", value: "yimi"),
+            URLQueryItem(name: "dlat", value: String(destination.lat)),
+            URLQueryItem(name: "dlon", value: String(destination.lng)),
+            URLQueryItem(name: "dname", value: destination.name),
+            URLQueryItem(name: "dev", value: "1"),
+            URLQueryItem(name: "t", value: mode)
+        ]
+        return components.url
+    }
 }
 struct NavProgress: Codable, Sendable {
     let nav_id: String
@@ -92,6 +117,7 @@ struct NavState: Encodable, Sendable {
     let state: String
     let at: Date
     var position: MoveCoordinate? = nil
+    var revision: Int? = nil
 }
 struct MoveFrame: Encodable, Sendable {
     let ride_id: String?
@@ -117,6 +143,13 @@ enum MoveEvent: Encodable, Sendable {
 }
 
 struct RideStatistics: Codable, Sendable {
+    static let maxPlausibleFallbackJumpKmh = 150.0
+    static let maxWireSpeedKmh = 300.0
+    static let maxWireDistanceM = 1_000_000_000.0
+    static let maxWireDurationS = 31_536_000.0
+    static let maxWireAccumulated = 1_000_000.0
+    static let wireHeartRateRange = 20.0...260.0
+
     let startedAt: Date
     private var previous: MoveFix?
     private var speeds: [Double] = []
@@ -143,7 +176,16 @@ struct RideStatistics: Codable, Sendable {
         if let previous {
             let seconds = fix.at.timeIntervalSince(previous.at)
             if seconds > 0, seconds <= 5 {
-                let speed = intervalSpeed ?? previous.position.coordinate.distance(to: fix.position.coordinate) / seconds * 3.6
+                let speed: Double
+                if let intervalSpeed {
+                    speed = intervalSpeed
+                } else {
+                    let fallbackSpeed = previous.position.coordinate.distance(to: fix.position.coordinate) / seconds * 3.6
+                    guard fallbackSpeed.isFinite, fallbackSpeed <= Self.maxPlausibleFallbackJumpKmh else {
+                        loseFix(); return
+                    }
+                    speed = fallbackSpeed
+                }
                 let meters = speed / 3.6 * seconds
                 distance += meters
                 maximum = max(maximum, speed)
@@ -152,7 +194,7 @@ struct RideStatistics: Codable, Sendable {
         }
         previous = fix
         intervalSpeed = nil
-        if let speed = fix.speedKmh, speed.isFinite, speed >= 0 {
+        if let speed = fix.speedKmh, speed.isFinite, (0...Self.maxWireSpeedKmh).contains(speed) {
             speeds.append(speed); if speeds.count > 3 { speeds.removeFirst() }
             let accepted = speeds.count == 3 ? speeds.sorted()[1] : speed
             intervalSpeed = accepted
@@ -175,7 +217,7 @@ struct RideStatistics: Codable, Sendable {
         // Only old version-1 packets use the envelope date as the sample date.
         let sampleAt = metric.heartRateSampleAt ?? metric.observedAt
         guard let heart = metric.heartRateBPM,
-              heart.isFinite, heart > 0, sampleAt >= startedAt, sampleAt <= metric.observedAt,
+              heart.isFinite, Self.wireHeartRateRange.contains(heart), sampleAt >= startedAt, sampleAt <= metric.observedAt,
               lastHeart.map({ sampleAt > $0.at }) ?? true else { return }
         if let lastHeart {
             let seconds = min(WatchCyclingMetricEnvelope.freshnessInterval, sampleAt.timeIntervalSince(lastHeart.at))
@@ -185,25 +227,45 @@ struct RideStatistics: Codable, Sendable {
         heartMax = max(heartMax ?? heart, heart)
     }
     mutating func loseWatch() { watch = nil }
+    private static func clamp(_ value: Double, max upper: Double) -> Double {
+        value.isFinite ? min(upper, max(0, value)) : 0
+    }
+    private static func clampOptional(_ value: Double?, max upper: Double) -> Double? {
+        guard let value, value.isFinite else { return nil }
+        return min(upper, max(0, value))
+    }
+    private static func validHeartRate(_ value: Double?) -> Double? {
+        guard let value, value.isFinite, wireHeartRateRange.contains(value) else { return nil }
+        return value
+    }
     func metrics(at date: Date, cadence: Double?) -> RideMetrics {
-        var result = RideMetrics(speed_kmh: speedKmh, avg_kmh: average, max_kmh: maximum,
-            distance_m: distance, moving_s: moving, elapsed_s: max(0, date.timeIntervalSince(startedAt)), elev_gain_m: elevationGain)
-        result.speed_sample_at = speedSampleAt
-        result.hr_bpm = lastHeart?.value; result.hr_sample_at = lastHeart?.at
+        let speed = Self.clampOptional(speedKmh, max: Self.maxWireSpeedKmh)
+        var result = RideMetrics(speed_kmh: speed, avg_kmh: Self.clamp(average, max: Self.maxWireSpeedKmh),
+            max_kmh: Self.clamp(maximum, max: Self.maxWireSpeedKmh), distance_m: Self.clamp(distance, max: Self.maxWireDistanceM),
+            moving_s: Self.clamp(moving, max: Self.maxWireDurationS),
+            elapsed_s: Self.clamp(date.timeIntervalSince(startedAt), max: Self.maxWireDurationS),
+            elev_gain_m: Self.clampOptional(elevationGain, max: Self.maxWireAccumulated))
+        result.speed_sample_at = speed == nil ? nil : speedSampleAt
+        if let hr = Self.validHeartRate(lastHeart?.value) { result.hr_bpm = hr; result.hr_sample_at = lastHeart?.at }
         if let watch, WatchCyclingMetricEnvelope.isFresh(watch.observedAt, at: date) {
-            result.kcal = watch.activeEnergyKcal
+            result.kcal = Self.clampOptional(watch.activeEnergyKcal, max: Self.maxWireAccumulated)
         }
-        if let intervalSpeed, intervalSpeed > 5, let cadence { result.cadence_rpm = cadence; result.cadence_source = "pocket_estimate" }
+        if let intervalSpeed, intervalSpeed > 5, let cadence = Self.clampOptional(cadence, max: Self.maxWireSpeedKmh) {
+            result.cadence_rpm = cadence; result.cadence_source = "pocket_estimate"
+        }
         return result
     }
     func summary(at date: Date) -> RideSummary {
         let tail = lastHeart.map { min(WatchCyclingMetricEnvelope.freshnessInterval, max(0, date.timeIntervalSince($0.at))) } ?? 0
         let duration = heartDuration + tail
         let heartAverage = duration > 0 ? (heartIntegral + (lastHeart?.value ?? 0) * tail) / duration : lastHeart?.value
-        return RideSummary(started_at: startedAt, ended_at: date, distance_m: distance, moving_s: moving,
-            elapsed_s: max(0, date.timeIntervalSince(startedAt)), avg_kmh: average, max_kmh: maximum,
-            elev_gain_m: elevationGain, kcal: watch?.activeEnergyKcal,
-            hr_avg: heartAverage, hr_max: heartMax)
+        return RideSummary(started_at: startedAt, ended_at: date, distance_m: Self.clamp(distance, max: Self.maxWireDistanceM),
+            moving_s: Self.clamp(moving, max: Self.maxWireDurationS),
+            elapsed_s: Self.clamp(date.timeIntervalSince(startedAt), max: Self.maxWireDurationS),
+            avg_kmh: Self.clamp(average, max: Self.maxWireSpeedKmh), max_kmh: Self.clamp(maximum, max: Self.maxWireSpeedKmh),
+            elev_gain_m: Self.clampOptional(elevationGain, max: Self.maxWireAccumulated),
+            kcal: Self.clampOptional(watch?.activeEnergyKcal, max: Self.maxWireAccumulated),
+            hr_avg: Self.validHeartRate(heartAverage), hr_max: Self.validHeartRate(heartMax))
     }
 }
 
@@ -257,11 +319,16 @@ struct NavigationFollower: Codable, Sendable {
     init(route: NavRoute) { self.route = route }
     mutating func loseFix() { offFixes = 0 }
     mutating func update(_ fix: MoveFix, countOffRouteFix: Bool = true) -> String? {
+        let accuracy = fix.position.accuracy_m
+        guard accuracy.isFinite, accuracy >= 0, accuracy <= 100 else { offFixes = 0; return nil }
+        let precise = accuracy <= 20
         let coordinate = fix.position.coordinate
-        if coordinate.distance(to: MoveCoordinate(lat: route.destination.lat, lng: route.destination.lng)) <= 25 { return "arrived" }
+        if precise, coordinate.distance(to: MoveCoordinate(lat: route.destination.lat, lng: route.destination.lng)) <= 25 { return "arrived" }
         let projections = route.steps.map { project(coordinate, onto: $0.polyline) }
         var state: String?
-        if projections.map(\.distance).min()! > 40 {
+        if !precise {
+            offFixes = 0
+        } else if projections.map(\.distance).min()! > 40 {
             if countOffRouteFix { offFixes += 1 }
             if offFixes >= 3, !offReported { offReported = true; state = "off_route" }
         } else {
@@ -275,10 +342,12 @@ struct NavigationFollower: Codable, Sendable {
         let unscaled = toTurn + route.steps.dropFirst(step + 1).reduce(0) { $0 + $1.distance_m }
         let length = route.steps.reduce(0) { $0 + $1.distance_m }
         let remaining = length > 0 ? route.total_m * unscaled / length : 0
+        let totalPoints = route.steps.reduce(0) { $0 + $1.polyline.count }
+        let offset = route.steps.prefix(step).reduce(0) { $0 + $1.polyline.count }
         progress = NavProgress(nav_id: route.nav_id, revision: route.revision, step_index: current.index,
             maneuver: current.maneuver, distance_to_maneuver_m: toTurn, road: current.road,
             remaining_m: remaining, remaining_s: route.total_m > 0 ? route.total_s * remaining / route.total_m : 0,
-            route_segment_index: max(0, route.steps.prefix(step).reduce(0) { $0 + $1.polyline.count } + projections[step].segment),
+            route_segment_index: max(0, min(max(0, totalPoints - 2), offset + projections[step].segment)),
             segment_fraction: projections[step].segmentFraction)
         return state
     }
@@ -399,6 +468,7 @@ struct MoveSession: Codable, Sendable {
         var events = navigation?.route.nav_id != route.nav_id ? stopNavigation(at: date) : []
         if !isActive { sequence = 0; fix = nil }
         navigation = NavigationFollower(route: route)
+        events.append(.navState(NavState(nav_id: route.nav_id, state: "started", at: date, revision: route.revision)))
         if let fix { events += advanceNavigation(fix, countOffRouteFix: false) }
         return events
     }
@@ -409,10 +479,20 @@ struct MoveSession: Codable, Sendable {
     }
     mutating func observe(_ fix: MoveFix) -> [MoveEvent] {
         guard isActive else { return [] }
-        guard fix.position.accuracy_m >= 0, fix.position.accuracy_m <= 20 else { ride?.loseFix(); navigation?.loseFix(); return [] }
+        guard CLLocationCoordinate2DIsValid(CLLocationCoordinate2D(latitude: fix.position.lat, longitude: fix.position.lng)) else {
+            loseFix(); return []
+        }
+        let accuracy = fix.position.accuracy_m
+        guard accuracy.isFinite, accuracy >= 0, accuracy <= 100 else { ride?.loseFix(); navigation?.loseFix(); return [] }
+        let precise = accuracy <= 20
+        let usableForNavigation = navigation != nil && accuracy <= 100
+        guard precise || usableForNavigation else { ride?.loseFix(); navigation?.loseFix(); return [] }
         guard self.fix == nil || fix.at > self.fix!.at else { return [] }
         self.fix = fix
-        if isRiding, fix.at >= ride!.startedAt { ride?.record(fix) }
+        if isRiding {
+            if precise, fix.at >= ride!.startedAt { ride?.record(fix) }
+            else { ride?.loseFix() }
+        }
         return advanceNavigation(fix)
     }
     private mutating func advanceNavigation(_ fix: MoveFix, countOffRouteFix: Bool = true) -> [MoveEvent] {
@@ -422,6 +502,16 @@ struct MoveSession: Codable, Sendable {
     }
     mutating func loseFix() { fix = nil; ride?.loseFix(); navigation?.loseFix() }
     mutating func watchMetric(_ metric: WatchCyclingMetricEnvelope, at date: Date) -> [MoveEvent] {
+        if metric.workoutState == .started, metric.workoutOrigin == .watch,
+           let ride, watchWorkoutID != nil, watchWorkoutID != metric.workoutID,
+           lastRideEndedAt.map({ metric.observedAt > $0 }) ?? true,
+           metric.observedAt >= ride.startedAt, metric.observedAt >= ride.lastSampleAt {
+            let ended = endRide(at: ride.lastSampleAt)
+            let started = startRide(by: "watch", at: metric.observedAt)
+            watchWorkoutID = metric.workoutID
+            self.ride?.recordWatch(metric)
+            return ended + started
+        }
         var events: [MoveEvent] = []
         if awaitingWatchSnapshot {
             guard metric.workoutState == .ended, metric.workoutID == watchWorkoutID,

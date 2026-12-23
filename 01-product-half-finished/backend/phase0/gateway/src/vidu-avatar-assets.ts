@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: core
+ * responsibility: Create and query Vidu avatar assets.
+ * invariants: Responses are size limited and must include an asset ID.
+ * forbidden: Do not treat pending creation as readiness.
+ * entry_usage: Call createViduAvatarAssets(input), then create(imageUri, name) and get(id).
+ */
 import {readFileSync} from 'node:fs';
 
 export interface ViduAvatarAsset {id:string;state:'pending'|'ready'|'failed'}

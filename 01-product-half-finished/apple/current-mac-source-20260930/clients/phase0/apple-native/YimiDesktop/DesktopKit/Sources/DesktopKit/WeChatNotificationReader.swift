@@ -63,10 +63,12 @@ public struct WeChatNotificationReader: Sendable {
             let previous = next
             next.record = sqlite3_column_int64(statement, 0)
             next.delivered = sqlite3_column_double(statement, 3)
-            guard let bytes = sqlite3_column_blob(statement, 2), sqlite3_column_bytes(statement, 2) <= 262_144 else {
-                throw failure("微信通知载荷无效，未上传本批内容。")
+            let byteCount = sqlite3_column_bytes(statement, 2)
+            guard let bytes = sqlite3_column_blob(statement, 2), byteCount > 0, byteCount <= 262_144 else {
+                result = sqlite3_step(statement)
+                continue
             }
-            let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 2)))
+            let data = Data(bytes: bytes, count: Int(byteCount))
             guard let root = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
                   let request = root["req"] as? [String: Any] else { throw failure("微信通知格式暂不支持，未上传本批内容。") }
             if let title = request["titl"] as? String, chats.contains(title) {
@@ -75,7 +77,8 @@ public struct WeChatNotificationReader: Sendable {
                       request["subt"] == nil || request["subt"] is String else { throw failure("微信通知字段暂不支持，未上传本批内容。") }
                 let body = request["body"] as? String ?? "", subtitle = request["subt"] as? String ?? ""
                 guard title.utf16.count <= 256, subtitle.utf16.count <= 512, body.utf16.count <= 8192 else {
-                    throw failure("微信通知超出预览长度限制，未截断或上传，请自行查看。")
+                    result = sqlite3_step(statement)
+                    continue
                 }
                 let preview = WeChatPreview(id: id, chat: title, subtitle: subtitle, body: body,
                     delivered_at: formatter.string(from: Date(timeIntervalSinceReferenceDate: next.delivered)))

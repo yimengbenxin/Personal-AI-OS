@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: core
+ * responsibility: Send WebSocket frames within audio and control buffer budgets.
+ * invariants: Overflow or send failure terminates the stream and marks the socket failed.
+ * forbidden: Do not queue retries or silently drop individual audio frames.
+ * entry_usage: Call sendBoundedWebSocket(ws, data, {audio, onFailure, onWritten}) and check its boolean result.
+ */
 export const WEBSOCKET_AUDIO_BUFFER_LIMIT = 512 * 1024
 export const WEBSOCKET_CONTROL_BUFFER_LIMIT = 1024 * 1024
 export const WEBSOCKET_MESSAGE_LIMIT = 20 * 1024 * 1024

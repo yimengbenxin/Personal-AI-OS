@@ -29,7 +29,7 @@ def test_stall_once_persists_real_async_wait_and_exact_owner_query(fake, monkeyp
     monkeypatch.setattr(step_trace, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
     async def run():
         args = dict(goal='读取店铺', title='查询店铺', app='千问', principal_id='owner',
-                    effect={'kind': 'read', 'task_type': 'query', 'requested': True})
+                    task_type='read')
         first = await fake.phone_task(**args, context={}, job_id='job-aaaaaaaaaaaa',
                                       origin_processed_event_id='event-1')
         assert first['status'] == 'started'
@@ -60,11 +60,11 @@ def test_stall_once_persists_real_async_wait_and_exact_owner_query(fake, monkeyp
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('kind', ['send', 'external', 'read_only'])
-def test_non_read_effect_does_not_consume_fixture(fake, kind):
+@pytest.mark.parametrize('task_type', ['send_message', 'purchase_errand', 'read_only'])
+def test_non_read_effect_does_not_consume_fixture(fake, task_type):
     async def run():
         result = await fake.phone_task(goal='existing branch', principal_id='owner',
-            effect={'kind': kind, 'task_type': 'fixture', 'requested': True})
+            task_type=task_type)
         await fake._jobs[result['job_id']]['task']
         assert fake._stall_once_used is False
         job = (await fake.phone_status(principal_id='owner', job_id=result['job_id']))['jobs'][0]
@@ -82,7 +82,7 @@ def test_payment_keeps_cashier_branch_without_consuming_stall(fake, tmp_path, mo
             calls.append(job['payment_intent'])
         monkeypatch.setattr(fake, '_cashier_job', cashier)
         result = await fake.phone_task(goal='payment branch', principal_id='owner', app='淘宝',
-            payment_intent='intent-1', effect={'kind': 'read', 'task_type': 'fixture', 'requested': True})
+            payment_intent='intent-1', task_type='read')
         await fake._jobs[result['job_id']]['task']
         assert calls == ['intent-1'] and fake._stall_once_used is False
         assert not list(Path(fake.os.environ['PAIOS_ERRAND_SPOOL']).glob('*.done.json'))

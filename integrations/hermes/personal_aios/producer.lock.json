@@ -7,9 +7,9 @@
   },
   "patch": {
     "path": "native-context.patch",
-    "sha256": "c944f9c3242e6c9c61f1701125c35703b44303021e5249500547c32f84f4d7e6"
+    "sha256": "f32521e2f3cd8eca34350c9772d30ab6b72a8f87a9f9a68ab636b4e9011d03bb"
   },
-  "result_tree": "c99971198a1bdd2cbc8a3402a0138dfdb66a34e3",
+  "result_tree": "6902b7a80b800b10127dd965927062b8c5d64925",
   "shape_sha256": "f32838886f0daee3c6509de2e4b47a656faab398d9044d32565fc3491ee944f5",
   "producer": {
     "publisher": "gateway/platforms/api_server_runs.py"
@@ -18,7 +18,7 @@
     "pin": "01-product-half-finished/backend/services/personal-aios-integration/src/hermes-client.ts",
     "shape_schema": "01-product-half-finished/backend/services/personal-aios-integration/src/native-run.shape.schema.json"
   },
-  "exported_from_commit": "cd578d2ed95b0739e200f0cc00053b01a651a605",
+  "exported_from_commit": "8bddf477cf99a4dd7e733a9606378dd37a227b44",
   "residual_patch_status": "TEMPORARY",
   "build_products": {
     "dockerfile_sha256": "96f5e732fbf60c96bc8416a33f838470ddf126df0d2a4d0c7a393967198f2eda",

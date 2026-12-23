@@ -20,7 +20,6 @@ data class AvatarProfile(val version: Long, val lookId: String, val style: Strin
         .put("image_url", imageUrl).put("focus", JSONObject().put("x", x).put("y", y)).put("updated_at", updatedAt)
     companion object {
         fun decode(value: JSONObject): AvatarProfile {
-            require(value.keys().asSequence().toSet() == setOf("version", "look_id", "style", "image_url", "focus", "updated_at"))
             fun text(key: String) = (value.get(key) as String)
             val version = value.get("version")
             require(version is Number && version.toDouble() in 1.0..9007199254740991.0 && version.toDouble() == version.toLong().toDouble())
@@ -30,7 +29,6 @@ data class AvatarProfile(val version: Long, val lookId: String, val style: Strin
             val uri = URI(imageUrl)
             require(uri.scheme == "https" && !uri.host.isNullOrEmpty() && uri.userInfo == null)
             val focus = value.getJSONObject("focus")
-            require(focus.keys().asSequence().toSet() == setOf("x", "y"))
             fun coordinate(key: String): Double = (focus.get(key) as Number).toDouble().also { require(it in 0.0..1.0) }
             val updated = text("updated_at"); Instant.parse(updated)
             return AvatarProfile(version.toLong(), lookId, style,

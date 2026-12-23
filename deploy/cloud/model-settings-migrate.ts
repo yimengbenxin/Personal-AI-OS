@@ -36,7 +36,7 @@ async function main(){
   const consumers=values['consumers-stdin']?JSON.parse(readFileSync(0,'utf8')) as LegacyConsumers:undefined;
   // Client wake identities come from this candidate's own bundled manifests, bound to its source commit.
   const wake=bundledWakeManifests(),source_commit=values['source-commit']??null;
-  const config=await loadHostConfiguration(values.config) as {storage_root:string;model_settings:{environment_id:string;master_key_file:string;projection_dir:string}};
+  const config=await loadHostConfiguration(values.config) as {storage_root:string;visual?:unknown;model_settings:{environment_id:string;master_key_file:string;projection_dir:string}};
   check(config.model_settings&&config.storage_root,'MODEL_SETTINGS_MIGRATION_AUTHORITY_REQUIRED');
   const settings=config.model_settings,directory=join(config.storage_root,'model-settings');
   const approval=JSON.parse(readFileSync(new URL('./model-settings-n16-approval.json',import.meta.url),'utf8')) as MigrationApproval;
@@ -70,7 +70,7 @@ async function main(){
       check(state.status==='effective','MODEL_SETTINGS_MIGRATION_ACTIVATION_FAILED',409);
     }
     // The startup owner of the embedding index checks an existing legacy index against the adopted route.
-    preview.registerRemoteEmbeddingBaseline();
+    if(config.visual)preview.registerRemoteEmbeddingBaseline();
     const state=preview.read(),projections=join(temporary,'projections');
     const revisions=new Set([state.desired,...Object.values(state.groups).flatMap(group=>[group.desired,group.effective])]);
     for(const revision of revisions)for(const group of ['brain','build'] as const)

@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: infra
+ * responsibility: Manage the gateway participant and its LiveKit room lifecycle.
+ * invariants: Concurrent connects must agree on the binding.
+ * forbidden: Do not bypass reconnect admission or reuse a closed participant.
+ * entry_usage: Call createLiveKitCloudParticipant(room), connect(input), then close().
+ */
 import { createHash } from 'node:crypto';
 import { createGatewayRoom } from './sdk-room.ts';
 import type { LocalParticipant, Room, RoomOptions, RemoteParticipant } from '@livekit/rtc-node';

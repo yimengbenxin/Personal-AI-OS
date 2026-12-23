@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 // The assistant voice learner: the system's own outgoing speech (system TTS replies, the live call's voice) becomes the
 // registry's assistant profile — resampled, bounded, rate-limited, never in the way of listening or of speaking.
 import assert from 'node:assert/strict';
@@ -24,7 +25,7 @@ function wav(samples:Int16Array,rate:number):Uint8Array {
 async function setup(t:test.TestContext,options:{available?:()=>boolean;model?:typeof MODEL}={}) {
   const directory=await mkdtemp(join(tmpdir(),'paios-assistant-voice-'));
   const registry=new VoiceprintRegistry(new PosixStorage(directory),MODEL);
-  t.after(async()=>{await registry.close();await rm(directory,{recursive:true,force:true});});
+  scope(t).defer(()=>rm(directory,{recursive:true,force:true}));scope(t).defer(async()=>{await registry.close();});
   const embedded:number[]=[],errors:unknown[]=[];let clock=0;
   const engine:AssistantVoiceEngine={speaker_model:options.model??MODEL,idle:options.available??(()=>true),
     embed:async samples=>{embedded.push(samples.length);const v=new Float32Array(16);v[0]=1;v[1]=0.1;return v;}};
@@ -90,7 +91,7 @@ test('settling waits for the call voice profile before confirmed samples are lea
   const f=await setup(t),entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
   const observe=f.registry.observeAssistant.bind(f.registry);
   t.mock.method(f.registry,'observeAssistant',async (input:Parameters<typeof observe>[0])=>{entered.resolve();await release.promise;return observe(input);});
-  t.after(()=>{release.resolve();});
+  scope(t).defer(()=>{release.resolve();});
   const speech=f.learner.utterance('realtime_call',16000);speech.push(tone(16000,2,300));speech.end();await entered.promise;
   let finished=false;const settled=f.learner.settled().then(()=>{finished=true;});await Promise.resolve();assert.equal(finished,false);
   release.resolve();await settled;assert.deepEqual((await f.registry.assistantVoices()).map(v=>v.voice),['realtime_call']);

@@ -1,0 +1,35 @@
+port: 18080
+allow-lan: true
+mode: rule
+log-level: silent
+geo-auto-update: false
+profile:
+  store-selected: false
+
+proxy-providers:
+  subscription:
+    type: file
+    path: ./provider.yaml
+    filter: '^(Selected node 1|Selected node 2|Selected node 3)$'
+    health-check:
+      enable: true
+      url: https://api.openai.com/v1/models
+      expected-status: '401'
+      interval: 60
+      lazy: false
+
+proxy-groups:
+  - name: OPENAI-EGRESS
+    type: fallback
+    # Mihomo uses the first member when no member is healthy.
+    proxies: [REJECT]
+    use: [subscription]
+    disable-udp: true
+    url: https://api.openai.com/v1/models
+    expected-status: '401'
+    interval: 60
+    lazy: false
+
+rules:
+  - AND,((IN-TYPE,HTTPS),(DOMAIN,api.openai.com),(DST-PORT,443)),OPENAI-EGRESS
+  - MATCH,REJECT

@@ -3,15 +3,17 @@ import assert from 'node:assert/strict';
 import {Movement,type MoveFrame,type NavPlan} from '../src/movement.ts';
 import {ContractError} from '../src/contracts.ts';
 
-function fixture() {
+function fixture(phone_ack_timeout_ms=20) {
   let now=Date.parse('2026-10-20T00:00:00.000Z'),calls=0,connected=true;
   let planner=async(route:NavPlan)=>route,position=async()=>({lat:0,lng:0});
-  const sent:{terminal:string;body:any}[]=[],spoken:{text:string;kind:string}[]=[];
-  const movement=new Movement({now:()=>now,position:()=>position(),event:async()=>{},
+  const sent:{terminal:string;body:any}[]=[],spoken:{text:string;kind:string}[]=[],events:Record<string,unknown>[]=[];
+  let sendHook:((terminal:string,body:any)=>Promise<void>|void)|undefined;
+  const movement=new Movement({now:()=>now,phone_ack_timeout_ms,position:()=>position(),event:async(_p,_id,_at,body,onDurable)=>{events.push(body);await onDurable?.();},
     say:async(_principal,text,kind)=>{spoken.push({text,kind});},
     send:async(_principal,terminal,body,current)=>{
       if(terminal==='phone'&&!connected)throw new ContractError('PHONE_NOT_CONNECTED',409);
       if(current?.()!==false)sent.push({terminal,body});
+      await sendHook?.(terminal,body);
     },
     navigation:{search:async name=>[{name,lat:0,lng:0.01}],plan:async(_origin,destination,mode)=>{
       calls++;
@@ -25,8 +27,9 @@ function fixture() {
   const offRoute=(nav_id:string)=>({operation:'nav_state' as const,nav_id,state:'off_route' as const,at:at(),position:{lat:0,lng:0}});
   const start=()=>movement.navigate('owner',{destination:'End',mode:'walking'}) as Promise<{nav_id:string;revision:number}>;
   const hud=()=>sent.filter(s=>s.body.operation==='move_hud');
-  return {movement,sent,spoken,start,frame,offRoute,hud,at,calls:()=>calls,advance:()=>{now+=1000;},
-    planner:(run:typeof planner)=>{planner=run;},position:(run:typeof position)=>{position=run;},connected:(value:boolean)=>{connected=value;}};
+  return {movement,sent,spoken,events,start,frame,offRoute,hud,at,calls:()=>calls,advance:()=>{now+=1000;},
+    planner:(run:typeof planner)=>{planner=run;},position:(run:typeof position)=>{position=run;},connected:(value:boolean)=>{connected=value;},
+    onSend:(hook:typeof sendHook)=>{sendHook=hook;}};
 }
 
 test('replan accepts revision 2 progress, HUD and 200/50m prompts while rejecting revision 1 and late frames',async()=>{
@@ -79,15 +82,26 @@ test('Stop and a replacement navigation invalidate an in-flight replan without p
   }
 });
 
-test('the latest off-route request wins and repeated or older events cannot replan it again',async()=>{
+test('in-flight off-route dedupes duplicate replans and enforces 12s post-success cooldown',async()=>{
   const f=fixture(),nav=await f.start(),entered=Promise.withResolvers<void>(),gate=Promise.withResolvers<NavPlan>();
   let route!:NavPlan;f.planner(async value=>{route=value;entered.resolve();return gate.promise;});
-  const old=f.offRoute(nav.nav_id),pending=f.movement.navState('owner',old),settled=Promise.allSettled([pending]);await entered.promise;
-  f.advance();f.planner(async value=>value);const latest=f.offRoute(nav.nav_id);await f.movement.navState('owner',latest);
-  gate.resolve(route);assert.equal((await settled)[0]!.status,'rejected');
-  assert.equal(f.movement.status('owner').navigation?.revision,2);assert.equal(f.calls(),3);
-  await f.movement.navState('owner',old);await f.movement.navState('owner',latest);assert.equal(f.calls(),3);
-  f.advance();await f.movement.frame('owner',f.frame(nav.nav_id,2,1));assert.equal(f.hud().at(-1)!.body.nav.revision,2);
+  const first=f.offRoute(nav.nav_id),pending=f.movement.navState('owner',first);await entered.promise;
+  // Duplicate off_route while replan is in flight is ignored (no TTS spam or competing replan).
+  f.advance();await f.movement.navState('owner',f.offRoute(nav.nav_id));
+  assert.equal(f.calls(),2);assert.equal(f.spoken.length,1);
+  gate.resolve(route);await pending;
+  assert.equal(f.movement.status('owner').navigation?.revision,2);
+  // Within 12s after successful replan, further off_route triggers are suppressed by cooldown.
+  f.planner(async value=>value);
+  for(let i=0;i<11;i++)f.advance();
+  await f.movement.navState('owner',f.offRoute(nav.nav_id));
+  assert.equal(f.calls(),2);assert.equal(f.spoken.length,1);
+  assert.equal(f.movement.status('owner').navigation?.revision,2);
+  // At >=12s cooldown expiry, a fresh off_route replans cleanly to revision 3.
+  f.advance();await f.movement.navState('owner',f.offRoute(nav.nav_id));
+  assert.equal(f.calls(),3);assert.equal(f.spoken.length,2);
+  assert.equal(f.movement.status('owner').navigation?.revision,3);
+  f.advance();await f.movement.frame('owner',f.frame(nav.nav_id,3,1));assert.equal(f.hud().at(-1)!.body.nav.revision,3);
 });
 
 test('switch releases an in-flight replan barrier, preserves event dedup and accepts only the new revision',async()=>{
@@ -112,4 +126,47 @@ test('a position resolving after Stop cannot resurrect navigation and offline re
   await f.movement.navState('owner',f.offRoute(next.nav_id));f.connected(true);await f.movement.phoneConnected('owner');
   assert.equal(f.sent.at(-1)!.body.revision,2);
   f.advance();await f.movement.frame('owner',f.frame(next.nav_id,2,1));assert.equal(f.hud().at(-1)!.body.nav.revision,2);
+});
+
+test('off_route replan delivers without waiting for phone start acknowledgement',async()=>{
+  const f=fixture(60_000);
+  const started=f.start();
+  await new Promise(setImmediate);
+  const route=f.sent.find(s=>s.terminal==='phone'&&s.body.operation==='nav_route')!.body;
+  await f.movement.navState('owner',{operation:'nav_state',nav_id:route.nav_id,revision:1,state:'started',at:f.at()});
+  const nav=await started;
+  let settled=false;const replan=f.movement.navState('owner',f.offRoute(nav.nav_id)).then(()=>{settled=true;});
+  await new Promise(setImmediate);
+  assert.equal(settled,true,'off_route replan must not block on phone_ack_timeout_ms');
+  await replan;
+  assert.equal(f.movement.status('owner').navigation?.revision,2);
+});
+
+test('audit P1-5: off-route during glasses delivery and cooldown suppresses both replan and ports.event while preserving retry after plan failure',async()=>{
+  const f=fixture(),nav=await f.start(),glassesEntered=Promise.withResolvers<void>(),glassesGate=Promise.withResolvers<void>();
+  f.onSend(async(terminal,body)=>{
+    if(terminal==='glasses'&&body.operation==='nav_route'&&body.revision===2){glassesEntered.resolve();await glassesGate.promise;}
+  });
+  const firstReplan=f.movement.navState('owner',f.offRoute(nav.nav_id));
+  await glassesEntered.promise;
+  // Phone send already installed revision 2, while glasses delivery is still in flight.
+  assert.equal(f.movement.status('owner').navigation?.revision,2);
+  const eventsBefore=f.events.length;
+  let suppressedAcks=0;
+  f.advance();await f.movement.navState('owner',f.offRoute(nav.nav_id),async()=>{suppressedAcks++;});
+  assert.equal(f.calls(),2,'no competing replan while glasses route delivery is in flight');
+  assert.equal(f.spoken.length,1,'no competing TTS while glasses route delivery is in flight');
+  assert.equal(f.events.length,eventsBefore,'suppressed in-flight off_route must not invoke ports.event');
+  assert.equal(suppressedAcks,1,'suppressed off_route still acknowledges onDurable');
+  glassesGate.resolve();await firstReplan;
+  // Cooldown also suppresses ports.event.
+  f.advance();await f.movement.navState('owner',f.offRoute(nav.nav_id),async()=>{suppressedAcks++;});
+  assert.equal(f.calls(),2);assert.equal(f.events.length,eventsBefore);assert.equal(suppressedAcks,2);
+  // After cooldown, a genuine planning failure does not trigger cooldown; immediate retry succeeds.
+  for(let i=0;i<12;i++)f.advance();
+  f.planner(async()=>{throw new Error('transient');});
+  await assert.rejects(f.movement.navState('owner',f.offRoute(nav.nav_id)),{code:'NAVIGATION_PROVIDER_FAILED'});
+  f.planner(async route=>route);f.advance();
+  await f.movement.navState('owner',f.offRoute(nav.nav_id));
+  assert.equal(f.movement.status('owner').navigation?.revision,3);
 });

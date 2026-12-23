@@ -1,3 +1,4 @@
+import {scope as cleanupScope} from './support/harness.ts';
 import {waitForCondition} from './native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -29,7 +30,7 @@ async function fixture(t:test.TestContext,ttl_ms=120000) {
   const unwatch=await runtime.watchCare(glasses,async()=>true,undefined,undefined,()=>true,undefined,undefined,
     {session:'fixture-glasses',deliver:async()=>{}});
   await runtime.wearState(glasses,true);
-  t.after(async()=>{unwatch();await runtime.close();await registry.close();await rm(root,{recursive:true,force:true});});
+  cleanupScope(t).defer(()=>rm(root,{recursive:true,force:true}));cleanupScope(t).defer(async()=>{unwatch();await runtime.close();await registry.close();});
   return {runtime,registry,storage,phone,glasses,mac,foreign,runs:()=>runs};
 }
 
@@ -143,10 +144,10 @@ test('manual approval retries resolve the current call using the original decisi
 
 
 test('live call replacements withdraw old cards from the device snapshot before expiry',async t=>{
-  const f=await fixture(t),abort=new AbortController();t.after(()=>abort.abort());
-  t.after(await f.runtime.watchCare(f.phone,async()=>true));await f.runtime.ownerInput(f.phone);
+  const f=await fixture(t),abort=new AbortController();cleanupScope(t).defer(()=>abort.abort());
+  cleanupScope(t).defer(await f.runtime.watchCare(f.phone,async()=>true));await f.runtime.ownerInput(f.phone);
   const views:string[][]=[];
-  t.after(await f.runtime.watchVoiceConfirmations(f.phone,async rows=>{views.push(rows.map(row=>row.confirmation_id));},error=>assert.fail(String(error))));
+  cleanupScope(t).defer(await f.runtime.watchVoiceConfirmations(f.phone,async rows=>{views.push(rows.map(row=>row.confirmation_id));},error=>assert.fail(String(error))));
   const decisions:Promise<boolean>[]=[],ids:string[]=[];
   for(let turn=1;turn<=3;turn++){
     decisions.push(f.runtime.confirmCallSpeech(f.phone,'conversation',{call_id:'replace-call',turn,user:`uncertain-${turn}`},abort.signal));

@@ -94,6 +94,118 @@ import XCTest
         board.clearContents(); board.setString("hello", forType: .string)
         let plain = try await composer.paste(board); XCTAssertFalse(plain); XCTAssertEqual(composer.files.count, 2)
     }
+    func testRemoveClearAndPurgeRevokeGrantsAndTrashOnlyStagedAttachments() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let staged = root.appendingPathComponent("attachments", isDirectory: true)
+        let externalDir = root.appendingPathComponent("owner-docs", isDirectory: true)
+        let trashDir = root.appendingPathComponent("trash", isDirectory: true)
+        try FileManager.default.createDirectory(at: externalDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: trashDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.trashItem(at: root, resultingItemURL: nil) }
+
+        let externalFile = externalDir.appendingPathComponent("budget.xlsx")
+        try Data("owner-important-data".utf8).write(to: externalFile)
+        var trashed: [URL] = []
+        let control = FakeDesktopControl()
+        let composer = DesktopComposer(desktop: control, attachments: staged) { url in
+            trashed.append(url)
+            try FileManager.default.moveItem(at: url, to: trashDir.appendingPathComponent(UUID().uuidString + "-" + url.lastPathComponent))
+        }
+
+        try await composer.attach([externalFile], via: .drag)
+        try await composer.attach(data: Data([137, 80, 78, 71]), type: .png, via: .paste)
+        XCTAssertEqual(composer.files.count, 2)
+        let externalGrant = try XCTUnwrap(composer.files.first { $0.via == .drag })
+        let stagedGrant = try XCTUnwrap(composer.files.first { $0.via == .paste })
+
+        // Removing an external file revokes its FileGrant but NEVER trashes the owner's original file.
+        await composer.remove(id: externalGrant.id)?.value
+        XCTAssertTrue(FileManager.default.fileExists(atPath: externalFile.path))
+        XCTAssertTrue(trashed.isEmpty)
+        let remainingAfterExternalRemove = await control.grants()
+        XCTAssertEqual(remainingAfterExternalRemove.map(\.id), [stagedGrant.id])
+
+        // Removing a pasted staged file revokes its FileGrant AND moves the staged file into trash.
+        await composer.remove(id: stagedGrant.id)?.value
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stagedGrant.path))
+        XCTAssertEqual(trashed.count, 1)
+        let remainingAfterStagedRemove = await control.grants()
+        XCTAssertTrue(remainingAfterStagedRemove.isEmpty)
+
+        // clear() revokes all unsent grants and trashes staged files while leaving external files intact.
+        try await composer.attach([externalFile], via: .drag)
+        try await composer.attach(data: Data([255, 216, 255, 217]), type: .jpeg, via: .paste)
+        let secondStagedPath = try XCTUnwrap(composer.files.first { $0.via == .paste }?.path)
+        await composer.clear()?.value
+        let afterClearGrants = await control.grants()
+        XCTAssertTrue(afterClearGrants.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: secondStagedPath))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: externalFile.path))
+
+        // purgeStagedAttachments() moves all remaining staged date folders/files into trash.
+        try await composer.attach(data: Data([1, 2, 3, 4]), type: .pdf, via: .paste)
+        try composer.purgeStagedAttachments()
+        XCTAssertTrue((try? FileManager.default.contentsOfDirectory(atPath: staged.path))?.isEmpty ?? true)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: externalFile.path))
+    }
+    func testRichSpreadsheetClipboardWithPlainTextPastesAsTextInsteadOfBinaryAttachment() async throws {
+        XCTAssertEqual(DesktopComposer.nonFileTypes(["public.tiff", "com.adobe.pdf", "public.utf8-plain-text"], plainText: true), [])
+        XCTAssertEqual(DesktopComposer.nonFileTypes(["public.png"], plainText: false), [.png])
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.trashItem(at: root, resultingItemURL: nil) }
+        let composer = DesktopComposer(desktop: FakeDesktopControl(), attachments: root)
+        let board = NSPasteboard.withUniqueName(); defer { board.releaseGlobally() }
+        board.clearContents()
+        board.setData(Data("%PDF-1.4".utf8), forType: .pdf)
+        board.setData(Data([0x49, 0x49, 0x2A, 0x00]), forType: .tiff)
+        board.setString("A1\tB1\n100\t200", forType: .string)
+        let handledAsAttachment = try await composer.paste(board)
+        XCTAssertFalse(handledAsAttachment)
+        XCTAssertTrue(composer.files.isEmpty)
+    }
+
+    func testPrepareForTerminationReclaimsUnsentAttachmentGrantsWhilePreservingSubmittedGrantsAndExternalOriginals() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let desktopStore = root.appendingPathComponent("desktop-store", isDirectory: true)
+        let appStore = root.appendingPathComponent("app-store", isDirectory: true)
+        let externalDir = root.appendingPathComponent("owner-files", isDirectory: true)
+        try FileManager.default.createDirectory(at: externalDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.trashItem(at: root, resultingItemURL: nil) }
+
+        let submittedOriginal = externalDir.appendingPathComponent("submitted.txt")
+        let unsentOriginal = externalDir.appendingPathComponent("unsent-draft.txt")
+        try Data("submitted-body".utf8).write(to: submittedOriginal)
+        try Data("unsent-body".utf8).write(to: unsentOriginal)
+
+        let desktop = try Desktop(store: desktopStore, resources: root)
+        let model = try DesktopAppModel(desktop: desktop, storeURL: appStore, hostSideServicesEnabled: false)
+
+        // 1. Attach and submit one external file — its grant MUST survive termination.
+        try await model.composer.attach([submittedOriginal], via: .drag)
+        let submittedGrantID = try XCTUnwrap(model.composer.files.first?.id)
+        model.composer.text = "请整理这份已发送文件"
+        await model.send()
+        XCTAssertTrue(model.composer.files.isEmpty)
+
+        // 2. Attach an unsent external file and an unsent pasted PNG in the draft, then quit (⌘Q).
+        try await model.composer.attach([unsentOriginal], via: .drag)
+        try await model.composer.attach(data: Data([137, 80, 78, 71]), type: .png, via: .paste)
+        XCTAssertEqual(model.composer.files.count, 2)
+        let unsentStagedPath = try XCTUnwrap(model.composer.files.first { $0.via == .paste }?.path)
+
+        try await model.prepareForTermination()
+
+        // Unsent staged paste file was reclaimed; both external originals remain untouched.
+        XCTAssertFalse(FileManager.default.fileExists(atPath: unsentStagedPath))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: submittedOriginal.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unsentOriginal.path))
+
+        // Reload guard.json via a fresh Desktop instance (simulating app relaunch): ONLY the submitted grant remains.
+        let relaunched = try Desktop(store: desktopStore, resources: root)
+        let persistedGrants = await relaunched.grants()
+        XCTAssertEqual(persistedGrants.map(\.id), [submittedGrantID])
+        await relaunched.stop()
+    }
 }
 private typealias XCTAnyDictionary = [String: Any]
 

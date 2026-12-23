@@ -1,3 +1,9 @@
+# AI_NATIVE_SPEC
+# role: core
+# responsibility: Execute build-host release steps: serial image builds, in-image core test suites, and real-data staging verification.
+# invariants: Runs under the build host release lock and writes immutable image-ID-bound receipts into <release>/.release/.
+# forbidden: Do not run builds, suites, and staging concurrently on the build host or emit receipts unbound to built image IDs.
+# entry_usage: Imported by release.py to orchestrate build-host candidate qualification and receipt generation.
 """Build host steps of a release: serial image build, core suites inside the candidate images, real-data staging.
 
 All three run under the build host's single release lock, so builds, suites and staging never compete for its CPU,
@@ -15,11 +21,14 @@ import subprocess
 import sys
 import time
 
+import release_migrations
 import release_source
 import suite_list
 from watchdog_platform import atomic_write
 
 ROLES = ('gateway', 'hermes', 'front', 'workshop', 'watchdog')
+SUITE_ROLES = ('gateway', 'hermes')
+IMAGE_ID = re.compile(r'sha256:[a-f0-9]{64}')
 BACKEND = '/opt/paios/01-product-half-finished/backend'
 SUITE_FIXTURES = (
     'tests', 'deploy', 'scripts',
@@ -30,6 +39,7 @@ SUITE_FIXTURES = (
     '01-product-half-finished/rayneo-android/app/src/debug/assets/rayneo_debug_local_audio.pcm.gz.b64',
 )
 NODE_TEST = 'node --test --test-concurrency=1 --test-reporter=spec'
+PHONE_UNITTEST = '/opt/paios-phone/bin/python -m unittest'
 NATIVE_GATEWAY = ('mac-product-provision-config', 'self-mcp')
 NATIVE_INTEGRATION = ('cron-lineage', 'native-producer-contract', 'standing-watch', 'voiceprint-authority')
 CARE_NATIVE = '^legacy care run tools retain native isolation across provider HTTP$'
@@ -48,6 +58,12 @@ def node_command(name, split=(), flags=''):
     return ' '.join(filter(None, [NODE_TEST, *spec.get('node_args', []), flags, files]))
 
 
+def pytest_command(name):
+    spec = LISTED[name]
+    return ' '.join(['PYTHONPATH=/opt/release-pytest:/opt/hermes:/opt/paios /opt/hermes/.venv/bin/python -m pytest -q -p no:cacheprovider',
+                     *spec.get('pytest_args', []), *spec['include']])
+
+
 # Which suites run in this release image, and how, is this file's; which tests a suite holds is the list's
 # (deploy/cloud/test-suites.json). A listed suite is either here or carries `not_in_release` with its reason.
 # Cross-native consumers run with Hermes Python and the exact gateway backend; ordinary JS keeps shipped Node 24.
@@ -63,7 +79,15 @@ SUITES = {
                            + "' tests/server.test.ts || status=$?; exit \"$status\""),
     'hermes': ('hermes', '/opt/paios', 'PYTHONPATH=/opt/release-pytest:/opt/hermes /opt/hermes/.venv/bin/python -m pytest -q -p no:cacheprovider tests/hermes/'),
     'executor': ('hermes', workdir('executor'),
-                 '/opt/paios-phone/bin/python -m unittest discover -p "' + LISTED['executor']['include'][0] + '"'),
+                 PHONE_UNITTEST + ' discover -p "' + LISTED['executor']['include'][0] + '"'),
+    'realtime-core': ('gateway', workdir('realtime-core'), node_command('realtime-core')),
+    'capability-node': ('gateway', workdir('capability-node'), node_command('capability-node')),
+    'call-handoff-eval': ('gateway', workdir('call-handoff-eval'), node_command('call-handoff-eval')),
+    'contracts': ('hermes', workdir('contracts'), pytest_command('contracts')),
+    'deploy-cloud': ('hermes', workdir('deploy-cloud'), pytest_command('deploy-cloud')),
+    # Start Python at the product root so capability/packages/secrets.py cannot shadow the standard library.
+    'capability-packages': ('hermes', '/opt/paios', PHONE_UNITTEST + ' '
+                            + LISTED['capability-packages']['dir'] + '/' + LISTED['capability-packages']['include'][0]),
 }
 FAILURE_NAMES = [re.compile(p, re.M) for p in (r'^\s*✖ (.+?) \(\d[\d.]*m?s\)$', r'^(?:FAILED|ERROR) (\S+)', r'^(?:FAIL|ERROR): (\S+ \(\S+\))')]
 
@@ -236,8 +260,10 @@ def build(config, release):
         raise RuntimeError('BUILD_DISK_PRECHECK')
     tag = 'r-' + source['commit'][:8]
     tags = {role: f'paios-{role}:{tag}' for role in ROLES}
+    mirrors = str(config.get('build_mirrors', config['build_public_env'].get('PAIOS_BUILD_MAINLAND_MIRRORS', '0')))
     env = clean_env({**config['build_public_env'], 'DOCKER_BUILDKIT': '1', 'BUILDKIT_PROGRESS': 'plain',
-                     'PAIOS_BUILD_MAINLAND_MIRRORS': str(config.get('build_mirrors', '0')),
+                     'PAIOS_BUILD_COMMIT': source['commit'], 'PAIOS_BUILD_REPO': str(config['repo']),
+                     'PAIOS_BUILD_MAINLAND_MIRRORS': mirrors,
                      'PAIOS_HERMES_NATIVE_ROOT': config['native_root'],
                      'PAIOS_BUILD_RECEIPT': str(state / 'image-build.json'),
                      **({'PAIOS_BUILD_BUILDER': config['build_builder']} if config.get('build_builder') else {}),
@@ -260,7 +286,7 @@ def failure_names(text):
     return sorted({match for pattern in FAILURE_NAMES for match in pattern.findall(text)})
 
 
-def pytest_cache(image, release):
+def pytest_cache(image, release, mirrors='0'):
     """Cache native pytest/vision and the candidate's AST compiler; suites run without a network."""
     package = Path(release) / BACKEND.removeprefix('/opt/paios/') / 'phase0/gateway/package.json'
     typescript = json.loads(package.read_text())['devDependencies']['typescript']
@@ -268,7 +294,13 @@ def pytest_cache(image, release):
     if subprocess.run(['docker', 'volume', 'inspect', volume], capture_output=True).returncode:
         subprocess.run(['docker', 'volume', 'create', volume], check=True, capture_output=True)
         try:
-            subprocess.run(['docker', 'run', '--rm', '--user', '0:0', '-v', volume + ':/target', '-e', 'PAIOS_TEST_TYPESCRIPT=' + typescript, '--entrypoint', 'sh', image, '-ec',
+            net_env = [arg for key in ('HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy')
+                       if os.environ.get(key) for arg in ('-e', key)]
+            if mirrors == '1':
+                net_env += ['-e', 'UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple',
+                            '-e', 'npm_config_registry=https://registry.npmmirror.com']
+            subprocess.run(['docker', 'run', '--rm', '--user', '0:0', '-v', volume + ':/target',
+                            '-e', 'PAIOS_TEST_TYPESCRIPT=' + typescript, *net_env, '--entrypoint', 'sh', image, '-ec',
                             'uv pip install --python /opt/hermes/.venv/bin/python --target /target pytest==9.1.1 pytest-asyncio==1.3.0 '
                             'numpy==2.2.6 opencv-python-headless==4.12.0.88 && '
                             'npm install --prefix /target --ignore-scripts --no-audit --no-fund "typescript@$PAIOS_TEST_TYPESCRIPT"'],
@@ -292,14 +324,47 @@ def suite_backend(image):
         subprocess.run(['docker', 'volume', 'rm', volume], check=True, capture_output=True)
 
 
+def release_images(release):
+    """The immutable gateway/hermes image IDs for suites: build receipt first, then the running .release/env authority."""
+    state = Path(release) / '.release'
+    build_path, env_path = state / 'build.json', state / 'env'
+    if build_path.is_file():
+        data = json.loads(build_path.read_text()).get('images') or {}
+        found = {role: data[role].get('id') if isinstance(data.get(role), dict) else None for role in SUITE_ROLES}
+    elif env_path.is_file():
+        values = {}
+        for line in env_path.read_text().splitlines():
+            if '=' in line and not line.lstrip().startswith('#'):
+                key, value = line.split('=', 1)
+                values[key] = value
+        found = {role: values.get(release_migrations.image_variable(role)) for role in SUITE_ROLES}
+    else:
+        raise ValueError('RELEASE_IMAGES_UNKNOWN')
+    if any(not isinstance(found[role], str) or not IMAGE_ID.fullmatch(found[role]) for role in SUITE_ROLES):
+        raise ValueError('RELEASE_IMAGES_UNKNOWN')
+    return found
+
+
+def baseline(config, current, target, *, model_source):
+    """Return current's suite baseline; measure current once if missing, and never compare a release to itself."""
+    current, target = Path(current).resolve(), Path(target).resolve()
+    if current == target:
+        raise ValueError('SUITES_TARGET_IS_CURRENT')
+    path = current / '.release/suites.json'
+    if not path.exists():
+        suites(config, current, None, model_source=model_source)
+    return path
+
+
 def suites(config, release, baseline=None, *, model_source):
     """Run every Linux core suite in its candidate image; any failure name absent from the baseline fails the gate."""
     release = Path(release)
-    images = json.loads((release / '.release/build.json').read_text())['images']
+    images = release_images(release)
     previous = json.loads(Path(baseline).read_text())['suites'] if baseline else {}
-    result = {'schema': 'paios.release-suites.v1', 'images': {k: images[k]['id'] for k in ('gateway', 'hermes')},
+    result = {'schema': 'paios.release-suites.v1', 'images': dict(images),
               'baseline': str(baseline) if baseline else None, 'started_at': now(), 'suites': {}}
-    pytest_volume = pytest_cache(images['hermes']['id'], release)
+    mirrors = str(config.get('build_mirrors', config.get('build_public_env', {}).get('PAIOS_BUILD_MAINLAND_MIRRORS', '0')))
+    pytest_volume = pytest_cache(images['hermes'], release, mirrors)
     for name, (role, workdir, command) in SUITES.items():
         mounts = [arg for path in SUITE_FIXTURES for arg in ('-v', f'{release}/{path}:/opt/paios/{path}:ro')]
         mounts += ['-v', f'{config["repo"]}:/opt/paios/.git:ro', '-v', model_source + ':/opt/models:ro']
@@ -321,7 +386,7 @@ def suites(config, release, baseline=None, *, model_source):
         if name == 'executor':
             fixture_env += ['-e', 'PAIOS_TEST_CJK_FONT=/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc']
         started = time.time()
-        with suite_backend(images['gateway']['id']) if role == 'hermes' else nullcontext(None) as backend:
+        with suite_backend(images['gateway']) if role == 'hermes' else nullcontext(None) as backend:
             if backend:
                 mounts += ['--mount', f'type=volume,src={backend},dst={BACKEND},volume-subpath=backend,readonly']
             run = subprocess.run(['docker', 'run', '--rm', '--network', 'none', '--read-only', '--user', '10000:10000',
@@ -329,7 +394,7 @@ def suites(config, release, baseline=None, *, model_source):
                                   '--tmpfs', '/tmp:size=1g,exec',
                                   '--tmpfs', '/opt/paios/.scratch:size=256m,uid=10000,gid=10000,mode=0700,exec',
                                   '-e', 'HOME=/tmp', '-e', 'TMPDIR=/tmp', '-e', 'PYTHONDONTWRITEBYTECODE=1',
-                                  *fixture_env, *mounts, '-w', workdir, '--entrypoint', 'bash', images[role]['id'], '-O', 'extglob', '-c', command],
+                                  *fixture_env, *mounts, '-w', workdir, '--entrypoint', 'bash', images[role], '-O', 'extglob', '-c', command],
                                  capture_output=True, text=True)
         log = run.stdout + run.stderr
         (release / f'.release/suite-{name}.log').write_text(log)
@@ -355,21 +420,25 @@ def newest_snapshot(settings):
     return max(found, key=lambda p: p.name)
 
 
-def accept(release, staging_receipt):
+def accept(release, staging_receipt=None):
     """The single promotion record: one commit, one image set, every gate on that same set."""
     state = Path(release) / '.release'
     build_result = json.loads((state / 'build.json').read_text())
     suite_result = json.loads((state / 'suites.json').read_text())
     images = {role: image['id'] for role, image in build_result['images'].items()}
-    staged = staging_receipt['candidate_images']
-    if not suite_result['passed'] or not staging_receipt.get('regression_passed'):
+    if not suite_result['passed'] or (staging_receipt is not None and not staging_receipt.get('regression_passed')):
         raise ValueError('GATE_FAILED')
-    if any(staged[role] != images[role] for role in ('gateway', 'hermes', 'workshop')) or suite_result['images'] != {
-            k: images[k] for k in ('gateway', 'hermes')}:
+    if suite_result['images'] != {k: images[k] for k in ('gateway', 'hermes')} or (
+            staging_receipt is not None and any(staging_receipt['candidate_images'][role] != images[role]
+                                                for role in ('gateway', 'hermes', 'workshop'))):
         raise ValueError('CANDIDATE_DRIFT: staged or tested images differ from the build')
     accepted = {'schema': 'paios.release-accepted.v1', 'commit': build_result['commit'], 'images': images,
-                'staged_images': staged, 'snapshot': staging_receipt['snapshot'],
-                'raw_media_verified': staging_receipt.get('window_hours') == 48, 'accepted_at': now()}
+                'staged_images': staging_receipt['candidate_images'] if staging_receipt is not None else None,
+                'snapshot': staging_receipt['snapshot'] if staging_receipt is not None else None,
+                'raw_media_verified': staging_receipt.get('window_hours') == 48 if staging_receipt is not None else False,
+                'accepted_at': now()}
+    if staging_receipt is None:
+        accepted['stage'] = {'kind': 'local-suites'}
     write(state / 'accepted.json', accepted)
     return accepted
 
@@ -381,6 +450,8 @@ if __name__ == '__main__':
     parser.add_argument('script')
     parser.add_argument('--builder', required=True)
     arguments, rest = parser.parse_known_args()
+    log = Path('.build/build-guard.log')
+    log.parent.mkdir(exist_ok=True)
     guard_build(['sh', arguments.script, '--builder', arguments.builder, *rest], Path.cwd(),
-                os.environ.copy(), Path('build-guard.log'),
+                os.environ.copy(), log,
                 int(os.environ.get('PAIOS_BUILD_GUARD_BYTES', '4000000000')), arguments.builder)

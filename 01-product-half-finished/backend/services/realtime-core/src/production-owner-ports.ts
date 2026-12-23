@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: core
+ * responsibility: Validate production owner registrations and guard realtime authority ports.
+ * invariants: Readiness and owner metadata are checked and structural equality rejects unsupported values.
+ * forbidden: Do not call unguarded owner implementations through the production boundary.
+ * entry_usage: Call createProductionOwnerPorts(input), check assertReady() and await close() on shutdown.
+ */
 import type {
   ActivityAcceptancePort,
   LeasePolicyPort,
@@ -377,6 +384,16 @@ export function createProductionOwnerPorts(input: ProductionOwnerPortsInput): Pr
       guard();
       return repository.transaction<T>(operation, work);
     },
+    ...(repository.readCurrentBindingReadOnly === undefined
+      ? {}
+      : {
+          readCurrentBindingReadOnly(
+            lookup: Parameters<NonNullable<RealtimeAuthorityRepository["readCurrentBindingReadOnly"]>>[0],
+          ) {
+            guard();
+            return repository.readCurrentBindingReadOnly!(lookup);
+          },
+        }),
   });
   const guardedPolicy: LeasePolicyPort = Object.freeze({
     evaluate(input: Parameters<LeasePolicyPort["evaluate"]>[0]) {

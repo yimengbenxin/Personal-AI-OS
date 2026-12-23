@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {promises as fs} from 'node:fs';
@@ -16,18 +17,18 @@ test('session folding config rejects nonboolean values before opening any resour
 for(const [configured,direct] of [[undefined,false],[undefined,true],[true,false],[false,false]] as const)
 test(`provisioning and assembly apply session_folding=${configured}, direct=${direct}, before startup recovery`,async t=>{
   const root=await fs.mkdtemp(join(tmpdir(),'folding-config-'));
-  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));
   await fs.writeFile(join(root,'key'),'synthetic-offline-fixture-key',{mode:0o600});await fs.writeFile(join(root,'skill'),'fixture');
   const config:CentralProvisionConfiguration={port:18898,storage_root:join(root,'storage'),lock_file:join(root,'lock'),
     hermes_base_url:'http://127.0.0.1:1',hermes_key_file:join(root,'key'),internal_key_file:join(root,'key'),skill_file:join(root,'skill'),
     native_request_timeout_ms:1000,http_request_timeout_ms:1000,max_request_bytes:8192,max_event_bytes:8192,max_read_bytes:8192,
     admission:{max_pending_events:4,max_pending_bytes:65536,max_event_age_ms:10000,poll_interval_ms:10,native_idempotency_retention_ms:86400000,policy_version:'folding-config'},
     ...(configured===undefined?{}:{session_folding:configured})};
-  const provision=await provisionCentralResources(config);t.after(()=>provision.release());
+  const provision=await provisionCentralResources(config);scope(t).defer(()=>provision.release());
   const storage=provision.resources.storage as PosixStorage,archive=new RawArchive(storage,8192);
   const {session_folding:_folding,...withoutFolding}=provision.resources;
   const assembly=createPersonalAIOSAssembly({...(direct?withoutFolding:provision.resources),archive});
-  t.after(async()=>{await assembly.close();await storage.close();});
+  scope(t).defer(async()=>{await assembly.close();await storage.close();});
   const at='2026-10-18T00:00:00.000Z',trusted:TrustedContext={principal_id:'owner',device_id:'phone',device_type:'phone',channel:'formal',consent_ref:'fixture',submission:'observation'};
   const raw:RawEvent={schema_version:'paios.event.v1',event_id:'config-source',device_id:'phone',device_type:'phone',captured_at:at,source:{channel:'formal'},
     media_type:'audio',mime:'audio/pcm',representation:'received_decoded_sample',payload:Buffer.alloc(3200,1)};

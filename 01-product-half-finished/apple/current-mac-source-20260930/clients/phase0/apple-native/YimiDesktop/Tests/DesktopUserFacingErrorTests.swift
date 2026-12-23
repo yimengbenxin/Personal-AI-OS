@@ -33,7 +33,17 @@ import LocalAuthentication
         for code in [LAError.Code.userCancel, .systemCancel, .appCancel, .authenticationFailed] {
             XCTAssertTrue(DesktopUserFacingError.message(LAError(code)).contains("没有提交确认"))
         }
-        XCTAssertTrue(DesktopUserFacingError.message(LAError(.biometryNotAvailable)).contains("这台 Mac"))
+        let unavailable = DesktopUserFacingError.message(LAError(.biometryNotAvailable))
+        XCTAssertTrue(unavailable.contains("这台 Mac"))
+        XCTAssertTrue(unavailable.contains("iPhone"))
+    }
+    func testAndroidHostErrorsPreserveActionableReasonsAndRedactRawCommandOutput() {
+        XCTAssertEqual(DesktopUserFacingError.message(AndroidHostError.unavailable("请先开启安卓手机")), "请先开启安卓手机")
+        XCTAssertEqual(DesktopUserFacingError.message(AndroidHostError.verification("redroid.img")), "安卓手机组件下载后校验失败：redroid.img")
+        let commandMessage = DesktopUserFacingError.message(AndroidHostError.command("/private/tmp/limactl", 127, "raw stderr secret"))
+        XCTAssertEqual(commandMessage, "安卓手机后台操作失败，请重试。")
+        XCTAssertFalse(commandMessage.contains("limactl"))
+        XCTAssertFalse(commandMessage.contains("secret"))
     }
     func testUnknownErrorsAndCodesNeverExposeRawDescriptions() {
         struct Untrusted: LocalizedError { var errorDescription: String? { "secret-token /private/file raw_failure" } }

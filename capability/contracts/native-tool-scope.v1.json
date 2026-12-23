@@ -32,7 +32,10 @@
       "skills_hub",
       "capability_find",
       "todo_list",
-      "paios_capability_registry"
+      "paios_capability_registry",
+      "tool_search",
+      "tool_describe",
+      "tool_call"
     ]
   },
   "conversation_tools": [
@@ -47,6 +50,8 @@
     "mcp__self__runtime_query",
     "mcp__self__runtime_status",
     "paios_open_reply",
+    "paios_sky_harness",
+    "paios_task_amend",
     "paios_terminal_question",
     "paios_call_offer",
     "paios_l3_query",
@@ -59,7 +64,10 @@
     "paios_visual_recall",
     "kanban_create",
     "kanban_list",
-    "kanban_show"
+    "kanban_show",
+    "tool_search",
+    "tool_describe",
+    "tool_call"
   ],
   "conversation_tool_actions": {
     "paios_capability_registry": [
@@ -131,10 +139,126 @@
     "vision_analyze": "observe",
     "web_extract": "observe",
     "web_search": "observe",
-    "write_file": "workspace"
+    "write_file": "workspace",
+    "tool_search": "observe",
+    "tool_describe": "observe",
+    "tool_call": "workspace"
   },
   "desktop_prefixes": [
     "mcp__desktop__",
     "mcp_desktop_"
-  ]
+  ],
+  "tool_exposure": {
+    "bridge_tools": [
+      "tool_search",
+      "tool_describe",
+      "tool_call"
+    ],
+    "listing": "off",
+    "scopes": {
+      "owner": {
+        "mode": "two_layer",
+        "direct_core_tools": [
+          "delegate_task",
+          "clarify",
+          "skills_list",
+          "skill_view"
+        ],
+        "deferred_core_tools": [
+          "terminal",
+          "process_manage",
+          "read_file",
+          "write_file",
+          "patch",
+          "search_files",
+          "execute_code",
+          "skill_manage",
+          "todo_list",
+          "cronjob_manage",
+          "session_search",
+          "vision_analyze",
+          "image_generate",
+          "computer_use",
+          "memory",
+          "web_search",
+          "web_extract",
+          "text_to_speech",
+          "manage_connections",
+          "ha_list_entities",
+          "ha_get_state",
+          "ha_list_services",
+          "ha_call_service",
+          "kanban_show",
+          "kanban_list",
+          "kanban_complete",
+          "kanban_block",
+          "kanban_request_review",
+          "kanban_request_changes",
+          "kanban_heartbeat",
+          "kanban_comment",
+          "kanban_create",
+          "kanban_link",
+          "kanban_unblock",
+          "kanban_attach",
+          "kanban_attach_url",
+          "kanban_attachments"
+        ]
+      },
+      "build": {
+        "mode": "two_layer",
+        "direct_core_tools": [
+          "skills_list",
+          "skill_view"
+        ],
+        "deferred_core_tools": [
+          "terminal",
+          "process_manage",
+          "read_file",
+          "write_file",
+          "patch",
+          "search_files",
+          "execute_code",
+          "skill_manage",
+          "todo_list",
+          "cronjob_manage",
+          "session_search",
+          "vision_analyze",
+          "image_generate",
+          "computer_use",
+          "memory",
+          "web_search",
+          "web_extract",
+          "text_to_speech",
+          "manage_connections",
+          "ha_list_entities",
+          "ha_get_state",
+          "ha_list_services",
+          "ha_call_service",
+          "kanban_show",
+          "kanban_list",
+          "kanban_complete",
+          "kanban_block",
+          "kanban_request_review",
+          "kanban_request_changes",
+          "kanban_heartbeat",
+          "kanban_comment",
+          "kanban_create",
+          "kanban_link",
+          "kanban_unblock",
+          "kanban_attach",
+          "kanban_attach_url",
+          "kanban_attachments"
+        ]
+      },
+      "guest": {
+        "mode": "direct"
+      },
+      "owner_uncertain": {
+        "mode": "direct"
+      },
+      "care": {
+        "mode": "direct"
+      }
+    }
+  }
 }

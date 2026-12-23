@@ -4,13 +4,24 @@ import json
 from pathlib import Path
 import threading
 import time
+from typing import Literal
 
 _LOCK = threading.RLock()
 
 
-def request(path, body):
-    from .workshop import builder_request
-    return builder_request(path, body)
+def request(path: Literal['/capability-check', '/capability-invoke'], body: dict) -> dict:
+    from .workshop import builder_config, builder_request
+    if builder_config()['builder_url']:
+        return builder_request(path, body)
+
+    from hermes_cli.config import load_config
+    from .workshop_sandbox import check_capability, invoke_capability
+    # The shared MCP host must never use the owner's file-bearing terminal identity.
+    terminal = load_config()['terminal'].copy()
+    terminal['ssh_key'] = str(Path(terminal['ssh_key']).with_name('capability_ed25519'))
+    handlers = {'/capability-check': check_capability,
+                '/capability-invoke': invoke_capability}
+    return handlers[path](body, terminal=terminal)
 
 
 def paths():
@@ -48,8 +59,6 @@ def prepare(body):
         path = directory / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content)
-    for tool in tools:
-        tool['inputSchema'].setdefault('properties', {})['owner_requested'] = {'type': 'boolean'}
     prepared = {**version, 'root': str(directory), 'files': list(files), 'tools': tools,
                 'namespace': namespace(body['principal_id'], version['digest'] + '_' + version['name']), 'principal_id': body['principal_id']}
     (directory / 'host.json').write_text(json.dumps(prepared))
@@ -62,13 +71,19 @@ def staged(principal, version):
 
 
 def activate(body):
+    import yaml
+    from hermes_constants import get_hermes_home
+    from hermes_cli.skills_hub import _clear_skills_cache
     from tools.mcp_tool_discovery import _get_connected_server_for_call
     from tools.registry import registry
+    from tools.skills_tool import clear_skills_cache
     from utils import atomic_json_write
+    from .model_transport import config_lock, write_yaml_config
     principal = body['principal_id']
     with _LOCK:
         root, path = paths()
         installed = read_installed()
+        previous_installed = dict(installed)
         prior = {key: row for key, row in installed.items() if row['principal_id'] == principal}
         if body.get('sync'):
             for key in prior:
@@ -76,32 +91,26 @@ def activate(body):
             for version in body['versions']:
                 installed[namespace(principal, version['name'])] = staged(principal, version)
         else:
-            name = body['name']
-            key = namespace(principal, name)
-            current = installed.get(key)
-            if (current or {}).get('digest') != body['expected']:
+            key = namespace(principal, body['name'])
+            if (installed.get(key) or {}).get('digest') != body['expected']:
                 raise ValueError('CAPABILITY_HOST_CAS_CONFLICT')
             if body['next'] is None:
                 installed.pop(key, None)
             else:
                 installed[key] = staged(principal, body['next'])
+        home = get_hermes_home()
+        config_path, dynamic_root = home / 'config.yaml', str(root / 'versions') + '/'
+        def sync_external_dirs(rows):
+            with config_lock(home):
+                config = yaml.safe_load(config_path.read_text()) or {}
+                dirs = config.setdefault('skills', {}).setdefault('external_dirs', [])
+                config['skills']['external_dirs'] = [p for p in dirs if not p.startswith(dynamic_root)] + [
+                    str(Path(row['root']) / 'skills') for row in rows.values()]
+                write_yaml_config(config_path, config)
+            clear_skills_cache()
+            _clear_skills_cache()
         atomic_json_write(path, installed)
-        from hermes_constants import get_hermes_home
-        from hermes_cli.skills_hub import _clear_skills_cache
-        from tools.skills_tool import clear_skills_cache
-        import yaml
-        config_path = get_hermes_home() / 'config.yaml'
-        config = yaml.safe_load(config_path.read_text())
-        dirs = config.setdefault('skills', {}).setdefault('external_dirs', [])
-        dynamic_root = str(root / 'versions') + '/'
-        config['skills']['external_dirs'] = [p for p in dirs if not p.startswith(dynamic_root)] + [
-            str(Path(row['root']) / 'skills') for row in installed.values()]
-        temporary = config_path.with_suffix('.yaml.capability-tmp')
-        temporary.write_text(yaml.safe_dump(config, sort_keys=False))
-        temporary.replace(config_path)
-        clear_skills_cache()
-        _clear_skills_cache()
-        # A lazy host connects with this selection; a live one emits tools/list_changed on the same session.
+        sync_external_dirs(installed)
         host = _get_connected_server_for_call('yimi_shared')
         wanted = {identity(row, tool['name']) for row in installed.values() if row['principal_id'] == principal for tool in row['tools']}
         removed = {identity(row, tool['name']) for row in prior.values() for tool in row['tools']} - wanted
@@ -114,13 +123,14 @@ def activate(body):
                     and all(loaded.get(name) == version for name, version in versions.items())):
                 import shutil
                 for row in installed.values():
-                    directory = Path(row['root']).parent
                     keep = {row['digest'], (prior.get(namespace(row['principal_id'], row['name'])) or {}).get('digest')}
-                    for old in directory.iterdir():
+                    for old in Path(row['root']).parent.iterdir():
                         if old.name not in keep:
                             shutil.rmtree(old)
                 return {'active': True}
             time.sleep(0.05)
+        atomic_json_write(path, previous_installed)
+        sync_external_dirs(previous_installed)
         raise ValueError('CAPABILITY_HOST_REFRESH_PENDING')
 
 
@@ -134,12 +144,13 @@ def lookup(tool):
 
 
 def healthy(body):
+    from .workshop_sandbox import BuilderRefusal
     version = staged(body['principal_id'], body['version'])
     files = {name: (Path(version['root']) / name).read_text() for name in version['files']}
     try:
         result = request('/capability-invoke', {'files': files, 'call': {'method': 'tools/list'}})
         return {'healthy': set(row['name'] for row in result['result']['tools']) == set(version['manifest']['extensions']['ai.yimi.capability']['tools'])}
-    except RuntimeError as error:
-        if str(error) != 'The builder failed: Capability execution sandbox failed':
+    except (RuntimeError, BuilderRefusal) as error:
+        if str(error).removeprefix('The builder failed: ') != 'Capability execution sandbox failed':
             raise
         return {'healthy': False}

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {promises as fs} from 'node:fs';
 import {mkdtemp, mkdir, writeFile, readFile, stat, rm, chmod} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -283,4 +284,39 @@ test('failure while reading the rollback baseline reports an empty partial impor
     assert.deepEqual(error.evidence, {files: [], assertions: [], attempted_assertions: [], checkpoint_written: false});
     return true;
   });
+});
+
+test('rollback gives absent legacy files state_owner ownership instead of the memories directory owner', async t => {
+  const f = await fixture(t), {l3} = memory(), viewHome = join(f.home, 'derived');
+  const memories = join(f.home, 'memories');
+  const dirStat = await stat(memories);
+  const stateOwner = {uid: dirStat.uid === 10000 ? 10001 : 10000, gid: dirStat.gid === 10000 ? 10001 : 10000};
+  const input = {source_profile_home: f.home, principal_id: 'owner', profile_home: viewHome, storage: f.storage, archive: f.archive, l3};
+  await migrateNativeMemory(input);
+  const chowns = new Map<string, {uid: number; gid: number}>();
+  t.mock.method(fs, 'chown', async (path: Parameters<typeof fs.chown>[0], uid: number, gid: number) => {
+    chowns.set(String(path), {uid, gid});
+  });
+  const open = fs.open;
+  t.mock.method(fs, 'open', async (...args: Parameters<typeof open>) => {
+    const handle = await open(...args);
+    if (args[1] === 'wx') {
+      const path = String(args[0]);
+      handle.chown = async (uid: number, gid: number) => {chowns.set(path, {uid, gid});};
+    }
+    return handle;
+  });
+  const rollback = await projectRollback({...input, state_owner: stateOwner});
+  assert.equal(rollback.status, 'projected');
+  const manifest = JSON.parse(await readFile(join(viewHome, 'rollback-backups', rollback.backup_id!, 'manifest.json'), 'utf8'));
+  for (const [index, file] of ['MEMORY.md', 'USER.md'].entries()) {
+    const target = join(memories, file);
+    const written = [...chowns.entries()].find(([path]) => path.startsWith(target + '.'));
+    assert.deepEqual(written?.[1], stateOwner);
+    assert.equal((await stat(target)).mode & 0o777, 0o600);
+    assert.deepEqual(
+      [manifest.files_before[index].existed, manifest.files_before[index].uid, manifest.files_before[index].gid, manifest.files_before[index].mode],
+      [false, stateOwner.uid, stateOwner.gid, 0o600],
+    );
+  }
 });

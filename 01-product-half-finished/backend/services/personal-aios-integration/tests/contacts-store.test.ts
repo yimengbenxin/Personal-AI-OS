@@ -11,13 +11,13 @@ const card=(id:string,name='妈妈',relations:ContactRecord['relations']=[]):Con
 const batch=(control_id:string,contacts:ContactRecord[]=[],deleted:string[]=[]):ContactsBatch=>({control_id,contacts,deleted});
 async function open(t:test.TestContext){
   const root=await mkdtemp(join(tmpdir(),'paios-contacts-')),directory=join(root,'contacts');let now=T0;
-  const store=ContactsStore.open(directory,()=>now);
-  t.after(async()=>{store.close();await rm(root,{recursive:true,force:true});});
-  return {store,directory,setTime:(v:number)=>{now=v;}};
+  const store=ContactsStore.open(directory,()=>now),opened=[store];
+  t.after(async()=>{for(const s of opened.reverse())s.close();await rm(root,{recursive:true,force:true});});
+  return {store,directory,track:(s:ContactsStore)=>{opened.push(s);return s;},setTime:(v:number)=>{now=v;}};
 }
 
 test('durable atomic pages: canonical replay, changed replay refused, replay never restores deleted cards',async t=>{
-  const {store,directory,setTime}=await open(t);
+  const {store,directory,track,setTime}=await open(t);
   const a=batch('packet:1',[card('contact/A:ABPerson')]);
   assert.deepEqual(store.ingest('owner','phone',a),{stored:1,deleted:0});
   setTime(T0+1000);
@@ -35,7 +35,7 @@ test('durable atomic pages: canonical replay, changed replay refused, replay nev
   assert.equal(store.search('owner',{name:'妈妈'}).contacts.length,1);
   assert.equal((await stat(directory)).mode&0o777,0o700);
   assert.equal((await stat(join(directory,'contacts.sqlite'))).mode&0o777,0o600);
-  store.close();const reopened=ContactsStore.open(directory);t.after(()=>reopened.close());
+  store.close();const reopened=track(ContactsStore.open(directory));
   assert.equal(reopened.search('owner',{name:'妈妈'}).contacts.length,1);
   assert.deepEqual(reopened.ingest('owner','phone',a),{stored:1,deleted:0});
 });
@@ -57,12 +57,12 @@ test('device-local IDs stay isolated; queries use only the latest committed devi
 });
 
 test('snapshot choice survives restart and clock rollback; true homonyms and an empty replacement remain explicit',async t=>{
-  const {store,directory,setTime}=await open(t);
+  const {store,directory,track,setTime}=await open(t);
   store.ingest('owner','old-phone',batch('old',[card('old'),card('retired','旧联系人')]));
   setTime(T0-1000);
   const current=card('new');current.phones[0]!.number='13900000001';
   store.ingest('owner','new-phone',batch('new',[current]));
-  store.close();const reopened=ContactsStore.open(directory,()=>T0);t.after(()=>reopened.close());
+  store.close();const reopened=track(ContactsStore.open(directory,()=>T0));
   assert.deepEqual(reopened.named('owner','紧急联系人：妈妈'),[{name:current.name,phones:current.phones}]);
   assert.deepEqual(reopened.search('owner',{name:'旧联系人'}).contacts,[]);
   assert.equal(reopened.search('owner',{name:'妈妈'}).last_received_at_ms,T0-1000);
@@ -75,13 +75,13 @@ test('snapshot choice survives restart and clock rollback; true homonyms and an 
 });
 
 test('interrupted replacement pages expose unknown sync completeness independently of query truncation and freshness',async t=>{
-  const {store,directory,setTime}=await open(t);
+  const {store,directory,track,setTime}=await open(t);
   const old=batch('old',[card('old','Target')]);
   store.ingest('owner','old-phone',old);
   const cards=Array.from({length:48},(_,n)=>card(String(n),n===47?'Target':`Card ${n}`));
   setTime(T0+1000);
   store.ingest('owner','new-phone',batch('page-1',cards.slice(0,16)));
-  store.close();const reopened=ContactsStore.open(directory,()=>T0+1100);t.after(()=>reopened.close());
+  store.close();const reopened=track(ContactsStore.open(directory,()=>T0+1100));
   const missing=reopened.search('owner',{name:'Target'});
   assert.deepEqual(missing.contacts,[]);
   assert.equal(missing.truncated,false);

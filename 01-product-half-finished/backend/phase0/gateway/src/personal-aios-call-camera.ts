@@ -41,7 +41,7 @@ export function createCallCamera(options: {
 }) {
   const streamFactory = options.streamFactory ?? (track => new VideoStream(track) as unknown as ReadableStream<VideoFrameEvent>);
   const now = options.now ?? Date.now;
-  type Active = {track: RemoteTrack; reader: ReadableStreamDefaultReader<VideoFrameEvent & {receivedAt: number}>; stop(): Promise<void>; settled:Promise<void>; done?: Promise<void>; preview?: Promise<void>;failure?:unknown;recordingFailure?:unknown;transformSnapshot:ReturnType<typeof createCameraTransforms>['snapshot'];generation:number};
+  type Active = {track: RemoteTrack; reader: ReadableStreamDefaultReader<VideoFrameEvent & {receivedAt: number}>; stop(): Promise<void>; closeTransforms(): Promise<void>; settled:Promise<void>; done?: Promise<void>; preview?: Promise<void>;failure?:unknown;recordingFailure?:unknown;transformSnapshot:ReturnType<typeof createCameraTransforms>['snapshot'];generation:number};
   const drain = async (recorder: CallVideoEncoder, current: Active) => {
     await recorder.finish();
     while (true) {const next = await current.reader.read(); if (next.done) break; await recorder.write(next.value, next.value.receivedAt);}
@@ -62,6 +62,8 @@ export function createCallCamera(options: {
     if (current) {
       const done=current.done!;retiring.add(done);
       void done.then(()=>retiring.delete(done),()=>retiring.delete(done));
+      // Start bounded transform shutdown before awaiting child-dependent preview or recording work.
+      void current.closeTransforms().catch(()=>{});
       try{await current.stop();}catch(error){throw new Error('CALL_CAMERA_SOURCE_STOP_FAILED',{cause:error});}
       if(join)await done;
     }
@@ -89,11 +91,13 @@ export function createCallCamera(options: {
         lastSent=t;
         const base64=await encode(frame,event.rotation);
         if(base64&&available())options.sink()?.(base64);
-      }})().catch(error=>options.onError(error)).finally(()=>{previewBusy=false;latest=undefined;});
+      }})().catch(error=>{
+        if(!(error instanceof Error&&error.message==='CALL_CAMERA_TRANSFORM_CLOSED'&&!available()))options.onError(error);
+      }).finally(()=>{previewBusy=false;latest=undefined;});
       current.preview=work;pending.add(work);void work.finally(()=>pending.delete(work));
     };
     // Queue saturation only counts dropped frames and alerts once per episode; recording and the model's frames continue.
-    current = {track,transformSnapshot:transforms.snapshot,generation, ...boundedCameraReader(streamFactory(track), error=>{current.failure??=error;}, now, options.onError, live)};
+    current = {track,transformSnapshot:transforms.snapshot,closeTransforms:transforms.close,generation, ...boundedCameraReader(streamFactory(track), error=>{current.failure??=error;}, now, options.onError, live)};
     let recorder = archive ? (options.encoderFactory ?? ((trackId,archive,project)=>createCallVideoEncoder(trackId,archive,undefined,project)))(track.sid!, archive,async frame=>(await project(frame)).frame) : undefined;
     active = current;
     setActive(true);
@@ -133,9 +137,10 @@ export function createCallCamera(options: {
         await current.reader.cancel();
         reportFailure(current.failure);
       } finally {
-        // A replacement cannot retain another decoded preview while this encoder still owns its input.
+        // Start bounded transform shutdown before waiting on child-dependent preview work.
+        const closingTransforms=transforms.close();
         await current.preview;
-        await transforms.close();
+        await closingTransforms;
         current.reader.releaseLock();
         try{await current.settled;}catch(error){current.failure??=error;}
         if(current.failure!==undefined)reportFailure(current.failure);

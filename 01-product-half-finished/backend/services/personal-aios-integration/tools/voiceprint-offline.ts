@@ -137,7 +137,7 @@ export async function main(argv:string[]):Promise<void> {
     else if(mode==='compare')result=await compareSpeakerModels(JSON.parse(await readFile(args.get('--windows')!,'utf8')),
       {base:dirname(resolve(args.get('--windows')!)),directory:args.get('--models-dir')!,models:await pinnedModels(args.get('--models-dir')!),registry,policy:voiceprintPolicy(policy),...selection});
     else{
-      const {kws:_k,tagging:_t,...speech}=parseLocalSpeechConfig(settings.pcm.media.audio.config);
+      const {kws:_k,tagging:_t,denoiser:_d,...speech}=parseLocalSpeechConfig(settings.pcm.media.audio.config);
       const state:LocalModelState|undefined=args.has('--speaker-state')?JSON.parse(await readFile(args.get('--speaker-state')!,'utf8')):undefined;
       const active=state?.effective;
       check(!state||state.kind==='voiceprint'&&active?.entry.kind==='voiceprint'&&Number.isSafeInteger(active.generation)&&active.generation>=0,'OFFLINE_SPEAKER_STATE_INVALID');

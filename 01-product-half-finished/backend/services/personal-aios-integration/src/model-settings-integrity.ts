@@ -4,7 +4,7 @@ import {join} from 'node:path';
 import type {DatabaseSync} from 'node:sqlite';
 import {canonical,ContractError} from './contracts.ts';
 import {inTransaction} from './memory/owner-db-entry.ts';
-import {inheritedRoute,modelRoleKey,modelTransportScheme,validateModelSnapshot,validateModelUrl,validateModelParameters,type ModelProtocol,type ModelProvider,type ModelRole,type ModelRoute,type ModelSnapshot} from './model-settings-contract.ts';
+import {inheritedRoute,modelPrivateHosts,modelRoleKey,modelTransportScheme,validateModelEgressProxy,validateModelSnapshot,validateModelUrl,validateModelParameters,type ModelProtocol,type ModelProvider,type ModelRole,type ModelRoute,type ModelSnapshot} from './model-settings-contract.ts';
 import {validateProviderParameters} from './model-settings-parameters.ts';
 import {mergeRevision,splitRevision} from './model-settings-legacy-record.ts';
 import {migrateVoiceSnapshot} from './model-settings-voice-migration.ts';
@@ -26,7 +26,7 @@ const failure=(error:unknown,path:string):Violation=>{const value=error as {code
  * carry one) or a forbidden endpoint. Each provider and route is judged on its own; the offending value becomes a legal
  * neutral one. Consistency between N15's writes and N16's records is not a security fact and is never judged here.
  */
-export function neutralizeSnapshot(snapshot:{providers?:unknown;roles?:unknown},allowPrivate:readonly string[]=[],context:ModelSnapshot={providers:[],roles:[]}):{value:{providers:ModelProvider[];roles:ModelRole[]};violations:Violation[]} {
+export function neutralizeSnapshot(snapshot:{providers?:unknown;roles?:unknown},allowPrivate=modelPrivateHosts,context:ModelSnapshot={providers:[],roles:[]}):{value:{providers:ModelProvider[];roles:ModelRole[]};violations:Violation[]} {
   const violations:Violation[]=[];
   const valid=(provider:ModelProvider)=>{try{validateModelSnapshot({providers:[provider],roles:[]},allowPrivate);return true;}catch{return false;}};
   const providers=(Array.isArray(snapshot.providers)?snapshot.providers:[]).map((provider:ModelProvider,index:number)=>{
@@ -158,7 +158,10 @@ export class ModelSettingsIntegrity {
         if(credentialName.test(key))return {code:'MODEL_SETTINGS_PROJECTION_CREDENTIAL_INVALID',path:at};
         if(['key_env','api_key_env'].includes(key)&&!(typeof item==='string'&&names.has(item)))return {code:'MODEL_SETTINGS_PROJECTION_CREDENTIAL_INVALID',path:at};
         if(['base_url','api','egress_proxy'].includes(key)&&typeof item==='string'&&item){
-          try{validateModelUrl(item,this.allowPrivate,item.startsWith('wss:')?'wss:':'https:');}catch(error){return failure(error,at);}
+          try{
+            if(key==='egress_proxy')validateModelEgressProxy(item,this.allowPrivate);
+            else validateModelUrl(item,this.allowPrivate,item.startsWith('wss:')?'wss:':'https:');
+          }catch(error){return failure(error,at);}
         }
         const inner=key==='extra_body'?'':body===undefined?undefined:`${body}/${key}`;
         if(inner==='/response_format/json_schema/schema'||inner==='/text/format/schema')continue;

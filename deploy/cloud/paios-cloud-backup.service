@@ -1,0 +1,19 @@
+[Unit]
+Description=Daily encrypted cloud backup
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/srv/paios/current
+ExecStart=/usr/bin/flock -n /run/paios-cloud-backup.lock /bin/sh -ec 'recipient=$$(tr -d "\\r\\n" < /etc/paios/backup-recipient.pub); \
+    test -n "$$recipient"; \
+    exec /usr/bin/python3 /srv/paios/current/deploy/cloud/migrate.py backup-cloud \
+    --compose /srv/paios/current/deploy/cloud/compose.yaml --env-file /srv/paios/current/.release/env \
+    --recipient "$$recipient" --output "/srv/paios/backups/daily/paios-$$(TZ=@PAIOS_TIME_ZONE@ date +%%Y-%%m-%%d).age"'
+UMask=0077
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=infinity
+TimeoutStopSec=180
+KillMode=process

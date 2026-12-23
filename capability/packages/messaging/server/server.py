@@ -40,9 +40,10 @@ def create(sender=None, directory=None):
         import json
         from urllib.request import Request, urlopen
         def sender(args):
+            key = os.environ.get('API_SERVER_KEY') or Path('/run/secrets/hermes-api.key').read_text().strip()
             request = Request('http://127.0.0.1:' + os.environ['API_SERVER_PORT'] + '/v1/paios/capability/native-message',
                 json.dumps(args).encode(), headers={'Content-Type': 'application/json',
-                'Authorization': 'Bearer ' + os.environ['API_SERVER_KEY']})
+                'Authorization': 'Bearer ' + key})
             with urlopen(request, timeout=120) as response:
                 return json.load(response)
     return Delivery(Path(directory or get_hermes_home() / 'capability/messaging') / 'calls.sqlite', sender)

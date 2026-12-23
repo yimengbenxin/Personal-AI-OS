@@ -36,7 +36,7 @@ function fixture(route='handoff_to_brain',dialect='nested-audio',limit=200) {
   }
   return {sent,budget,Socket:budgetedSocket(Socket,budget),configuration:{usable:true,provider:'dashscope',model:'configured-front',voice:'configured-front-voice',
     dialect:'nested-audio',transcription_model:'configured-asr',region:'cn-beijing',endpoint:'wss://offline.invalid',apiKey:'synthetic',
-    call:{model:'configured-call',voice:'configured-call-voice',dialect,session_options:{enable_search:true}}}};
+    call:{model:'configured-call',voice:'configured-call-voice',dialect,turn_manager:{enabled:true},session_options:{enable_search:true}}}};
 }
 async function run(f,sample=cases[0],timeoutMs=2000){return runCase({createResources:createQwenVoiceResources,
   configuration:{...f.configuration,WebSocket:f.Socket},instructions:'synthetic owner instructions',tools,sample,timeoutMs});}

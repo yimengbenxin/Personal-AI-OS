@@ -94,6 +94,17 @@ internal class CallLifecycle(private val scope: CoroutineScope, private val hud:
 
     fun closePublished(id: String) { pendingClose?.takeIf { it.id == id }?.sending = false }
 
+    fun closeRejected(message: JSONObject): Boolean {
+        if (message.optString("request_operation") != "call_close") return false
+        val close = pendingClose ?: return false
+        val id = if (message.isNull("call_id")) null else message.optString("call_id").takeIf { it.isNotEmpty() }
+        if (id != null && id != close.id) return false
+        clearRecovery()
+        if (hud.value.callId == close.id) finishLocal(close.id)
+        acknowledgeClose()
+        return true
+    }
+
     fun closeToSend(): JSONObject? {
         val close = pendingClose ?: return null
         if (close.sent) return null

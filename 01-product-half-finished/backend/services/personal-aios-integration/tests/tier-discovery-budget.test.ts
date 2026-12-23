@@ -1,3 +1,4 @@
+import {TEST_HANG_TIMEOUT_MS} from './support/harness.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {promises as fs} from 'node:fs';
@@ -9,7 +10,7 @@ import {PosixStorage} from '../src/storage.ts';
 import {webdav} from './stream-materialized-fixture.ts';
 import {waitForCondition as until} from './native-run-stream-fixture.ts';
 
-test('legacy directory discovery yields between slow entries and resumes the same open iterator',{timeout:60000},async t=>{
+test('legacy directory discovery yields between slow entries and resumes the same open iterator',{timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
   const root=await fs.mkdtemp(join(tmpdir(),'tier-discovery-budget-')),dav=await webdav(t,root),hot=join(root,'hot');
   let directory=join(hot,'objects');await fs.mkdir(directory,{recursive:true});directory=await fs.realpath(directory);
   for(let n=0;n<20;n++){const bytes=Buffer.from(`legacy-object-${n}`);await fs.writeFile(join(directory,sha256(bytes)),bytes);}
@@ -37,7 +38,7 @@ test('legacy directory discovery yields between slow entries and resumes the sam
   assert.deepEqual((await storage.listHot('objects')).length,20);
 });
 
-test('a maintenance deadline resumes discovery on the next tick',{timeout:60000},async t=>{
+test('a maintenance deadline resumes discovery on the next tick',{timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
   const root=await fs.mkdtemp(join(tmpdir(),'tier-discovery-tick-')),dav=await webdav(t,root),hot=join(root,'hot');
   let directory=join(hot,'objects');await fs.mkdir(directory,{recursive:true});directory=await fs.realpath(directory);
   for(let n=0;n<20;n++){const bytes=Buffer.from(`tick-legacy-${n}`);await fs.writeFile(join(directory,sha256(bytes)),bytes);}

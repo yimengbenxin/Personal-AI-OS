@@ -1,5 +1,6 @@
 """Native configuration migration and image persona binding; no services started."""
 import base64
+from contextlib import closing
 import importlib.util
 import io
 import json
@@ -7,6 +8,8 @@ import os
 from pathlib import Path
 import re
 import runpy
+import signal
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -46,6 +49,16 @@ def test_cloud_start_blocks_mac_ssh_environment_forwarding(tmp_path, monkeypatch
 def test_root_init_leaves_native_good_config_backup_writable_as_uid_10000(existing):
     command = [sys.executable, '-B', str(ROOT / 'tests/hermes/fixtures/config-backup-owner.py'), str(ROOT), existing]
     if os.geteuid() != 0:
+        probe = subprocess.Popen(['unshare', '--user', '--map-auto', '--map-root-user', 'true'],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        try:
+            _, err = probe.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            os.killpg(probe.pid, signal.SIGKILL)
+            probe.wait()
+            pytest.skip('nested user namespace mapping unavailable: unshare --map-auto timed out')
+        if probe.returncode != 0:
+            pytest.skip('nested user namespace mapping unavailable: ' + err.strip())
         command = ['unshare', '--user', '--map-auto', '--map-root-user', *command]
     result = subprocess.run(command, capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -159,7 +172,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv('PAIOS_INTEGRATION_PORT', '19661')
     gateway_config = tmp_path / 'gateway.json'
     gateway_config.write_text(json.dumps({'time_zone': 'Asia/Taipei', 'desktop': {'enabled': True}, 'capability_packages': {
-        'enabled': ['mijia'], 'gateway': ['mijia'], 'single_host_flags': {'mijia': 'PAIOS_ENABLE_MIHOME'}}}))
+        'enabled': ['mijia'], 'gateway': ['mijia']}}))
     monkeypatch.setenv('PAIOS_PRODUCT_CONFIG', str(gateway_config))
     monkeypatch.delenv('PAIOS_STAGE', raising=False)
     monkeypatch.setattr(cloud.os, 'chown', lambda *args: None)
@@ -314,9 +327,8 @@ def test_single_host_uses_configured_models_and_optional_mcp_only(home, monkeypa
     monkeypatch.setenv('PAIOS_DEPLOYMENT', 'single-host')
     monkeypatch.delenv('PAIOS_PHONE_PROVIDER')
     Path(os.environ['PAIOS_PRODUCT_CONFIG']).write_text(json.dumps({
-        'time_zone': 'Asia/Taipei', 'desktop': {'enabled': True},
-        'capability_packages': {'enabled': ['mijia', 'owner-mac'], 'gateway': ['mijia', 'owner-mac'],
-            'single_host_flags': {'mijia': 'PAIOS_ENABLE_MIHOME', 'owner-mac': 'PAIOS_ENABLE_OWNER_MAC'}}}))
+        'time_zone': 'Asia/Taipei', 'desktop': {'enabled': False},
+        'capability_packages': {'enabled': [], 'gateway': []}}))
     source = imported_product(home)
     source['model'] = {'default': 'fixture-brain', 'provider': 'fixture-brain-provider',
                        'base_url': 'https://model.invalid/v1'}
@@ -347,16 +359,21 @@ def test_single_host_uses_configured_models_and_optional_mcp_only(home, monkeypa
     generation['config']['model']['default'] = 'fixture-updated-brain'
     generation['revision'] = 2
     projection.write_text(json.dumps(generation))
-    monkeypatch.setenv('PAIOS_ENABLE_MIHOME', '1')
+    Path(os.environ['PAIOS_PRODUCT_CONFIG']).write_text(json.dumps({
+        'time_zone': 'Asia/Taipei', 'desktop': {'enabled': False},
+        'capability_packages': {'enabled': ['mijia'], 'gateway': ['mijia']}}))
     cloud.initialize(home, INTEGRATION, PRODUCT_CONFIG)
     assert load(home)['model']['default'] == 'fixture-updated-brain'
     assert 'mijia' in load(home)['mcp_servers']
-    monkeypatch.setenv('PAIOS_ENABLE_OWNER_MAC', '1')
-    monkeypatch.setenv('PAIOS_ENABLE_WECHAT', '1')
+    Path(os.environ['PAIOS_PRODUCT_CONFIG']).write_text(json.dumps({
+        'time_zone': 'Asia/Taipei', 'desktop': {'enabled': True},
+        'capability_packages': {'enabled': ['mijia', 'owner-mac', 'wechat-mac'], 'gateway': ['mijia', 'owner-mac', 'wechat-mac']}}))
     cloud.initialize(home, INTEGRATION, PRODUCT_CONFIG)
     assert 'personal_aios:wechat' not in load(home)['skills']['disabled']
     assert 'owner_mac' in load(home)['mcp_servers']
-    monkeypatch.setenv('PAIOS_ENABLE_WECHAT', '0')
+    Path(os.environ['PAIOS_PRODUCT_CONFIG']).write_text(json.dumps({
+        'time_zone': 'Asia/Taipei', 'desktop': {'enabled': True},
+        'capability_packages': {'enabled': ['mijia', 'owner-mac'], 'gateway': ['mijia', 'owner-mac']}}))
     cloud.initialize(home, INTEGRATION, PRODUCT_CONFIG)
     assert 'personal_aios:wechat' in load(home)['skills']['disabled']
     assert 'owner_mac' in load(home)['mcp_servers']
@@ -370,6 +387,51 @@ def test_single_host_uses_configured_models_and_optional_mcp_only(home, monkeypa
     assert not (home / 'mobilerun-config.yaml').exists()
     assert not any(name in phone for name in ('PAIOS_EXECUTOR_FAST_KEY_FILE', 'PAIOS_EXECUTOR_THOROUGH_KEY_FILE',
                                             'PAIOS_DEEPSEEK_KEY_FILE', 'PAIOS_OPENCODE_KEY_FILE', 'PAIOS_SILICONFLOW_KEY_FILE'))
+
+
+@pytest.mark.parametrize('owner_mac', [False, True])
+def test_rendered_single_host_selection_matches_hermes_and_gateway_without_runtime_flags(home, monkeypatch, owner_mac):
+    import shutil
+    stage = home / 'render-root'
+    for rel in ('deploy/cloud/prepare-build.py', 'deploy/cloud/release_migrations.py', 'deploy/cloud/staging_config.py',
+                'deploy/cloud/cloud.json', 'deploy/cloud/release-contract.json',
+                'deploy/cloud/single_host_models.py', 'deploy/cloud/model-settings-import.example.json',
+                'deploy/cloud/front.conf.in', 'deploy/cloud/paios-staging-snapshot.timer',
+                'deploy/cloud/paios_roaming_guard.js.in'):
+        target = stage / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / rel, target)
+    render_env = {k: v for k, v in os.environ.items() if not k.startswith('PAIOS_')}
+    render_env.update(PAIOS_DEPLOYMENT='single-host', PAIOS_PUBLIC_HOST='single.example.invalid',
+                      PAIOS_BRAIN_MODEL='fixture-brain', PAIOS_BRAIN_BASE_URL='https://model.invalid/v1',
+                      PAIOS_BRAIN_CONTEXT_LIMIT='32768', PAIOS_BRAIN_MAX_OUTPUT_TOKENS='128')
+    if owner_mac:
+        render_env['PAIOS_ENABLE_OWNER_MAC'] = '1'
+    subprocess.run([sys.executable, str(stage / 'deploy/cloud/prepare-build.py'), '--config-only'],
+                   env=render_env, check=True, capture_output=True)
+    rendered = stage / 'deploy/cloud/.build/production.json'
+    monkeypatch.setenv('PAIOS_DEPLOYMENT', 'single-host')
+    monkeypatch.setenv('PAIOS_PRODUCT_CONFIG', str(rendered))
+    for flag in ('PAIOS_ENABLE_MIHOME', 'PAIOS_ENABLE_OWNER_MAC', 'PAIOS_ENABLE_WECHAT', 'PAIOS_ENABLE_PHONE'):
+        monkeypatch.delenv(flag, raising=False)
+    monkeypatch.setenv('PAIOS_PHONE_PROVIDER', 'off')
+    cloud.initialize(home, INTEGRATION, PRODUCT_CONFIG)
+    cfg = load(home)
+    hermes_tools = set(cfg['personal_aios']['capability_tools'])
+    assert ('mcp__owner_mac__computer_use' in hermes_tools) is owner_mac
+    assert ('mcp__desktop__desktop_list' in hermes_tools or 'desktop' in cfg['mcp_servers']) is owner_mac
+    assert ('mcp__meeting_assistant__read_deck' in hermes_tools) is owner_mac
+    assert not ({'mijia', 'phone'} & set(cfg['mcp_servers']))
+    assert 'personal_aios:wechat' in cfg['skills']['disabled']
+    packages_ts = ROOT / '01-product-half-finished/backend/services/personal-aios-integration/src/capability/packages.ts'
+    code = ('import {packageCatalog} from ' + json.dumps(str(packages_ts)) + ';'
+            'console.log(JSON.stringify([...new Set([...packageCatalog().values()].map(t=>t.package))].sort()));')
+    gw_env = {k: v for k, v in os.environ.items() if not k.startswith('PAIOS_')}
+    gw_env['PAIOS_PRODUCT_CONFIG'] = str(rendered)
+    gw_pkgs = set(json.loads(subprocess.run(['node', '--input-type=module', '-e', code],
+                                            env=gw_env, check=True, capture_output=True, text=True).stdout))
+    assert ({'desktop', 'owner-mac', 'meeting-assistant'} <= gw_pkgs) is owner_mac
+    assert not ({'mijia', 'phone', 'wechat-mac'} & gw_pkgs)
 
 
 
@@ -491,8 +553,7 @@ def test_builder_transport_is_confined_to_build_profile(home, monkeypatch):
     assert 'builder_url' not in owner['personal_aios']
     assert 'write_approval' not in owner['skills']
     assert not build['skills'].get('write_approval', False)
-    assert not {'terminal', 'file', 'code_execution'} & set(build['platform_toolsets']['api_server'])
-    assert {'skills', 'skills_hub'} <= set(build['platform_toolsets']['api_server'])
+    assert {'terminal', 'file', 'code_execution', 'skills', 'skills_hub'} <= set(build['platform_toolsets']['api_server'])
     assert owner['model'] == imported_product(home)['model']
     assert not {'providers', 'custom_providers'} & set(build['personal_aios'])
     from agent.deadline import resolve_timeout
@@ -550,7 +611,6 @@ def test_cloud_phone_provider_controls_production_and_staging_registration(home,
     servers = config['mcp_servers']
     assert (config['agent']['max_tool_calls'], config['agent']['tool_call_milestone_interval']) == (120, 20)
     assert not {'max_turns', 'background_max_turns', 'run_budget_seconds'} & config['agent'].keys()
-    assert config['tools']['tool_search']['enabled'] == 'off'
     assert all(server['tools'] == {'resources': False, 'prompts': False} for server in servers.values())
     if provider == 'off':
         assert 'phone' not in servers
@@ -589,7 +649,8 @@ def test_mac_android_phone_is_registered_without_agentbay(home, monkeypatch):
     gateway = Path(os.environ['PAIOS_PRODUCT_CONFIG'])
     product = json.loads(gateway.read_text())
     for key in ('enabled', 'gateway'):
-        product['capability_packages'][key] = [name for name in product['capability_packages'][key] if name != 'phone']
+        if 'phone' not in product['capability_packages'][key]:
+            product['capability_packages'][key].append('phone')
     gateway.write_text(json.dumps(product))
     cloud.initialize(home, INTEGRATION, PRODUCT_CONFIG)
     config = load(home)
@@ -620,7 +681,7 @@ from pathlib import Path
 spec = importlib.util.spec_from_file_location('configured_fake', sys.argv[1])
 fake = importlib.util.module_from_spec(spec); spec.loader.exec_module(fake)
 async def run():
-    result = await fake.phone_task('read synthetic itinerary', principal_id='fixture-owner', effect={'kind':'read','task_type':'read_itinerary','requested':True})
+    result = await fake.phone_task('read synthetic itinerary', principal_id='fixture-owner', task_type='read_itinerary')
     await fake._jobs[result['job_id']]['task']
     assert not fake._jobs
     print(json.dumps(result))
@@ -835,7 +896,6 @@ def test_mijia_config_uses_supplied_profile_or_fake(home, monkeypatch, staging):
         assert config['mcp_servers']['phone']['command'] == server['command']
     assert (config['agent']['max_tool_calls'], config['agent']['tool_call_milestone_interval']) == (120, 20)
     assert not {'max_turns', 'background_max_turns', 'run_budget_seconds'} & config['agent'].keys()
-    assert config['tools']['tool_search']['enabled'] == 'off'
     assert all(server['tools'] == {'resources': False, 'prompts': False}
                for server in config['mcp_servers'].values())
     assert {'memory', 'session_search', 'skills', 'delegation', 'kanban', 'terminal', 'file', 'skills_hub'} <= set(config['platform_toolsets']['api_server'])
@@ -913,6 +973,15 @@ def test_workshop_backend_and_native_growth_survive_cloud_restart(home, monkeypa
     assert build['skills']['external_dirs'] == []
     assert build['personal_aios']['skill_groups'] == ['shared-skills']
     assert build['terminal']['ssh_key'] == str(home / 'workshop-ssh/id_ed25519')
+    exposure = json.loads((ROOT / 'capability/contracts/native-tool-scope.v1.json').read_text())['tool_exposure']
+    for name, profile in [('owner', config), ('build', build)]:
+        assert profile['tools']['tool_search'] == {'enabled': 'on', 'listing': exposure['listing'],
+            'defer': exposure['scopes'][name]['deferred_core_tools']}
+    assert config['skills']['guard_agent_created'] is False
+    for name in ('yimi-guest', 'yimi-uncertain', 'yimi-care'):
+        child = load(home / 'profiles' / name)
+        assert child['tools']['tool_search'] == {'enabled': 'off'}
+        assert child['skills']['guard_agent_created'] is True
     assert 'grantable_toolsets' not in build['personal_aios']
     assert build['memory'] == {'provider': 'personal_aios/memory', 'memory_enabled': False, 'user_profile_enabled': False}
     assert not (home / 'profiles/yimi-build/skills').exists() and not (home / 'profiles/yimi-build/SOUL.md').exists()
@@ -936,8 +1005,19 @@ def test_workshop_backend_and_native_growth_survive_cloud_restart(home, monkeypa
     assert not any(path.name == 'id_ed25519' for path in cloud.ACCESS.iterdir())
     assert (cloud.ACCESS / 'authorized_keys').read_bytes() == (
         b'restrict,command="/usr/local/bin/workshop-scope" ' + (home / 'workshop-ssh/id_ed25519.pub').read_bytes() +
-        b'restrict,command="/usr/local/bin/workshop-scope --offline" ' + (home / 'workshop-ssh/owner_ed25519.pub').read_bytes())
+        b'restrict,command="/usr/local/bin/workshop-scope --owner-files" ' + (home / 'workshop-ssh/owner_ed25519.pub').read_bytes() +
+        b'restrict,command="/usr/local/bin/workshop-scope --capability-sandbox" ' + (home / 'workshop-ssh/capability_ed25519.pub').read_bytes())
     assert 'ForceCommand ' not in (ROOT / 'deploy/cloud/Dockerfile.workshop').read_text()
+
+
+@pytest.mark.parametrize('invalid', [None, {}, {'tool_exposure': {'scopes': []}}])
+def test_invalid_exposure_aborts_initialization(home, monkeypatch, invalid):
+    path = home / 'scope.json'
+    if invalid is not None:
+        path.write_text(json.dumps(invalid))
+    monkeypatch.setattr(cloud, 'NATIVE_SCOPE', path)
+    with pytest.raises(ValueError, match='tool_exposure'):
+        cloud.initialize(home, INTEGRATION, PRODUCT_CONFIG)
 
 
 def test_migrated_native_provider_and_owner_files_survive_restarts(home):
@@ -970,7 +1050,7 @@ def test_migrated_native_provider_and_owner_files_survive_restarts(home):
             if key not in {'max_turns', 'background_max_turns', 'run_budget_seconds', 'max_tokens', 'reasoning_effort'}},
             'max_tool_calls': 120, 'tool_call_milestone_interval': 20}
         assert {'memory', 'session_search', 'skills', 'delegation', 'kanban', 'terminal', 'file', 'skills_hub'} <= set(config['platform_toolsets']['api_server'])
-        assert config['tools']['tool_search'] == {'enabled': 'off'}
+        assert config['tools']['tool_search']['enabled'] == 'on'
         assert config['network']['force_ipv4'] is True
         assert (home / 'SOUL.md').resolve() == INTEGRATION / 'persona/yimi.md'
         assert (home / 'skills/learned.md').read_text() == 'owner learned skill\n'
@@ -1176,7 +1256,6 @@ def test_mac_staging_launcher_isolates_authority_before_start(tmp_path, case):
     assert 'mijia' in config['platform_toolsets']['api_server']
     assert (config['agent']['max_tool_calls'], config['agent']['tool_call_milestone_interval']) == (120, 20)
     assert not {'max_turns', 'background_max_turns', 'run_budget_seconds'} & config['agent'].keys()
-    assert config['tools']['tool_search']['enabled'] == 'off'
     phone = config['mcp_servers']['phone']
     assert phone['tools'] == {'resources': False, 'prompts': False}
     if case == 'real':
@@ -1224,7 +1303,7 @@ def test_staging_quarantines_imported_env_hooks_and_plugins_but_keeps_local_lear
     assert 'skills' in config['platform_toolsets']['api_server']
 
 
-@pytest.mark.parametrize("bundle_format,legacy_online", [(1,None), (2,None), (3,0), (3,1), (3,2), (4,None)])
+@pytest.mark.parametrize("bundle_format,legacy_online", [(1,None), (2,None), (3,0), (3,1), (3,2), (4,None), (4,"pre-profile")])
 def test_restore_uses_selected_file_mount_and_preserves_imported_secrets(home, monkeypatch, bundle_format, legacy_online):
     from contextlib import nullcontext
     spec = importlib.util.spec_from_file_location('cloud_migrate', ROOT / 'deploy/cloud/migrate.py')
@@ -1235,6 +1314,8 @@ def test_restore_uses_selected_file_mount_and_preserves_imported_secrets(home, m
     bundle, secrets = home / 'bundle', home / 'secrets'
     bundle.mkdir()
     owners = list(migration.OWNER_VOLUMES) if bundle_format == 4 else []
+    if legacy_online == "pre-profile":
+        owners = ["desktop-in", "desktop-out", "workshop-data"]
     archives = (migration.ONLINE_ARCHIVES if bundle_format in (3,4) else migration.CLOUD_ARCHIVES if bundle_format == 2 else
         ['hermes-home', 'central-storage', 'secrets', 'resources', 'state', 'models']) + owners
     (bundle / 'manifest.json').write_text(json.dumps({'format': bundle_format, 'consistency': 'online' if bundle_format in (3,4) else 'staging',
@@ -1291,6 +1372,8 @@ def test_restore_uses_selected_file_mount_and_preserves_imported_secrets(home, m
         prepared.mkdir()
         definition['volumes']['workshop-data-staging']['driver_opts'] = {'type':'none','o':'bind','device':str(prepared)}
         definition['volumes']['errands-staging'] = {'name':'new_errands-staging'}
+        definition['services']['gateway-staging']['volumes'].append(
+            {'source':'model-settings-authority-staging','target':'/data/central-storage/model-settings'})
         definition['services']['gateway-staging']['volumes'].append({'source':'errands-staging','target':'/data/state/errands'})
     calls = []
     restored = home / 'restored'
@@ -1385,6 +1468,7 @@ def test_restore_uses_selected_file_mount_and_preserves_imported_secrets(home, m
         assert f'device={prepared}' in create and 'type=none' in create and 'o=bind' in create
         owner_restore = next(command for command in calls if 'new_owner-data-staging:/restore' in command)
         assert 'new_errands-staging:/restore/state/errands' in owner_restore
+        assert 'new_model-settings-authority-staging:/restore/central-storage/model-settings' not in owner_restore
     assert {path.name for path in secrets.iterdir()} == {'projection.json', 'build-projection.json', 'postgres.password'}
     assert (secrets / 'postgres.password').read_bytes() == b'fixture-stage-password'
     restored_home = restored / 'new_hermes-home-staging'
@@ -1432,6 +1516,7 @@ def test_cloud_snapshot_preserves_owner_state_and_excludes_raw_photos(home, monk
     sources = {name: home / name for name in ['hermes-home', 'owner-data', 'models', 'secrets', 'errands', *migration.OWNER_VOLUMES]}
     for source in sources.values():
         source.mkdir()
+    (sources['core-profile'] / 'USER.md').write_text('owner profile')
     (sources['desktop-out'] / '.issued').mkdir(mode=0o700)
     (sources['desktop-out'] / '.issued/token').write_text('1792100000')
     sources['desktop-out'].chmod(0o711)
@@ -1463,6 +1548,9 @@ def test_cloud_snapshot_preserves_owner_state_and_excludes_raw_photos(home, monk
         path = owner / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(relative)
+    settings = 'central-storage/model-settings/revision'
+    (owner / settings).parent.mkdir()
+    (owner / settings).write_text('captured')
     with sqlite3.connect(owner / 'state/payment.sqlite') as payments:
         payments.execute('CREATE TABLE events(seq INTEGER PRIMARY KEY, kind TEXT)')
         payments.execute("INSERT INTO events VALUES (1, 'payment_retained')")
@@ -1519,6 +1607,9 @@ def test_cloud_snapshot_preserves_owner_state_and_excludes_raw_photos(home, monk
             'source': str(sources['secrets'] / 'postgres.password')}, {'target':'/opt/data/state/errands','source':'errands'}]}, 'postgres': {
             'environment': {'POSTGRES_USER': 'owner_user', 'POSTGRES_DB': 'owner_db'},
             'command': ['postgres', '-p', '6543']}}}
+    definition['volumes']['model-settings-authority'] = {'name':'production_settings'}
+    definition['services']['gateway']['volumes'].append(
+        {'target':'/opt/data/central-storage/model-settings','source':'model-settings-authority'})
     real_run, calls = subprocess.run, []
     def execute(command, **kwargs):
         calls.append(command)
@@ -1532,6 +1623,7 @@ def test_cloud_snapshot_preserves_owner_state_and_excludes_raw_photos(home, monk
                 assert mount.endswith(':/source:ro')
             if source == 'production_owner-data':
                 assert 'production_errands:/source/state/errands:ro' in command
+                assert ('production_settings:/source/central-storage/model-settings:ro' in command) == (consistency != 'staging')
             if source.startswith('production_'):
                 source = str(sources[source.removeprefix('production_')])
             if 'python3' in command:
@@ -1562,6 +1654,7 @@ def test_cloud_snapshot_preserves_owner_state_and_excludes_raw_photos(home, monk
         captured = owner / 'central-storage/.snapshots/fixture'
         shutil.copytree(owner / 'central-storage', home / 'captured')
         shutil.copytree(home / 'captured', captured)
+        (owner / settings).write_text('late')
         (owner / 'state/call-turns/owner.json').write_text('{}')
         shutil.copytree(owner, captured / '.consumer-state', symlinks=True, ignore=shutil.ignore_patterns('central-storage'))
         # A new audio reference published after the authority cut must not enter the bundle.
@@ -1627,6 +1720,9 @@ def test_cloud_snapshot_preserves_owner_state_and_excludes_raw_photos(home, monk
                     'state/current.json', 'state/errands/task.json', 'future-store/owner.json',
                     'state/payment.sqlite', 'state/payment-audit.jsonl', 'workshop/skills/learned.bin'}
         if consistency in ('frozen', 'online'):
+            expected.add(settings)
+            assert [archive.extractfile(m).read() for m in archive.getmembers()
+                    if m.name.removeprefix('./') == settings] == [b'captured']
             expected.update({'state/call-turns/owner.wav', 'state/call-turns/owner.json',
                 'central-storage/visual-memory/frames/camera.jpg',
                 'central-storage/visual-memory/frames/camera.thumb.jpg',
@@ -1693,7 +1789,7 @@ def test_cloud_snapshot_preserves_owner_state_and_excludes_raw_photos(home, monk
         target = json.loads(json.dumps(definition))
         target['volumes']['postgres'] = {'name':'restored_postgres'}
         target['services']['gateway']['environment']['PAIOS_SECRET_ROOT'] = '/run/secrets'
-        target['services']['gateway']['volumes'] = [
+        target['services']['gateway']['volumes'][0:1] = [
             {'target':'/run/secrets/postgres.password','source':str(restored_secrets / 'postgres.password')},
             {'target':'/etc/paios/cloud.json','source':str(home / 'cloud.json')}]
         ownership = []
@@ -1703,6 +1799,9 @@ def test_cloud_snapshot_preserves_owner_state_and_excludes_raw_photos(home, monk
                 (restored_volumes / command[-1]).mkdir(parents=True, exist_ok=True)
             if command[:2] == ['docker', 'run'] and 'sh' in command:
                 volume = command[command.index('-v') + 1].removesuffix(':/restore')
+                if volume == 'production_owner-data':
+                    assert 'production_settings:/restore/central-storage/model-settings' in command
+                    assert (restored_volumes / 'production_settings').is_dir()
                 script = command[-1].replace('/bundle', str(bundle)).replace('/restore', str(restored_volumes / volume))
                 real_run(['sh', '-ec', script.split('chown -R', 1)[0].rstrip('; ')], check=True)
             return SimpleNamespace(stdout=json.dumps(target) if '--format' in command else '')
@@ -1727,6 +1826,7 @@ def test_cloud_snapshot_preserves_owner_state_and_excludes_raw_photos(home, monk
                 for member in archive:
                     if member.isfile():
                         assert (restored_tree / member.name).read_bytes() == archive.extractfile(member).read()
+        assert (restored_volumes / 'production_core-profile/USER.md').read_text() == 'owner profile'
         restored_home = restored_volumes / 'production_hermes-home'
         assert (restored_home / 'config.yaml').read_bytes() == (sources['hermes-home'] / 'config.yaml').read_bytes()
         restored_backup = restored_home / 'backups/config/config.yaml.good.fixture'
@@ -2038,6 +2138,70 @@ def test_http_backup_readback_failure_retains_hot_file(home, monkeypatch, split)
         server.shutdown(); server.server_close(); worker.join()
 
 
+@pytest.fixture
+def closed_wal(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / 'deploy/cloud'))
+    path = tmp_path / 'source/store.db'
+    path.parent.mkdir()
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute('PRAGMA journal_mode=WAL').fetchone() == ('wal',)
+        db.executescript('CREATE TABLE facts(value); INSERT INTO facts VALUES (1);')
+    assert list(path.parent.iterdir()) == [path]
+    return path
+
+
+def test_online_snapshot_closed_wal_readonly(closed_wal, tmp_path):
+    import migrate
+    from readonly_sqlite import backup_readonly_sqlite
+
+    closed_wal.parent.chmod(0o555)
+    try:
+        backup_readonly_sqlite(closed_wal, tmp_path / 'direct.db', live=True)
+        migrate.snapshot_sqlite(closed_wal.parent, tmp_path / 'snapshot', [], hermes=True)
+        assert list(closed_wal.parent.iterdir()) == [closed_wal]
+    finally:
+        closed_wal.parent.chmod(0o700)
+    for target in (tmp_path / 'direct.db', tmp_path / 'snapshot/store.db'):
+        with closing(sqlite3.connect(target)) as db:
+            assert db.execute('SELECT * FROM facts').fetchall() == [(1,)]
+
+
+def test_online_snapshot_refuses_orphan_wal(closed_wal, tmp_path):
+    from readonly_sqlite import backup_readonly_sqlite
+
+    orphan = tmp_path / 'orphan/store.db'
+    orphan.parent.mkdir()
+    with closing(sqlite3.connect(closed_wal)) as writer:
+        writer.executescript('INSERT INTO facts VALUES (2);')
+        orphan.write_bytes(closed_wal.read_bytes())
+        (orphan.parent / 'store.db-wal').write_bytes((closed_wal.parent / 'store.db-wal').read_bytes())
+    orphan.parent.chmod(0o555)
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            backup_readonly_sqlite(orphan, tmp_path / 'backup.db', live=True)
+    finally:
+        orphan.parent.chmod(0o700)
+
+
+def test_online_snapshot_includes_writer_during_immutable_copy(closed_wal, tmp_path):
+    from readonly_sqlite import backup_readonly_sqlite
+
+    target = tmp_path / 'backup.db'
+    with closing(sqlite3.connect(closed_wal)) as writer:
+        class ConcurrentCopy(sqlite3.Connection):
+            def backup(self, destination):
+                super().backup(destination)
+                writer.executescript('INSERT INTO facts VALUES (2);')
+
+        original = sqlite3.connect
+        with patch.object(sqlite3, 'connect') as connect:
+            connect.side_effect = lambda path, **kw: original(
+                path, factory=ConcurrentCopy if 'immutable=1' in str(path) else sqlite3.Connection, **kw)
+            backup_readonly_sqlite(closed_wal, target, live=True)
+    with closing(sqlite3.connect(target)) as db:
+        assert db.execute('SELECT * FROM facts ORDER BY value').fetchall() == [(1,), (2,)]
+
+
 def test_online_archive_keeps_committed_sqlite_state_and_omits_wal_frames(home):
     import sqlite3
     spec = importlib.util.spec_from_file_location('cloud_online_archive', ROOT / 'deploy/cloud/migrate.py')
@@ -2166,6 +2330,50 @@ def test_archive_authority_snapshot_keeps_version_set_tombstones_and_rejects_mis
     copy()
     with pytest.raises(ValueError,match='missing a retained legacy original'):
         migration.verify_snapshot_closure(output,contract)
+
+
+def test_snapshot_closure_verifies_multipart_cold_dependencies(home):
+    spec = importlib.util.spec_from_file_location('cloud_multipart_closure', ROOT / 'deploy/cloud/migrate.py')
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+    source = home / 'owner-data'
+    captured = source / 'central-storage/.snapshots/fixture'
+    captured.mkdir(parents=True)
+    (captured / '.consumer-state').mkdir()
+    loc_pack, part_pack, anchor_pack, orphan_pack = '1' * 64, '2' * 64, '3' * 64, '4' * 64
+    with closing(sqlite3.connect(captured / 'cold.sqlite')) as db, db:
+        db.executescript(
+            'CREATE TABLE locations(namespace TEXT NOT NULL,key TEXT NOT NULL,pack TEXT NOT NULL,size INTEGER NOT NULL,hash TEXT NOT NULL,PRIMARY KEY(namespace,key));'
+            'CREATE TABLE packs(key TEXT PRIMARY KEY,size INTEGER NOT NULL,replaceable INTEGER NOT NULL DEFAULT 0);'
+            'CREATE TABLE cold_jobs(namespace TEXT,key TEXT,plan TEXT NOT NULL,anchor TEXT,PRIMARY KEY(namespace,key));'
+            'CREATE TABLE cold_parts(namespace TEXT,key TEXT,ordinal INTEGER,pack TEXT NOT NULL,PRIMARY KEY(namespace,key,ordinal));'
+        )
+        db.execute("INSERT INTO locations VALUES('objects',?,?,42,?)", ('a' * 64, loc_pack, 'a' * 64))
+        db.execute("INSERT INTO cold_parts VALUES('objects',?,0,?)", ('b' * 64, part_pack))
+        db.execute("INSERT INTO cold_jobs VALUES('objects',?,'{}',?)", ('b' * 64, anchor_pack))
+        db.execute("INSERT INTO cold_jobs VALUES('objects',?,'{}',NULL)", ('c' * 64,))
+        db.executemany('INSERT INTO packs(key,size) VALUES(?,?)', [
+            (loc_pack, 42), (part_pack, 64), (anchor_pack, 128), (orphan_pack, 99),
+        ])
+    output = home / 'multipart-owner.tar.gz'
+    def verify(packs):
+        contract = {'schema': 'paios.archive.snapshot.v1', 'dependency_mode': 'remote-versioned', 'dependency_packs': packs}
+        (captured / 'snapshot.json').write_text(json.dumps(contract))
+        with output.open('wb') as stream:
+            migration.archive_online(source, stream, [], archive_snapshot=captured)
+        migration.verify_snapshot_closure(output, contract)
+    verify([{'key': loc_pack, 'size': 42}, {'key': part_pack, 'size': 64}, {'key': anchor_pack, 'size': 128}])
+    with pytest.raises(ValueError, match='^snapshot remote dependency set is incomplete$'):
+        verify([{'key': loc_pack, 'size': 42}, {'key': anchor_pack, 'size': 128}])
+    with closing(sqlite3.connect(captured / 'cold.sqlite')) as db, db:
+        db.execute('DELETE FROM packs WHERE key=?', (part_pack,))
+    with pytest.raises(ValueError, match='^snapshot remote dependency set is incomplete$'):
+        verify([{'key': loc_pack, 'size': 42}, {'key': anchor_pack, 'size': 128}])
+    with closing(sqlite3.connect(captured / 'cold.sqlite')) as db, db:
+        db.execute('INSERT INTO packs(key,size) VALUES(?,64)', (part_pack,))
+        db.execute('DELETE FROM packs WHERE key=?', (anchor_pack,))
+    with pytest.raises(ValueError, match='^snapshot remote dependency set is incomplete$'):
+        verify([{'key': loc_pack, 'size': 42}, {'key': part_pack, 'size': 64}])
 
 
 def test_owner_volume_change_during_checkpoint_fails_export(home, monkeypatch):
@@ -2389,7 +2597,8 @@ def test_cloud_renderer_preserves_supplied_fictional_video_resources(tmp_path):
     import shutil
     cloud = tmp_path / 'deploy/cloud'
     cloud.mkdir(parents=True)
-    for name in ('prepare-build.py', 'staging_config.py', 'front.conf.in', 'paios_roaming_guard.js.in', 'paios-staging-snapshot.timer'):
+    for name in ('prepare-build.py', 'release_migrations.py', 'staging_config.py', 'front.conf.in', 'paios_roaming_guard.js.in',
+                 'paios-staging-snapshot.timer', 'paios-cloud-backup.service', 'paios-cloud-backup.timer'):
         shutil.copyfile(ROOT / 'deploy/cloud' / name, cloud / name)
     fixture = {'payment': {'enabled': True, 'staging': False}, 'product_resources': {
         'postgres': {'host': 'fixture-postgres'},
@@ -2407,7 +2616,11 @@ def test_cloud_renderer_preserves_supplied_fictional_video_resources(tmp_path):
         'PAIOS_AVATAR_URL': ''}
     subprocess.run([sys.executable, str(cloud / 'prepare-build.py'), '--config-only'],
                    env=environment, check=True, capture_output=True)
-    resources = json.loads((cloud / '.build/production.json').read_text())['product_resources']
+    production = json.loads((cloud / '.build/production.json').read_text())
+    for suffix, prefix in [('timer', '04:35:00 '), ('service', 'TZ=')]:
+        unit = (cloud / f'.build/paios-cloud-backup.{suffix}').read_text()
+        assert prefix + production['time_zone'] in unit and '@PAIOS_TIME_ZONE@' not in unit
+    resources = production['product_resources']
     assert resources['amap_key_file'] == '${PAIOS_SECRET_ROOT}/fixture-amap.key'
     assert resources['video_call'] == {
         'provider': 'vidu_component', 'api_key_file': '${PAIOS_SECRET_ROOT}/fixture-video.key',
@@ -2530,7 +2743,7 @@ def test_I9_I14_payment_secret_mounts_are_scoped_and_staging_uses_own_keys():
 
 def test_I13_I14_rendered_staging_quarantines_restored_payment_intents(tmp_path):
     import shutil
-    for relative in ['deploy/cloud/prepare-build.py', 'deploy/cloud/staging_config.py', 'deploy/cloud/cloud.json',
+    for relative in ['deploy/cloud/prepare-build.py', 'deploy/cloud/release_migrations.py', 'deploy/cloud/staging_config.py', 'deploy/cloud/cloud.json',
                      'deploy/cloud/front.conf.in', 'deploy/cloud/paios-staging-snapshot.timer',
                      'deploy/cloud/paios_roaming_guard.js.in']:
         target = tmp_path / relative
@@ -2590,7 +2803,7 @@ def test_cloud_memory_budget_keeps_realtime_path_resident():
     realtime = ('gateway', 'livekit', 'front', 'frpc')
     assert sum(mib(services[name]) for name in realtime) + 512 <= 3723
     # Staging (3584 MiB budget) holds its real-time path the same way; its background services overcommit by the
-    # same swap allowances, and the builder stays stopped while staging qualification runs.
+    # same swap allowances.
     assert sum(mib(services[name + '-staging']) for name in realtime if name != 'frpc') + 512 <= 3584
     # A host-wide OOM must pick background services first: the real-time path is protected, sandboxed builds go first.
     for name in realtime + tuple(name + '-staging' for name in realtime if name != 'frpc'):
@@ -2607,7 +2820,8 @@ def test_cloud_memory_budget_keeps_realtime_path_resident():
     assert (services['gateway']['mem_limit'], services['gateway']['memswap_limit'], services['gateway']['cpus']) == ('2304m', '2304m', 3.0)
     assert (services['gateway-staging']['mem_limit'], services['gateway-staging']['memswap_limit'], services['gateway-staging']['cpus']) == ('1792m', '1792m', 0.7)
     # Only background services may swap, each by an explicit allowance.
-    allowances = {'hermes': 256, 'workshop': 128, 'postgres': 64, 'cold-webdav': 64}
+    allowances = {'hermes': 256, 'workshop': 128,
+                  'postgres': 64, 'cold-webdav': 64}
     assert not set(allowances) & set(realtime)
     for name, service in services.items():
         assert mib(service, 'memswap_limit') - mib(service) == allowances.get(name.removesuffix('-staging'), 0), name
@@ -2738,7 +2952,7 @@ def test_n13_switch_renders_deployment_zone_before_migrate_and_native_init(home,
     # Keep the real renderer and its live-mount guard; only Docker inspection belongs to the synthetic stack.
     monkeypatch.setattr(release, 'live_front', lambda host: (
         'synthetic-front', {destination: str(path.resolve()) for destination, path in live_front.items()}))
-    for name in ('prepare-build.py', 'staging_config.py', 'cloud.json', 'release_storage.py', 'front.conf.in',
+    for name in ('prepare-build.py', 'release_migrations.py', 'staging_config.py', 'cloud.json', 'release_storage.py', 'front.conf.in',
                  'paios_roaming_guard.js.in', 'paios-staging-snapshot.timer'):
         shutil.copyfile(ROOT / 'deploy/cloud' / name, candidate / 'deploy/cloud' / name)
     authority = candidate / release.SNAPSHOT_AUTHORITY
@@ -2897,3 +3111,40 @@ def test_phone_runtime_uses_settings_service_without_model_config_generation(hom
     assert not any(key in phone['env'] for key in ('PAIOS_DEEPSEEK_KEY_FILE', 'PAIOS_SILICONFLOW_KEY_FILE',
                                                   'PAIOS_OPENCODE_KEY_FILE', 'PAIOS_EXECUTOR_FAST_KEY_FILE',
                                                   'PAIOS_EXECUTOR_THOROUGH_KEY_FILE'))
+
+
+def test_hermes_owner_paths_and_online_archive_skip_runtime_unix_sockets():
+    import socket
+    import tempfile
+    spec = importlib.util.spec_from_file_location('cloud_hermes_sockets', ROOT / 'deploy/cloud/migrate.py')
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+    with tempfile.TemporaryDirectory(dir='/tmp') as temp_dir:
+        sockets = []
+        try:
+            source = Path(temp_dir)
+            (source / 'config.yaml').write_text('model: fixture\n')
+            (source / 'state').mkdir()
+            (source / 'state/session.json').write_text('{"ok":true}')
+            for relative in ('gateway.sock', 'state/gateway.loop-tick.123.sock'):
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sockets.append(sock)
+                sock.bind(str(source / relative))
+                sock.listen(1)
+            relatives = {path.relative_to(source).as_posix() for path in migration.owner_paths(source, hermes=True)}
+            assert relatives == {'.', 'config.yaml', 'state', 'state/session.json'}
+            stream = io.BytesIO()
+            migration.archive_online(source, stream, [], hermes=True)
+            stream.seek(0)
+            with tarfile.open(fileobj=stream, mode='r:gz') as archive:
+                assert set(archive.getnames()) == {'config.yaml', 'state', 'state/session.json'}
+                assert archive.extractfile('config.yaml').read() == b'model: fixture\n'
+                assert archive.extractfile('state/session.json').read() == b'{"ok":true}'
+            with pytest.raises(ValueError, match=r'unsafe snapshot file: gateway\.sock'):
+                migration.archive_online(source, io.BytesIO(), [], hermes=False)
+            os.mkfifo(source / 'state/runtime.fifo')
+            with pytest.raises(ValueError, match=r'unsafe snapshot file: state/runtime\.fifo'):
+                migration.archive_online(source, io.BytesIO(), [], hermes=True)
+        finally:
+            for sock in sockets:
+                sock.close()

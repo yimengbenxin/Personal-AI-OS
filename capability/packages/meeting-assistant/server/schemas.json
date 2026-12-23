@@ -70,9 +70,6 @@
           }
         },
         "additionalProperties": false
-      },
-      "owner_requested": {
-        "type": "boolean"
       }
     },
     "required": [
@@ -151,9 +148,6 @@
           }
         },
         "additionalProperties": false
-      },
-      "owner_requested": {
-        "type": "boolean"
       },
       "utterance_id": {
         "type": "string",
@@ -255,9 +249,6 @@
         },
         "additionalProperties": false
       },
-      "owner_requested": {
-        "type": "boolean"
-      },
       "suggestion_ids": {
         "type": "array",
         "minItems": 1,
@@ -353,9 +344,6 @@
         },
         "additionalProperties": false
       },
-      "owner_requested": {
-        "type": "boolean"
-      },
       "plan_id": {
         "type": "string",
         "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$"
@@ -449,9 +437,6 @@
           }
         },
         "additionalProperties": false
-      },
-      "owner_requested": {
-        "type": "boolean"
       },
       "operation_id": {
         "type": "string",

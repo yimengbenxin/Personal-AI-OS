@@ -1,3 +1,4 @@
+import type {HarnessFactory,HarnessRouteTable,HarnessMcpBinding} from './harness-contract.ts';
 import type {ThinkingModeConfiguration} from './voice/contracts.ts';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {RuntimeEventStore,installRuntimeEventStore,emitRuntimeEvent} from './self-events.ts';
@@ -16,17 +17,17 @@ import { pathToFileURL } from 'node:url';
 import { check, digest } from './contracts.ts';
 import { PosixStorage } from './memory/storage-entry.ts';
 import { acquireProcessLock } from './process-lock.ts';
-import { HermesClient } from './hermes-client.ts';
+import { HermesClient } from './hermes-client-entry.ts';
 import type { AdmissionPolicy } from './admission.ts';
 import type { FixtureRegisteredDevice } from './runtime.ts';
-import { createPersonalAIOSAssembly, type PersonalAIOSAssemblyResources } from './assembly.ts';
+import { ReminderScheduler, ScheduledTaskScheduler, createHarnessRouter, createPersonalAIOSAssembly, type PersonalAIOSAssemblyResources } from './assembly.ts';
 import { DashScopeTts } from './tts.ts';
 import { loadHostConfiguration, readHostKey as key } from './host-configuration.ts';
 import { openFixtureDatabase } from './memory/fixture-entry.ts';
 import { ActionAuthority, initializeActionSchema } from './actions/authority.ts';
 import { configureMediaReplay, parseMediaReplayConfiguration } from './media/setup.ts';
-import {resolveCallModel} from './voice/model-selection.ts';
-import {resolveDashScopeVoice,createAuthorityVoiceResources,authorityTtsSelection} from './model-settings-voice-runtime.ts';
+import {resolveCallFront} from './voice/model-selection.ts';
+import {createAuthorityVoiceResources,authorityTtsSelection} from './model-settings-voice-runtime.ts';
 import { createQwenVoiceResources, DASHSCOPE_DIALECTS, type DashScopeDialect } from './voice/qwen-resources.mjs';
 import { createFormalVoiceAuthority } from './voice/formal-authority.ts';
 import { configuredScoring, speakerModelIdentity, VoiceprintRegistry, DEFAULT_VOICEPRINT_POLICY, type VoiceprintScoringConfig, type VoiceprintThresholds, type AdaptiveVerifiedPolicy } from './voiceprint/registry.ts';
@@ -53,6 +54,8 @@ function validThinkingMode(value:unknown):value is ThinkingModeConfiguration {
 }
 
 export interface CentralProvisionConfiguration {
+  extra_harnesses?:Readonly<Record<string,HarnessFactory>>;
+  harness_routes?:HarnessRouteTable;
   owner_confirmation?:import('./host-configuration.ts').OwnerConfirmationMode;
   time_zone?:string;
   model_settings?:ModelSettingsConfiguration;
@@ -91,6 +94,7 @@ export interface CentralProvisionConfiguration {
 }
 // True means required. Exhaustive typing keeps accepted fields and optionality tied to the provisioner's contract.
 export const CENTRAL_PROVISION_CONFIGURATION_FIELDS = Object.freeze({
+  extra_harnesses:false,harness_routes:false,
   time_zone:false, storage_root:true, lock_file:true, port:true, hermes_base_url:true, hermes_key_file:true, internal_key_file:true, skill_file:true,
   native_request_timeout_ms:true, http_request_timeout_ms:true, max_request_bytes:true, max_event_bytes:true, max_read_bytes:true,
   admission:true, model_route:false, tts:false, formal_voice:false, voice_frontend:false, core_profile:false,
@@ -238,15 +242,18 @@ export async function provisionCentralResources(config: CentralProvisionConfigur
   let speakerModel:Awaited<ReturnType<typeof speakerModelIdentity>>|undefined;let speakerSelection:LocalModelSelection|undefined;
   const lock = await acquireProcessLock(config.lock_file);
   let tts: DashScopeTts | undefined, voiceprint: VoiceprintRegistry | undefined, journal: AmbientJournal | undefined, health: HealthStore | undefined, contacts: ContactsStore | undefined,
-    care: CareAuthority | undefined,payment:PaymentAuthority|undefined,visual:VisualMemory|undefined,locations:DeviceLocations|undefined;
+    scheduled_tasks: PersonalAIOSAssemblyResources['scheduled_tasks'],
+    reminders: PersonalAIOSAssemblyResources['reminders'], care: CareAuthority | undefined,payment:PaymentAuthority|undefined,visual:VisualMemory|undefined,locations:DeviceLocations|undefined;
   let turnModel:Awaited<ReturnType<typeof openTurnModel>>|undefined;
   let disk:PosixStorage|undefined,selfEvents:RuntimeEventStore|undefined,detachSelf:(()=>void)|undefined;
   let modelSettings:ReturnType<typeof openModelSettingsResources>|undefined;
   let embeddingRuntime:Awaited<ReturnType<typeof openModelSettingsEmbedding>>|undefined;
   // The provisioning owner's release flushes write-behind voiceprint state and closes the journal before the lock goes.
+  const extra:Record<string,ReturnType<HarnessFactory>>=Object.create(null);
   const release = async () => {
     const settled = await Promise.allSettled([Promise.resolve().then(async()=>{await embeddingRuntime?.close();await visual?.close();}),Promise.resolve().then(()=>turnModel?.close())]);
-    settled.push(...await Promise.allSettled([tts, voiceprint, journal, health, contacts, care,locations,payment].map(owner => Promise.resolve().then(() => owner?.close()))));
+    settled.push(...await Promise.allSettled(Object.values(extra).map(async harness=>harness.close?.())));
+    settled.push(...await Promise.allSettled([tts, voiceprint, journal, health, contacts, reminders, scheduled_tasks, care,locations,payment].map(owner => Promise.resolve().then(() => owner?.close()))));
     try{await disk?.close();}catch(reason){settled.push({status:'rejected',reason});}
     detachSelf?.();
     await modelSettings?.close();
@@ -263,6 +270,8 @@ export async function provisionCentralResources(config: CentralProvisionConfigur
     await selfEvents.flush();detachSelf=installRuntimeEventStore(selfEvents);
     journal = AmbientJournal.open(join(storage.root, 'ambient-journal'), ambientPolicy);
     health = HealthStore.open(join(storage.root, 'health'));
+    scheduled_tasks = ScheduledTaskScheduler.open(join(storage.root, 'scheduled-tasks'), {time_zone});
+    reminders = ReminderScheduler.open(join(storage.root, 'reminders'), {time_zone});
     contacts = ContactsStore.open(join(storage.root, 'contacts'));
     care = CareAuthority.open(join(storage.root, 'care'),Date.now,time_zone);
     locations=DeviceLocations.open(join(storage.root,'location'));
@@ -270,10 +279,11 @@ export async function provisionCentralResources(config: CentralProvisionConfigur
     const modelServiceKey=config.model_settings?await key(config.model_settings.service_key_file):undefined;
     check(modelServiceKey===undefined||modelServiceKey!==internalKey&&modelServiceKey!==nativeKey,'MODEL_SETTINGS_SERVICE_KEY_NOT_SEPARATE');
     const turnConfig=voice?.call?.turn_manager===undefined?undefined:parseCallTurnConfiguration(voice.call.turn_manager);
-    if(config.model_settings&&modelServiceKey)modelSettings=openModelSettingsResources(storage.root,config.model_settings,config.hermes_base_url,modelServiceKey);
+    if(config.model_settings&&modelServiceKey)modelSettings=openModelSettingsResources(storage.root,config.model_settings,config.hermes_base_url,modelServiceKey,
+      {maxBytes:config.max_read_bytes,timeoutMs:config.native_request_timeout_ms});
     check(!voice&&!config.tts||modelSettings,'VOICE_MODEL_SETTINGS_REQUIRED',503);
-    // Startup proves the saved call route is a DashScope realtime route; its voice never blocks startup.
-    if(voice)resolveDashScopeVoice(modelSettings!.authority,'call.qwen');
+    // Startup validates the selected call route without requiring the other provider.
+    if(voice)resolveCallFront(modelSettings!.authority,{instructions:voice.instructions});
     if(print&&(!modelSettings||!modelSettings.authority.localState('voiceprint')))
       speakerModel=await speakerModelIdentity(print.speaker_model.file,print.speaker_model.dim);
     if(print&&modelSettings){
@@ -306,8 +316,7 @@ export async function provisionCentralResources(config: CentralProvisionConfigur
       const selected=(forCall=false)=>authorityTtsSelection(modelSettings!.authority,voice.instructions,config.tts!.instruction,forCall);
       const initial=selected();tts=new DashScopeTts(initial.configuration,initial.synthesis,()=>selected(),()=>selected(true));
     }
-    let native: HermesClient | undefined;
-    const nativeClient=()=>native??=new HermesClient(config.hermes_base_url,nativeKey,config.native_request_timeout_ms,config.max_read_bytes,memory?.native_profile_home??memory?.profile_home);
+    let native:CentralProvisionResources['native']|undefined;
     let callTurns:Parameters<typeof createQwenVoiceResources>[0]['callTurns'];
     if(turnConfig?.enabled){
       const selectedTurn=modelSettings?await localTurnRuntime(modelSettings.authority)(turnConfig):undefined;
@@ -324,12 +333,26 @@ export async function provisionCentralResources(config: CentralProvisionConfigur
       const embedding=embeddingRuntime.provider;
       const faceEngine=faces?await localFaceRuntime(modelSettings.authority,voiceprint!,faces):undefined;
       visual=await VisualMemory.open(visualDirectory,{...(embeddingRuntime?embeddingRuntime.provider:{}),embedImage:(bytes,signal)=>embedding.embedImage(bytes,signal),
-        embedQuery:text=>embedding.embedQuery(text),describe:(bytes,signal,context)=>describeVision((bytes,prompt,signal)=>nativeClient().analyzeVision(bytes,prompt,signal,context),bytes,signal)},
+        embedQuery:text=>embedding.embedQuery(text),describe:(bytes,signal,context)=>describeVision((bytes,prompt,signal)=>modelSettings!.tasks.analyzeVision(bytes,prompt,signal,context),bytes,signal)},
         retention,voiceprint,faceEngine,storage.cold);
       embeddingRuntime?.attach(visual);
     }
+    let mounted:HarnessMcpBinding|undefined;
+    const mcp:HarnessMcpBinding={mintRunToken:req=>{check(mounted,'HARNESS_MCP_NOT_MOUNTED',503);return mounted.mintRunToken(req);},revokeRunToken:id=>mounted?.revokeRunToken(id)};
     const resources: CentralProvisionResources = {
-      owner_confirmation:config.owner_confirmation,time_zone,storage,self_events:selfEvents,...(config.session_folding===undefined?{}:{session_folding:config.session_folding}), get native() {return nativeClient();},
+      attachHarnessMcp:binding=>{mounted=binding;},
+      owner_confirmation:config.owner_confirmation,time_zone,storage,self_events:selfEvents,...(config.session_folding===undefined?{}:{session_folding:config.session_folding}),
+      get native() {
+        if(native)return native;
+        const hermes=new HermesClient(config.hermes_base_url,nativeKey,config.native_request_timeout_ms,
+          config.max_read_bytes,memory?.native_profile_home??memory?.profile_home);
+        for(const [id,factory] of Object.entries(config.extra_harnesses??{})){
+          check(id!=='hermes','HARNESS_ROUTE_INVALID');
+          extra[id]=factory({mcp});
+        }
+        return native=createHarnessRouter({harnesses:{hermes,...extra},routes:config.harness_routes??{default:'hermes'},
+          extensions:{capability:hermes.capability.bind(hermes)}});
+      },
       ...(tier?{archive_tiering:{hot_days:tier.hot_days,max_upload_kbps:tier.max_upload_kbps,paused:tier.paused}}:{}),
       ...(visual?{visual_memory:visual}:{}),
       // The native identity stays bound to Hermes; the generated view is writable only by the platform.
@@ -341,7 +364,7 @@ export async function provisionCentralResources(config: CentralProvisionConfigur
         '这家咖啡店的拿铁比上次那家好喝多了。','依米，把刚才那段对话总结一下。']},
       ...(modelSettings?{local_models:localSpeechRuntime(modelSettings.authority,speakerSelection),
         voice_model_current:()=>speakerSelection!==undefined&&modelSettings!.authority.localModelCurrent('voiceprint',speakerSelection.generation)}:{}),
-      ...(voiceprint ? {voiceprint} : {}), ambient_journal: journal, health, contacts, care,locations,
+      ...(voiceprint ? {voiceprint} : {}), ambient_journal: journal, health, contacts, reminders, scheduled_tasks, care,locations,
       ...(print?.confirmation_ttl_ms !== undefined ? {voice_confirmation: {ttl_ms: print.confirmation_ttl_ms}} : {}),
       ...(tts ? {tts} : {}),
       ...(config.formal_voice ? {formal_voice:{...config.formal_voice}} : {}),
@@ -349,8 +372,8 @@ export async function provisionCentralResources(config: CentralProvisionConfigur
         const {model:_model,voice:_voice,dialect:_dialect,transcription_model:_transcription,...callPolicy}=voice.call??{};
         return createAuthorityVoiceResources(modelSettings!.authority,{instructions:voice.instructions,
           ...(voice.call?{call:{...callPolicy,...(turnConfig?{turn_manager:turnConfig}:{})}}:{})},{
-          callModel:()=>resolveCallModel(modelSettings!.authority),...(callTurns?{callTurns}:{}),
-          classifyCall:(text,signal,context)=>nativeClient().classifyCall(text,signal,context),
+          ...(callTurns?{callTurns}:{}),
+          classifyCall:(text,signal,context)=>modelSettings!.tasks.classifyCall(text,signal,context),
           ...createFormalVoiceAuthority(storage),
           onError:error=>console.error('VOICE_FRONTEND_FAILED',error instanceof Error?error.message:'unknown')});
       })()}:{}),
@@ -360,7 +383,7 @@ export async function provisionCentralResources(config: CentralProvisionConfigur
         resource_snapshot:()=>({turn:turnModel?.snapshot()??null,visual:visual?.resourceSnapshot()??null}),
         request_timeout_ms: config.http_request_timeout_ms, ...(config.model_route ? {model_route: config.model_route} : {})},
     };
-    return Object.freeze({resources, get native() {return resources.native as HermesClient;},
+    return Object.freeze({resources, get native() {return resources.native;},
       port: config.port, release, skill_sha256: digest(skill)});
   } catch (error) {
     try {await release();} catch (cleanup) {throw new AggregateError([error, cleanup], 'CENTRAL_PROVISION_FAILED', {cause: error});}
@@ -369,7 +392,7 @@ export async function provisionCentralResources(config: CentralProvisionConfigur
 }
 
 const startupDependencies = {configureMediaReplay, openFixtureDatabase, initializeActionSchema, createPersonalAIOSAssembly};
-export async function main(dependencies = startupDependencies): Promise<void> {
+export async function main(dependencies:typeof startupDependencies & Pick<PersonalAIOSAssemblyResources,'sky_harness'> = startupDependencies): Promise<void> {
   const argument = process.argv.indexOf('--config');
   check(argument >= 0 && process.argv[argument + 1], 'USAGE_MAIN_CONFIG_REQUIRED');
   const config = await loadHostConfiguration(process.argv[argument + 1]!) as Configuration;
@@ -393,7 +416,7 @@ export async function main(dependencies = startupDependencies): Promise<void> {
     if (config.local_note_actions && database) await dependencies.initializeActionSchema(database.pool);
     const actions = config.local_note_actions && database ? new ActionAuthority(database.pool, config.local_note_actions) : undefined;
     const {tts, formal_voice: _formalVoice, ...central} = provision.resources;
-    assembly = dependencies.createPersonalAIOSAssembly({...central, native,
+    assembly = dependencies.createPersonalAIOSAssembly({...central, native,...(dependencies.sky_harness?{sky_harness:dependencies.sky_harness}:{}),
       devices:config.devices, ...(media ? {archive:media.archive, media:media.service,
         ...(media.speech?{speech:media.speech,speech_detector:media.detector}:{})} : {}),
       ...(tts ? {output:{tts}} : {}),

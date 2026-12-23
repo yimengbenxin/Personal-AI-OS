@@ -61,7 +61,7 @@ def test_executor_budget_is_open_but_switching_its_model_requires_owner(repo):
 
 
 @pytest.mark.parametrize('baseline_path', ['integrations/connectors/phone_executor/payment_guard.py',
-                                        release_source.I + 'effect-consent.ts'])
+                                        release_source.I + 'capability/send-consent.ts'])
 def test_baseline_candidate_waits_for_bound_owner_decision_before_build(tmp_path, repo, monkeypatch, baseline_path):
     guard = repo.work / baseline_path
     guard.parent.mkdir(parents=True)
@@ -124,6 +124,7 @@ def test_host_failures_return_to_original_main_and_accepted_baseline_resumes_sam
     release_build.write(request / 'request.json', spec)
     (request / 'candidate.patch').write_text(git(repo.work, 'format-patch', '--stdout', repo.base + '..HEAD'))
     old, _ = release_source.materialize(repo.bare, repo.base, repo.releases)
+    release_build.write(old / '.release/suites.json', {'passed': True, 'suites': {}})
     point(tmp_path, 'current', old)
     host = release.Host({'stage': 'staging', 'root': str(tmp_path), 'repo': str(repo.bare),
                          'exchange': str(tmp_path / 'exchange')})

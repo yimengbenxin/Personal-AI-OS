@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: core
+ * responsibility: Manage realtime sessions, leases, accepted activity and continuity transitions.
+ * invariants: State changes run in repository transactions using authority ports for identity and evidence.
+ * forbidden: Do not bypass lease checks or revive ended continuity.
+ * entry_usage: Construct new RealtimeSessionService(ports) and use bootstrap, refresh, handoff and stop with typed requests.
+ */
 import {
   assertCanonicalTimestamp,
   assertIdentifier,
@@ -344,6 +351,9 @@ export class RealtimeSessionService {
     const hasSessionRef = value.realtimeSessionRef !== undefined;
     const hasContinuityId = value.continuityId !== undefined;
     if (hasSessionRef === hasContinuityId) throw new Error("CURRENT_BINDING_LOOKUP_INVALID");
+    if (this.ports.repository.readCurrentBindingReadOnly !== undefined) {
+      return this.ports.repository.readCurrentBindingReadOnly(lookup);
+    }
     return this.ports.repository.transaction(
       "realtime.current_binding.read",
       (tx) => tx.readCurrentBinding(lookup),
@@ -365,6 +375,62 @@ export class RealtimeSessionService {
       occurredAt: request.occurredAt,
       governance: request.governance,
     });
+    const readLiveBootstrapReplay = async (
+      tx: RealtimeAuthorityTransaction,
+      operation: "bootstrap" | "fully_disconnected_refresh",
+    ): Promise<BootstrapResult | undefined> => {
+      const prior = await tx.readIdempotency(operation, idempotencyKey);
+      if (prior === undefined) return undefined;
+      if (prior.requestFingerprint !== requestFingerprint) throw new Error("IDEMPOTENCY_CONFLICT");
+      const replayed = replayResult<BootstrapResult>(prior.result);
+      // A replay hands out the same session to (re)connect, so it must still be live; one stopped, ended or
+      // superseded since is never resurrected as connection material.
+      const live = await tx.readCurrentBinding({ realtimeSessionRef: replayed.realtimeSessionRef });
+      if (live === undefined || live.session.state !== "active" || live.session.continuityState !== "active" ||
+          live.session.binding.state !== "connected" || live.lease.state !== "active" ||
+          live.session.connectionEpoch !== replayed.connectionEpoch) {
+        throw new Error("BOOTSTRAP_REPLAY_SESSION_ENDED");
+      }
+      return replayed;
+    };
+    let verifiedDisconnection: {
+      readonly disconnectedAt: CanonicalTimestamp;
+      readonly authorityProof: OpaqueGovernanceValue;
+    } | undefined;
+    if (request.mode === "fully_disconnected") {
+      if (request.existingSessionRef === undefined || request.existingBinding === undefined ||
+          request.continuityId === undefined) {
+        throw new Error("FULLY_DISCONNECTED_BINDING_REQUIRED");
+      }
+      const preflight = await this.ports.repository.transaction("realtime.bootstrap.preflight", async (tx) => {
+        const replayed = await readLiveBootstrapReplay(tx, "fully_disconnected_refresh");
+        if (replayed !== undefined) return { kind: "replay" as const, result: replayed };
+        const previousProjection = await tx.readCurrentBinding({
+          realtimeSessionRef: request.existingSessionRef!,
+        });
+        const { previous } = this.assertFullyDisconnectedPrevious(previousProjection, request);
+        return {
+          kind: "proceed" as const,
+          needsVerify: previous.binding.state === "connected",
+          previousBinding: previous.binding,
+        };
+      });
+      if (preflight.kind === "replay") return preflight.result;
+      if (preflight.needsVerify) {
+        const verification = await this.ports.transportDisconnection.verify({
+          binding: preflight.previousBinding,
+          userId: request.userId,
+          deviceId: preflight.previousBinding.deviceId,
+          occurredAt: request.occurredAt,
+          governance: request.governance,
+        });
+        if (verification.verified !== true) throw new Error("TRANSPORT_DISCONNECT_UNVERIFIED");
+        verifiedDisconnection = {
+          disconnectedAt: assertCanonicalTimestamp(verification.disconnectedAt),
+          authorityProof: snapshotOpaqueOwnerValue(verification.authorityProof),
+        };
+      }
+    }
     return this.ports.repository.transaction("realtime.bootstrap", async (tx) => {
       const operation = request.mode === "fully_disconnected" ? "fully_disconnected_refresh" : "bootstrap";
       // An initial Start locks its device scope first, so concurrent Starts serialize: the later one sees and
@@ -372,22 +438,10 @@ export class RealtimeSessionService {
       const held = request.mode === "initial"
         ? await tx.readActiveDeviceSessions({ userId: request.userId, deviceId: request.deviceId, purpose: policy.purpose })
         : undefined;
-      const prior = await tx.readIdempotency(operation, idempotencyKey);
-      if (prior !== undefined) {
-        if (prior.requestFingerprint !== requestFingerprint) throw new Error("IDEMPOTENCY_CONFLICT");
-        const replayed = replayResult<BootstrapResult>(prior.result);
-        // A replay hands out the same session to (re)connect, so it must still be live; one stopped, ended or
-        // superseded since is never resurrected as connection material.
-        const live = await tx.readCurrentBinding({ realtimeSessionRef: replayed.realtimeSessionRef });
-        if (live === undefined || live.session.state !== "active" || live.session.continuityState !== "active" ||
-            live.session.binding.state !== "connected" || live.lease.state !== "active" ||
-            live.session.connectionEpoch !== replayed.connectionEpoch) {
-          throw new Error("BOOTSTRAP_REPLAY_SESSION_ENDED");
-        }
-        return replayed;
-      }
+      const replayed = await readLiveBootstrapReplay(tx, operation);
+      if (replayed !== undefined) return replayed;
       if (request.mode === "fully_disconnected") {
-        return this.bootstrapFullyDisconnected(tx, request, requestId, idempotencyKey, requestFingerprint, policy);
+        return this.bootstrapFullyDisconnected(tx, request, requestId, idempotencyKey, requestFingerprint, policy, verifiedDisconnection);
       }
       if (request.continuityId !== undefined || request.existingSessionRef !== undefined || request.existingBinding !== undefined) {
         throw new Error("INITIAL_CONTINUITY_TAKEOVER_FORBIDDEN");
@@ -1116,6 +1170,30 @@ export class RealtimeSessionService {
     };
   }
 
+  private assertFullyDisconnectedPrevious(
+    previousProjection: RealtimeCurrentBindingProjection | undefined,
+    request: BootstrapRequest,
+  ): { readonly previous: RealtimeSessionRecord; readonly previousLease: DeviceLeaseRecord } {
+    const previous = previousProjection?.session;
+    if (previous === undefined) throw new Error("SESSION_NOT_FOUND");
+    const previousLease = previousProjection!.lease;
+    if (previous.continuityState !== "active" || previous.userId !== request.userId ||
+        previous.continuityId !== request.continuityId ||
+        !this.ports.equality.same(previous.realtimeSessionRef, request.existingSessionRef!) ||
+        !this.ports.equality.same(previous.realtimeSessionRef, request.existingBinding!.realtimeSessionRef) ||
+        previous.connectionEpoch !== request.existingBinding!.connectionEpoch) {
+      throw new Error("CONTINUITY_BINDING_INVALID");
+    }
+    assertBindingExactlyMatches(previous.binding, request.existingBinding!, this.ports.equality);
+    if (previousLease.state === "released") {
+      throw new Error("LEASE_BINDING_INVALID");
+    }
+    if (Date.parse(this.ports.clock.now()) >= Date.parse(previous.continuityExpiresAt)) {
+      throw new Error("CONTINUITY_EXPIRED");
+    }
+    return { previous, previousLease };
+  }
+
   private async bootstrapFullyDisconnected(
     tx: RealtimeAuthorityTransaction,
     request: BootstrapRequest,
@@ -1123,6 +1201,10 @@ export class RealtimeSessionService {
     idempotencyKey: string,
     requestFingerprint: string,
     policy: Awaited<ReturnType<RealtimeAuthorityPorts["policy"]["evaluate"]>>,
+    verifiedDisconnection?: {
+      readonly disconnectedAt: CanonicalTimestamp;
+      readonly authorityProof: OpaqueGovernanceValue;
+    },
   ): Promise<BootstrapResult> {
     if (request.existingSessionRef === undefined || request.existingBinding === undefined ||
         request.continuityId === undefined) {
@@ -1131,31 +1213,14 @@ export class RealtimeSessionService {
     const previousProjection = await tx.readCurrentBinding({
       realtimeSessionRef: request.existingSessionRef,
     });
-    let previous = previousProjection?.session;
-    if (previous === undefined) throw new Error("SESSION_NOT_FOUND");
-    const previousLease = previousProjection!.lease;
-    if (previous.continuityState !== "active" || previous.userId !== request.userId ||
-        previous.continuityId !== request.continuityId ||
-        !this.ports.equality.same(previous.realtimeSessionRef, request.existingSessionRef) ||
-        !this.ports.equality.same(previous.realtimeSessionRef, request.existingBinding.realtimeSessionRef) ||
-        previous.connectionEpoch !== request.existingBinding.connectionEpoch) {
-      throw new Error("CONTINUITY_BINDING_INVALID");
-    }
-    assertBindingExactlyMatches(previous.binding, request.existingBinding, this.ports.equality);
-    if (previousLease.state === "released") {
-      throw new Error("LEASE_BINDING_INVALID");
-    }
+    const validated = this.assertFullyDisconnectedPrevious(previousProjection, request);
+    let previous = validated.previous;
+    const previousLease = validated.previousLease;
     if (previous.binding.state === "connected") {
-      const verification = await this.ports.transportDisconnection.verify({
-        binding: previous.binding,
-        userId: request.userId,
-        deviceId: previous.binding.deviceId,
-        occurredAt: request.occurredAt,
-        governance: request.governance,
-      });
-      if (verification.verified !== true) throw new Error("TRANSPORT_DISCONNECT_UNVERIFIED");
-      const disconnectedAt = assertCanonicalTimestamp(verification.disconnectedAt);
-      const authorityProof = snapshotOpaqueOwnerValue(verification.authorityProof);
+      if (verifiedDisconnection === undefined) {
+        throw new Error("TRANSPORT_NOT_DISCONNECTED");
+      }
+      const { disconnectedAt, authorityProof } = verifiedDisconnection;
       const disconnected: RealtimeSessionRecord = {
         ...previous,
         binding: markBindingDisconnected(previous.binding),

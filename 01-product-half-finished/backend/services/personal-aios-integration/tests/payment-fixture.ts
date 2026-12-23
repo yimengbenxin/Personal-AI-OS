@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import type {TestContext} from 'node:test';
+import {scope} from './support/harness.ts';
 import {generateKeyPairSync,sign,createHash} from 'node:crypto';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -29,7 +30,8 @@ export async function paymentFixture(t:TestContext,overrides:unknown={},phoneLoc
     update:async(_i,p,event,extra)=>{updates.push({event,payment_id:p.payment_id,...(extra?{extra}:{})});},context:async(_p,line)=>{contexts.push(line);},enrolment_sentences:['fixture sentence']};
   let authority=PaymentAuthority.open(directory,{config,time_zone,owner_confirmation,now:()=>now,verifier,terminals});authority.attach(ports);
   terminals.connect(glasses,'glasses-session');terminals.wear(glasses,true,0);
-  t.after(()=>{authority.close();terminals.close();rmSync(directory,{recursive:true,force:true});});
+  const {defer}=scope(t);
+  defer(()=>rmSync(directory,{recursive:true,force:true}));defer(()=>terminals.close());defer(()=>authority.close());
   const register=async(key:typeof dev,role:'device'|'user')=>{
     const {nonce}=await authority.keys.challenge(phone,'keys_register'),statement={purpose:'keys_register',role,device_id:phone.device_id,nonce,key_sha256:createHash('sha256').update(Buffer.from(key.public_x963_b64,'base64')).digest('hex')};
     await authority.keys.register(phone,{role,public_x963_b64:key.public_x963_b64,...signed(key,statement),...(role==='user'?{device_signature_b64:signed(dev,statement).signature_b64}:{})});

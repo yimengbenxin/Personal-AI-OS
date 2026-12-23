@@ -61,6 +61,7 @@ final class WatchConnectivityAdapter: NSObject, ObservableObject, WCSessionDeleg
         }
         ride.send = { [weak self] data, lifecycle, value in self?.sendMetric(data, lifecycle: lifecycle, sequence: value) }
         yimi.isReachable = { [weak self] in self?.isReachable ?? false }
+        store.canAutoRefreshCredential = { [weak self] in self?.isReachable ?? false }
         yimi.send = { [weak self] data, reply, failure in
             self?.sender.sendMessage(["payload": data], replyHandler: { message in
                 Task { @MainActor in reply(message["payload"] as? Data) }
@@ -107,7 +108,7 @@ final class WatchConnectivityAdapter: NSObject, ObservableObject, WCSessionDeleg
     }
     private func metricContext(_ data: Data, sequence: UInt64) {
         guard ride.isLatest(sequence) else { return }
-        do { try merge(["payload": data]) }
+        do { try merge([WatchCyclingMetricEnvelope.contextKey: data]) }
         catch { yimiStore.report("骑行数据未同步：\(error)") }
     }
     private func sendMetric(_ data: Data, lifecycle: Bool, sequence: UInt64) {
@@ -120,6 +121,7 @@ final class WatchConnectivityAdapter: NSObject, ObservableObject, WCSessionDeleg
     private func activated(_ state: WCSessionActivationState, error: Error?) {
         isPhoneReachable = isReachable
         receiveAppearance(sender.receivedApplicationContext)
+        if isReachable { yimiStore.retryPendingAutomaticCredentialRefresh() }
         identity.publish(activation: state, error: error, context: sender.applicationContext) { [self] data in
             try merge(["payload": data])
         }

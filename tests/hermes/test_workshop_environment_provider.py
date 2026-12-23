@@ -388,3 +388,25 @@ def test_public_provider_owns_workshop_environment_description(tmp_path, monkeyp
             assert "probe didn't respond" in hint
     finally:
         manager.unload()
+
+
+def test_cleanup_kills_hung_lease_on_timeout_and_acknowledges_scope_wait(monkeypatch):
+    import subprocess
+    import tempfile
+    from integrations.hermes.personal_aios import workshop_environment as workshop
+
+    waited_commands = []
+    monkeypatch.setattr(workshop.WorkshopEnvironment, '_sync_skills', lambda self: None)
+    monkeypatch.setattr(workshop.WorkshopEnvironment, 'init_session', lambda self: None)
+    with tempfile.TemporaryFile() as heartbeat:
+        lease = Mock(stdin=heartbeat)
+        lease.wait.side_effect = [subprocess.TimeoutExpired(cmd='ssh', timeout=25), -9]
+        monkeypatch.setattr(workshop.subprocess, 'Popen', lambda argv, **kwargs: lease)
+        monkeypatch.setattr(workshop.subprocess, 'run',
+                            lambda argv, **kwargs: (waited_commands.append(argv[-1]), Mock(returncode=0))[1])
+        env = workshop.WorkshopEnvironment({
+            'owner_out': False, 'ssh_host': 'fixture.invalid', 'ssh_user': 'fixture', 'ssh_key': '/fixture/key'})
+        env.cleanup()
+        lease.kill.assert_called_once_with()
+        assert lease.wait.call_count == 2
+        assert waited_commands == ['workshop-scope wait ' + env.scope_id]

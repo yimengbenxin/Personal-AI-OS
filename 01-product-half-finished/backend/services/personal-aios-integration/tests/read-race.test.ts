@@ -1,4 +1,5 @@
 import {test} from 'node:test';
+import {TEST_HANG_TIMEOUT_MS} from './support/harness.ts';
 import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
 import {promises as fs} from 'node:fs';
@@ -188,7 +189,7 @@ test('a normal archive read starts hot metadata and object I/O while the capture
     return readHot(namespace,key);
   });
   const pending=archive.read(event.raw_ref,'owner',event.archive_revision);
-  const startsBefore=(started:Promise<void>)=>Promise.race([started.then(()=>true),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),500))]);
+  const startsBefore=(started:Promise<void>)=>Promise.race([started.then(()=>true),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),TEST_HANG_TIMEOUT_MS).unref())]);
   let manifestStarted=false,objectStarted=false;
   try{manifestStarted=await startsBefore(manifestIO.promise);if(manifestStarted)objectStarted=await startsBefore(objectIO.promise);}
   finally{releaseFence.resolve();await fence;}
@@ -229,7 +230,7 @@ test('an object pinned after eviction ownership check stays hot until the normal
   const eviction=archive.maintenance(1,Date.now());
   await ownershipChecked.promise;
   const pendingRead=archive.read(event.raw_ref,'owner',event.archive_revision),readStarted=await Promise.race([
-    objectRead.promise.then(()=>true),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),500))]);
+    objectRead.promise.then(()=>true),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),TEST_HANG_TIMEOUT_MS).unref())]);
   resumeEviction.resolve();
   let value:Uint8Array;
   try{await eviction;assert.deepEqual(Buffer.from(await storage.readHot('objects',event.payload_sha256)),payload);}
@@ -276,10 +277,10 @@ test('eviction waits for the selected record while an unrelated read reaches hot
   });
   const eviction=archive.maintenance(1,Date.now());await removalSelected.promise;
   const targetRead=archive.read(target.raw_ref,'owner',target.archive_revision);
-  const targetReached=await Promise.race([targetRequest.promise.then(()=>true),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),500))]);
+  const targetReached=await Promise.race([targetRequest.promise.then(()=>true),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),TEST_HANG_TIMEOUT_MS).unref())]);
   await Promise.resolve();const targetHotDuringRemoval=targetHotEntered;
   const unrelatedRead=archive.read(unrelated.raw_ref,'owner',unrelated.archive_revision);
-  const unrelatedStarted=await Promise.race([unrelatedHot.promise.then(()=>true),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),500))]);
+  const unrelatedStarted=await Promise.race([unrelatedHot.promise.then(()=>true),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),TEST_HANG_TIMEOUT_MS).unref())]);
   releaseRemoval.resolve();await eviction;
   const [targetBytes,unrelatedBytes]=await Promise.all([targetRead,unrelatedRead]);
   assert.equal(targetReached,true,'the selected read reaches the exact object pin');
@@ -318,12 +319,12 @@ test('a failed eviction releases a selected read barrier',async t=>{
   });
   const eviction=archive.maintenance(1,Date.now());await removalSelected.promise;
   const pendingRead=archive.read(event.raw_ref,'owner',event.archive_revision);
-  const reached=await Promise.race([targetRequest.promise.then(()=>true),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),500))]);
+  const reached=await Promise.race([targetRequest.promise.then(()=>true),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),TEST_HANG_TIMEOUT_MS).unref())]);
   await Promise.resolve();const hotBeforeRelease=targetHotEntered;
   releaseRemoval.resolve();
   const evictionResult=await Promise.allSettled([eviction]),hotAfterRelease=await Promise.race([
-    objectHot.promise.then(()=>true),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),500))]),readResult=await Promise.race([
-    pendingRead.then(bytes=>({done:true as const,bytes})),new Promise<{done:false}>(resolve=>setTimeout(()=>resolve({done:false}),500))]);
+    objectHot.promise.then(()=>true),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),TEST_HANG_TIMEOUT_MS).unref())]),readResult=await Promise.race([
+    pendingRead.then(bytes=>({done:true as const,bytes})),new Promise<{done:false}>(resolve=>setTimeout(()=>resolve({done:false}),TEST_HANG_TIMEOUT_MS).unref())]);
   assert.equal(reached,true,'normal read reaches the selected object pin');
   assert.equal(hotBeforeRelease,false,'selected record is gated until removal settles');
   assert.equal(hotAfterRelease,true,'the read resumes after the removal failure releases the barrier');

@@ -13,7 +13,6 @@ MAX_COPY = 25 * 1024 * 1024
 RECEIPT_SCHEMA = json.loads((Path(__file__).parents[3] / 'contracts/receipt.v1.schema.json').read_text())
 COMMON_PROPS = {
     'device_id': {'type': 'string', 'default': ''}, 'context': {'type': 'object'},
-    'owner_requested': {'type': 'boolean', 'description': 'Whether the owner explicitly requested this operation.'},
 }
 TOOL_SPECS = (
     ('exec', 'Run a shell command on the paired owner Mac. Commands are audited; stdin is sent separately.', {

@@ -28,14 +28,10 @@ import {
   PERSISTENT_PUBLIC_BEARER_AUTHORITY_SCHEMA,
 } from '../src/realtime-public-control-persistent-bearer-authority.ts';
 import {
-  PERSISTENT_PROVIDER_READINESS_HORIZON_MS,
-  createPersistentT03AuthorityRecordReader,
-  passiveProviderReadiness,
   runPersistentAudioFinalization,
   startRayneoPersistentProduction,
   type RayneoPersistentPublicControlOwnerHandoff,
 } from '../src/rayneo-persistent-production-entrypoint.ts';
-import { T03_APPLE_CYCLING_AUTHORITY_RECORD_PATH } from '../src/t03-apple-cycling-lease-authority.ts';
 
 
 const NOW = Date.parse('2030-01-01T00:00:00.000Z');

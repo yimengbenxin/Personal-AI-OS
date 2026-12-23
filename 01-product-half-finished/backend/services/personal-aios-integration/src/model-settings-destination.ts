@@ -4,18 +4,18 @@ import https from 'node:https';
 import {isIP,type TcpNetConnectOpts} from 'node:net';
 import {Readable} from 'node:stream';
 import {check} from './contracts.ts';
-import {modelTransportScheme,validateModelUrl,type ModelProvider} from './model-settings-contract.ts';
+import {modelPrivateHosts,modelTransportScheme,validateModelEgressProxy,validateModelUrl,type ModelProvider} from './model-settings-contract.ts';
 import {HttpsProxyAgent} from 'https-proxy-agent';
 
 /** Resolve once at the destination boundary. Every connection, including catalog pages, uses this set. */
-export async function validateModelDestination(provider:ModelProvider,allow_private_hosts?:readonly string[]):Promise<LookupAddress[]>{
-  validateModelUrl(provider.base_url,allow_private_hosts,modelTransportScheme(provider.wire_protocol));
-  if(provider.egress_proxy)validateModelUrl(provider.egress_proxy,allow_private_hosts);
-  const host=new URL(provider.egress_proxy??provider.base_url).hostname.replace(/^\[|\]$/gu,''),family=isIP(host);
+export async function validateModelDestination(provider:ModelProvider,allow_private_hosts=modelPrivateHosts):Promise<LookupAddress[]>{
+  const base=validateModelUrl(provider.base_url,allow_private_hosts,modelTransportScheme(provider.wire_protocol));
+  const hop=provider.egress_proxy===undefined?base:validateModelEgressProxy(provider.egress_proxy,allow_private_hosts);
+  const host=hop.hostname.replace(/^\[|\]$/gu,''),family=isIP(host);
   const addresses=family?[{address:host,family}]:await dns.lookup(host,{all:true});
   check(addresses.length>0,'MODEL_SETTINGS_DESTINATION_UNRESOLVED',502);
-  if(!allow_private_hosts?.includes(host))for(const {address,family} of addresses)
-    validateModelUrl(`https://${family===6?`[${address}]`:address}`);
+  if(!allow_private_hosts.includes(host))for(const {address,family} of addresses)
+    validateModelUrl(`https://${family===6?`[${address}]`:address}`,[]);
   return addresses;
 }
 

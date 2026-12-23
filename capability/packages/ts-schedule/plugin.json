@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "ts-schedule",
   "version": "1.0.0",
-  "description": "修改已有任务及管理等待 Mac 的任务队列",
+  "description": "管理固定提醒、推理定时任务和工坊构建，修改已有任务及管理等待 Mac 的任务队列",
   "extensions": {
     "ai.yimi.capability": {
       "schema": "yimi.capability.v1",
@@ -30,6 +30,41 @@
         "owner"
       ],
       "tools": {
+        "paios_reminder": {
+          "effect_by_arg": {
+            "$.action": {
+              "list": "observe",
+              "create": "owner_data",
+              "update": "owner_data",
+              "pause": "owner_data",
+              "resume": "owner_data",
+              "remove": "delete"
+            }
+          },
+          "retry": "forbidden",
+          "check_with": "paios_reminder",
+          "context_inject": ["_context"],
+          "task_type": "platform:reminder_manage",
+          "target": "$.reminder_id"
+        },
+        "paios_scheduled_task": {
+          "effect_by_arg": {
+            "$.action": {
+              "list": "observe",
+              "create": "owner_data",
+              "update": "owner_data",
+              "pause": "owner_data",
+              "resume": "owner_data",
+              "run": "owner_data",
+              "remove": "delete"
+            }
+          },
+          "retry": "forbidden",
+          "check_with": "paios_scheduled_task",
+          "context_inject": ["_context"],
+          "task_type": "platform:scheduled_task_manage",
+          "target": "$.task_id"
+        },
         "paios_task_amend": {
           "effect_by_arg": {
             "$.action": {

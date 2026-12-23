@@ -17,6 +17,7 @@ const REALTIME_ASSISTANT_MAX_PACKET_BYTES = 12288;
 import { bindRawSource, canonical, ContractError, DeliveryStageError, digest, EVENT_SCHEMA, type ProcessedEvent, type RawEvent } from '../../../services/personal-aios-integration/src/contracts.ts';
 import type {Movement,Navigation} from '../../../services/personal-aios-integration/src/movement.ts';
 import { PosixStorage } from '../../../services/personal-aios-integration/src/storage.ts';
+import {readRunBinding} from '../../../services/personal-aios-integration/src/activity-journal-entry.ts';
 import { ActivityJournal } from '../../../services/personal-aios-integration/src/activity-journal.ts';
 import { inspectWav } from '../../../services/personal-aios-integration/src/tts.ts';
 import {AmbientJournal} from '../../../services/personal-aios-integration/src/ambient/journal.ts';
@@ -53,7 +54,6 @@ const now='2026-10-01T00:00:00.000Z', future='2026-10-01T01:00:00.000Z';
 async function bindErrandOrigin(storage:PosixStorage,principal_id:string,job_id:string,origin_processed_event_id:string) {
   const binding={principal_id,job_id,origin_processed_event_id},journal=new ActivityJournal({directory:join(storage.root,'activity-journal'),storage});
   journal.work.bind(binding);journal.close();
-  await storage.publish('errand-origins',digest({principal_id,job_id}),Buffer.from(JSON.stringify(binding)));
 }
 function callRuntime(runtime:PersonalAIOSRuntime):PersonalAIOSRuntime {
   return Object.assign(runtime,{captureCall:async(source:RegisteredDevice,session:string,call_id:string)=>({source,
@@ -227,7 +227,7 @@ test('WatchConnectivity keeps the paired Watch after an iPhone session rotates a
 test('connected text -> real POSIX L5/D/route -> one synthetic native run/sealed OUT; publish is delivery unknown',async t=>{
   const f=fixture(),root=await fs.mkdtemp(join(tmpdir(),'baseline-test-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
   const attachment={grant_id:'file-grant',path:'/Users/owner/账单.pdf',name:'账单.pdf',size:1258291,kind:'pdf' as const};
-  const storage=new PosixStorage(root),archive=new RawArchive(storage,8192),routes=new OutputTargetAuthority(storage);let creates=0;const runs=new Map<string,NativeRun>();
+  const storage=new PosixStorage(root),archive=new RawArchive(storage,8192),routes=new OutputTargetAuthority(storage,()=>runtime.workRecords());let creates=0;const runs=new Map<string,NativeRun>();
   const native:NativeClient={create:async body=>{const [json, ...fileLines]=body.input.split('\n'),d=JSON.parse(json!) as ProcessedEvent;
     assert.deepEqual(d.content.attachments,[attachment]);assert.deepEqual(fileLines,['（用户在电脑上直接给你的文件：账单.pdf，pdf，1.2 MB，路径 /Users/owner/账单.pdf。这是他授权你处理的，可以直接用电脑工具处理。）']);
     assert.equal((await routes.read(d)).route_version,'route-1');
@@ -337,7 +337,7 @@ test('activity cards bind the receiving session and preserve task identity acros
       notify:async()=>{notices++;},voice_call:{open:async()=>{},close:async()=>{},respond:async()=>{speech++;return false;},attach:()=>()=>{}}});
     t.after(()=>bridge.close());await bridge.onBootstrapConnected(f.input);
     const peer={identity:'terminal',info:{state:2},trackPublications:new Map()};room.remoteParticipants.set('terminal',peer);room.emit(RoomEvent.ParticipantConnected,peer);
-    const packets=()=>room.published.filter((body:any)=>body.operation==='activity_update');
+    const packets=()=>room.published.filter((body):body is import('../../../services/personal-aios-integration/src/activity.ts').ActivityUpdate=>typeof body==='object'&&body!==null&&'operation' in body&&body.operation==='activity_update');
     await eventually(()=>{assert.deepEqual(errors,[]);return packets().length===2;});
     assert.deepEqual(packets(),initial.map(received));
     room.remoteParticipants.clear();room.emit(RoomEvent.ParticipantDisconnected,peer);
@@ -364,9 +364,9 @@ test('activity cards bind the receiving session and preserve task identity acros
       projection.receipts([{id:state,task_id:'task',tool_call_id:'call',tool:'internal_tool',invocation:'call',fingerprint:'body',
         receipt:receipt(state,state==='waiting'?{next:{waiting_on:'owner',retry:'forbidden'}}:{})}]);
       const update=projection.snapshot()!.packet;await delivery(update);
-      await eventually(()=>packets().at(-1).card.state===state);
-      assert.doesNotMatch(JSON.stringify(packets().at(-1).card),/internal_tool/u);
-      if(state==='waiting')assert.equal(packets().at(-1).card.summary,'等你确认。');
+      await eventually(()=>packets().at(-1)?.card.state===state);
+      assert.doesNotMatch(JSON.stringify(packets().at(-1)!.card),/internal_tool/u);
+      if(state==='waiting')assert.equal(packets().at(-1)!.card.summary,'等你确认。');
       projection.close();
     }
     terminals.push(packets().slice(0,2));await bridge.close();assert.equal(stopped,1);
@@ -1756,11 +1756,6 @@ test('confirmations reach the phone and paired Mac without exposing the new send
   await deliver!([{confirmation_id:native,event_id:`approval:${native}`,expires_in_ms:60000,kind:'native_approval',text:question}]);
   assert.deepEqual((room.published as any[]).filter(p=>p.operation==='voice_confirmations').at(-1).confirmations,
     [{confirmation_id:native,event_id:`approval:${native}`,expires_in_ms:60000,kind:'native_approval',text:question}]);
-  const scope_confirmation={grant_request:{scope_session_id:'scope:demo',target_id:'deck:demo',target_device_id:'mac',
-    expires_at:new Date(Date.now()+7200000).toISOString(),allowed_operation_kinds:['document.text.update']},
-    preview_items:['第 2 页：30 万杯 → 50 万杯']};
-  await deliver!([{confirmation_id:native,event_id:`approval:${native}`,expires_in_ms:60000,kind:'native_approval',text:question,scope_confirmation}]);
-  assert.deepEqual((room.published as any[]).filter(p=>p.operation==='voice_confirmations').at(-1).confirmations[0].scope_confirmation,scope_confirmation);
   for(const choice of ['approve','deny']) {
     send({operation:'voice_confirm',confirmation_id:native,choice});
     await eventually(()=>(room.published as any[]).filter(p=>p.operation==='voice_confirmation_decided').some(p=>p.confirmation_id===native&&p.choice===choice));
@@ -1817,15 +1812,18 @@ test('confirmations reach the phone and paired Mac without exposing the new send
   assert.equal(errors.length,3,'the refused taps are reported, nothing else');
 });
 test('an ambient result is shown once while idle, retained during a call, and notified when the app is gone',async()=>{
-  const f=fixture(),room=testRoom(),errors:unknown[]=[],notices:unknown[]=[],spoken:string[]=[];
+  const f=fixture(),room=testRoom(),errors:unknown[]=[],notices:unknown[]=[],spoken:unknown[]=[];
   const replies:((value:any)=>Promise<void>)[]=[];let seen:((d:any)=>void)|undefined;
+  let speak!:NonNullable<Parameters<PersonalAIOSRuntime['watchCare']>[2]>;
   const runtime={watchActivity:async()=>()=>{},replayActivity:async()=>{},authenticate:async()=>({principal_id:'actual-owner',device_id:'mac',device_type:'phone',channel:'rtc_typed_text'}),
-    watchPayments:async()=>()=>{},paymentDetach:async()=>{},terminalChanged:()=>{},ownerInput:async()=>{},activeTerminal:()=>true,watchVoiceConfirmations:async()=>()=>{},watchReminders:async()=>()=>{},cameraReady:async()=>{},movementReady:async()=>{},watchCare:async()=>()=>{},watchAmbientTurns:async(_s:unknown,session:string,target:(d:any)=>void)=>{assert.equal(session,'continuity');seen=target;return()=>{seen=undefined;};},
+    watchPayments:async()=>()=>{},paymentDetach:async()=>{},terminalChanged:()=>{},ownerInput:async()=>{},activeTerminal:()=>true,watchVoiceConfirmations:async()=>()=>{},watchReminders:async()=>()=>{},cameraReady:async()=>{},movementReady:async()=>{},
+    watchCare:async(_source:unknown,_show:unknown,callback:typeof speak)=>{speak=callback;return()=>{};},
+    watchAmbientTurns:async(_s:unknown,session:string,target:(d:any)=>void)=>{assert.equal(session,'continuity');seen=target;return()=>{seen=undefined;};},
     subscribeResult:async(_s:unknown,_session:unknown,_d:unknown,next:any)=>{replies.push(next);return()=>{};}} as unknown as PersonalAIOSRuntime;
   let live=false;
   const bridge=createFormalTextIngress({participant:{roomPort:room,disconnect:async()=>{}} as unknown as LiveKitCloudParticipantPort,runtime,authority:f.authority,
     max_packet_bytes:REALTIME_ASSISTANT_MAX_PACKET_BYTES,notify:async notice=>{notices.push(notice);},
-    voice_call:{open:async()=>{},close:async()=>{},pending:()=>live?'live':undefined,respond:async text=>{if(live)spoken.push(text);return live;},attach:()=>()=>{}},onError:error=>{errors.push(error);}});
+    voice_call:{open:async()=>{},close:async()=>{},pending:()=>live?'live':undefined,respond:async(text,target)=>{if(live)spoken.push({text,target});return live;},attach:()=>()=>{}},onError:error=>{errors.push(error);}});
   await bridge.onBootstrapConnected(f.input);await eventually(()=>seen!==undefined);
   const turn={processed_event_id:'processed:turn-1',content:{wake_request:{kind:'ambient_wake',text:'明天早上八点提醒我开会'}}};
   seen!(turn);seen!(turn);await eventually(()=>replies.length===1);await new Promise(r=>setTimeout(r,20));
@@ -1839,6 +1837,10 @@ test('an ambient result is shown once while idle, retained during a call, and no
   assert.deepEqual(spoken,[],'the call owns the conversation');
   assert.equal((room.published as any[]).filter(p=>p.operation==='ambient_reply').length,1);
   assert.deepEqual(notices,[],'ambient cannot interrupt through another channel');
+  const target={call_id:'live',identity:'owner',turn:4,message_id:'processed:call-turn'} as const;
+  assert.equal(await speak('还在查',{...target,device_id:'mac',progress:true}),true);
+  assert.equal(await speak('先前条件下的结果',{...target,device_id:'mac',behind:true}),true);
+  assert.deepEqual(spoken,[{text:'还在查',target:{...target,progress:true}},{text:'先前条件下的结果',target:{...target,behind:true}}]);
   live=false;await deferredReply;
   assert.equal((room.published as any[]).filter(p=>p.operation==='ambient_reply'&&p.text==='现在 12 度。').length,1,'call end delivers the retained reply once');
   seen!({...turn,processed_event_id:'processed:turn-3'});await eventually(()=>replies.length===3);
@@ -2466,7 +2468,7 @@ test('two formal terminals share the owner: ranked outreach, source-bound replie
   const watchCare=runtime.watchCare.bind(runtime);let hint:((card:import('../../../services/personal-aios-integration/src/terminal-cards.ts').TerminalPersonHint)=>Promise<void>)|undefined;
   runtime.watchCare=async(...args:Parameters<PersonalAIOSRuntime['watchCare']>)=>{if(args[0].device_id==='glasses')hint=args[7]?.deliver;return watchCare(...args);};
   // This fixture drives every spool sweep explicitly; keep the production timer outside its test clock.
-  const spoolDir=join(root,'errands'),spool=createErrandSpool(spoolDir,error=>errors.push(error),{intervalMs:60_000,deliver:r=>runtime.deliverErrand(r,error=>errors.push(error)),progress:(principal,r)=>runtime.errandProgress(principal,r,error=>errors.push(error))});
+  const spoolDir=join(root,'errands'),spool=createErrandSpool(spoolDir,error=>errors.push(error),{work:await runtime.workRecords(),intervalMs:60_000,deliver:r=>runtime.deliverErrand(r,error=>errors.push(error)),progress:(principal,r)=>runtime.errandProgress(principal,r,error=>errors.push(error))});
   await spool.start();cleanup.push(()=>spool.close());
   const spoolFile=async(name:string,value:unknown)=>{const path=join(spoolDir,name);
     await fs.writeFile(path+'.tmp',JSON.stringify(value));await fs.rename(path+'.tmp',path);};
@@ -2668,14 +2670,14 @@ test(`an errand survives subscription-before-report restart into a changed fixed
   const native:NativeClient={create:async()=>{creates++;return {...run};},status:async()=>({...run}),cancel:async()=>({...run,status:'cancelled'})};
   const wav=Buffer.alloc(1644);wav.write('RIFF');wav.writeUInt32LE(1636,4);wav.write('WAVE',8);wav.write('fmt ',12);wav.writeUInt32LE(16,16);wav.writeUInt16LE(1,20);wav.writeUInt16LE(1,22);wav.writeUInt32LE(16000,24);wav.writeUInt32LE(32000,28);wav.writeUInt16LE(2,32);wav.writeUInt16LE(16,34);wav.write('data',36);wav.writeUInt32LE(1600,40);
   // A deploy restarts the runtime with its new SKILL.md: the spool retries the job admitted under the old one.
-  const make=(skill='fixed')=>{
+  const make=async(skill='fixed')=>{
     const admission=new RunAdmission(storage,native,{max_pending_events:8,max_pending_bytes:100000,max_event_age_ms:10000,poll_interval_ms:5,native_idempotency_retention_ms:100000,policy_version:'errand-recovery'});
     const archive=new RawArchive(storage,8192),runtime=new PersonalAIOSRuntime({storage,archive,admission,native,sourceAuthority:sources,skill,max_read_bytes:8192,
       output:new OutputAuthority(storage,{listRunReceipts:async()=>({sources:[]}),tts:{synthesize:async()=>inspectWav(wav)}}),automatic_output:{onError:error=>errors.push(error)}});
-    const spool=createErrandSpool(join(root,'errands'),error=>{if(error!==notifyFailure)errors.push(error);},{deliver:r=>runtime.deliverErrand(r,error=>errors.push(error)),
+    const spool=createErrandSpool(join(root,'errands'),error=>{if(error!==notifyFailure)errors.push(error);},{work:await runtime.workRecords(),deliver:r=>runtime.deliverErrand(r,error=>errors.push(error)),
       ...(after==='post-publication-client-death'?{notify:async()=>{notifications++;throw notifyFailure;}}:{})});cleanup.push(async()=>{await spool.close();await runtime.close();await archive.close();});return {admission,runtime,spool};
   };
-  const first=make(),oldRoom=testRoom(),old=createFormalTextIngress({participant:{roomPort:oldRoom,disconnect:async()=>{}} as unknown as LiveKitCloudParticipantPort,
+  const first=await make(),oldRoom=testRoom(),old=createFormalTextIngress({participant:{roomPort:oldRoom,disconnect:async()=>{}} as unknown as LiveKitCloudParticipantPort,
     runtime:first.runtime,authority:f.authority,max_packet_bytes:REALTIME_ASSISTANT_MAX_PACKET_BYTES,errands:first.spool,onError:error=>{
       if(after==='post-publication-client-death'&&oldConnectionClosing&&error instanceof ContractError&&error.code==='ERRAND_REPORT_NOT_DELIVERED'&&error.status===503)
         retiredConnectionErrors.push(error);
@@ -2695,7 +2697,7 @@ test(`an errand survives subscription-before-report restart into a changed fixed
   // terminal before the old voice-settlement callback reports explicit nondelivery.
   oldConnectionClosing=true;await first.spool.close();await old.close();await first.runtime.close();
   if(retiredConnectionErrors.length)t.diagnostic(`old ingress retirement: ${retiredConnectionErrors.length} ERRAND_REPORT_NOT_DELIVERED 503`);
-  const next=make('fixed, redeployed'),current=fixture(false,{primary:'phone',watch:'watch',client:'watch-client'},['text','voice','text_and_voice'],{type:'phone',registry:sources},false,'new-continuity'),room=testRoom();
+  const next=await make('fixed, redeployed'),current=fixture(false,{primary:'phone',watch:'watch',client:'watch-client'},['text','voice','text_and_voice'],{type:'phone',registry:sources},false,'new-continuity'),room=testRoom();
   const streams:Buffer[][]=[];Object.assign(room.localParticipant,{streamBytes:async()=>{const bytes:Buffer[]=[];streams.push(bytes);return {write:async(b:Uint8Array)=>{bytes.push(Buffer.from(b));},close:async()=>{}};}});
   let sink:import('../src/personal-aios-formal-text.ts').CallSink|undefined;
   const call=createVoiceCallSession({room:()=>({}),onState:(...args)=>sink?.state(...args),onTranscript:(...args)=>sink?.transcript(...args),onTurn:turn=>sink?.turn(turn),onError:error=>errors.push(error),
@@ -2749,7 +2751,7 @@ test(`an errand survives subscription-before-report restart into a changed fixed
   await eventually(()=>(room.published as any[]).filter(p=>p.operation==='ack_receipt').length===3);
   if(after==='post-publication-client-death'){
     await next.spool.close();await bridge.close();await next.runtime.close();
-    const restarted=make('fixed, redeployed'),coldRoom=testRoom(),cold=createFormalTextIngress({participant:{roomPort:coldRoom} as unknown as LiveKitCloudParticipantPort,
+    const restarted=await make('fixed, redeployed'),coldRoom=testRoom(),cold=createFormalTextIngress({participant:{roomPort:coldRoom} as unknown as LiveKitCloudParticipantPort,
       runtime:restarted.runtime,authority:current.authority,max_packet_bytes:REALTIME_ASSISTANT_MAX_PACKET_BYTES,errands:restarted.spool,onError:error=>errors.push(error)});t.after(()=>cold.close());
     await restarted.spool.start();await cold.onBootstrapConnected(current.input);await restarted.spool.sweep();
     assert.ok((await fs.readdir(join(root,'errands'))).includes(`${job.job_id}.delivered.json`),'persisted ACK survives restart before spool retirement');
@@ -2773,7 +2775,7 @@ test('an errand report follows its recipient device to a new-route reconnect: on
     admission:new RunAdmission(storage,native,{max_pending_events:8,max_pending_bytes:100000,max_event_age_ms:10000,poll_interval_ms:5,native_idempotency_retention_ms:100000,policy_version:'errand-route'}),
     output:new OutputAuthority(storage,{listRunReceipts:async()=>({sources:[]}),tts:{synthesize:async()=>{throw Error('must stream');},stream:async function*(){yield inspectWav(wav);await release.promise;yield inspectWav(wav);}}}),
     automatic_output:{onError:error=>errors.push(error)}});t.after(()=>runtime.close());
-  const spoolDir=join(root,'errands'),spool=createErrandSpool(spoolDir,error=>errors.push(error),{deliver:r=>runtime.deliverErrand(r,error=>errors.push(error))});await spool.start();t.after(()=>spool.close());
+  const spoolDir=join(root,'errands'),spool=createErrandSpool(spoolDir,error=>errors.push(error),{work:await runtime.workRecords(),deliver:r=>runtime.deliverErrand(r,error=>errors.push(error))});await spool.start();t.after(()=>spool.close());
   const connect=async(f:typeof phone)=>{
     const room=testRoom() as ReturnType<typeof testRoom>&{localParticipant:Record<string,unknown>};
     room.localParticipant.streamBytes=async(options:any)=>{streams.push({room,chunk:JSON.parse(options.attributes.out).chunk});return {write:async()=>{},close:async()=>{}};};
@@ -3413,7 +3415,7 @@ test('worn glasses questions retain their initiating session; only current-wear 
     createPlayout:()=>({open:async()=>{},push:()=>{},clear:()=>{},drain:async()=>{},close:async()=>{}} as never),
     createFront:options=>{instructions.push(options.instructions);return {connect:async()=>{},sendAudio:()=>{},sendImage:()=>{},respond:async()=>{},close:async()=>{},setInstructions:async()=>{}} as never;}});
   cleanup.push(()=>call.closeAll());
-  const spoolDir=join(root,'errands'),spool=createErrandSpool(spoolDir,error=>errors.push(error),{deliver:r=>runtime.deliverErrand(r,error=>errors.push(error))});await spool.start();cleanup.push(()=>spool.close());
+  const spoolDir=join(root,'errands'),spool=createErrandSpool(spoolDir,error=>errors.push(error),{work:await runtime.workRecords(),deliver:r=>runtime.deliverErrand(r,error=>errors.push(error))});await spool.start();cleanup.push(()=>spool.close());
   const job='job-0123456789ab';await fs.writeFile(join(spoolDir,`${job}.running.json`),JSON.stringify({principal_id:'actual-owner',job_id:job,title:'点奶茶',app:'千问',state:'running',started_at:now,step:1,max_steps:20}));
   const bridge=createFormalTextIngress({participant:{roomPort:room} as unknown as LiveKitCloudParticipantPort,runtime,authority:glasses.authority,
     max_packet_bytes:REALTIME_ASSISTANT_MAX_PACKET_BYTES,errands:spool,onError:error=>errors.push(error),voice_call:{...call,attach:value=>{sink=value;return()=>{sink=undefined;};}}});cleanup.push(()=>bridge.close());
@@ -3450,9 +3452,9 @@ test('worn glasses questions retain their initiating session; only current-wear 
     const accepted=out('accepted').at(-1);await eventually(()=>out('accepted').some(a=>a.processed_event_id===accepted.processed_event_id&&a.admission.run_id));
     const current=out('accepted').find(a=>a.processed_event_id===accepted.processed_event_id&&a.admission.run_id),run=current.admission.run_id;
     const observed=await runtime.event(gs,'continuity',current.processed_event_id),event=observed.processed_event;
-    const records=await Promise.all((await storage.list('run-bindings')).map(async key=>
-      JSON.parse(Buffer.from(await storage.read('run-bindings',key)).toString())));
-    const binding=records.find(record=>record.run_id===run)?.native_binding;
+    const record=readRunBinding(root,event.principal_id,observed.admission.session_id,event.processed_event_id,await runtime.workRecords());
+    assert.equal(record?.run_id,run);
+    const binding=record?.native_binding;
     assert.ok(binding,'native acceptance must persist the selected privacy binding');
     assert.equal(observed.admission.session_id,'continuity');
     assert.equal((event.content.app_event as {text:string}).text,intent?(value==='yes'?'是，叫车':'不叫车'):(value==='yes'?'继续':'停止'));
@@ -3756,6 +3758,12 @@ test('formal file submissions preserve byte-identical client contract and reject
     [{...file,path:'/nul\u0000'}],[{...file,path:'/'+ 'a'.repeat(1024)}],[{...file,name:'a'.repeat(256)}],
     [{...file,size:-1}],[{...file,size:0.5}],[{...file,kind:'folder'}],[{...file,extra:true}]])assert.equal(accepts({...body,attachments}),false);
   assert.equal(accepts({...body,attachments:undefined}),false);
+  ajv.addFormat('uuid',/^[0-9a-f-]{36}$/);
+  const acceptsNavState=ajv.compile(wire.inputs.nav_state.definition);
+  const navStart={operation:'nav_state',nav_id:'00000000-0000-4000-8000-000000000001',state:'started',at:now};
+  assert.equal(acceptsNavState(navStart),true);
+  assert.equal(acceptsNavState({...navStart,revision:1}),true);
+  for(const bad of [{revision:0},{revision:-1},{revision:1.5},{revision:'1'},{state:'unknown'}])assert.equal(acceptsNavState({...navStart,...bad}),false);
 });
 
 for(const detached of [false,true])for(const missing of [false,true])test(`a normal owner reply persists before audio provenance${detached?' after ingress detach':''}, missing=${missing}`,async t=>{
@@ -4439,7 +4447,7 @@ for(const terminal of ['phone','mac','glasses','watch'] as const){
     const admission=new RunAdmission(storage,native,{max_pending_events:8,max_pending_bytes:100000,max_event_age_ms:10000,poll_interval_ms:5,native_idempotency_retention_ms:100000,policy_version:'errand-wire'});
     const runtime=new PersonalAIOSRuntime({storage,archive:new RawArchive(storage,8192),admission,native,sourceAuthority:sources,skill:'fixed',max_read_bytes:8192,
       output:new OutputAuthority(storage,{listRunReceipts:async()=>({sources:[]})}),automatic_output:{onError:error=>errors.push(error)}});
-    const dir=join(root,'errands'),spool=createErrandSpool(dir,error=>errors.push(error),{deliver:result=>runtime.deliverErrand(result,error=>errors.push(error)),
+    const dir=join(root,'errands'),spool=createErrandSpool(dir,error=>errors.push(error),{work:await runtime.workRecords(),deliver:result=>runtime.deliverErrand(result,error=>errors.push(error)),
       failed:(result,code,at)=>runtime.errandDeliveryFailed(result,code,at)}),room=testRoom();
     const bridge=createFormalTextIngress({participant:{roomPort:room,disconnect:async()=>{}} as unknown as LiveKitCloudParticipantPort,
       runtime,authority:f.authority,max_packet_bytes:REALTIME_ASSISTANT_MAX_PACKET_BYTES,errands:spool,onError:error=>errors.push(error)});
@@ -4485,7 +4493,7 @@ test('an empty errand rejection retires the report while a completion sweep is r
   const admission=new RunAdmission(storage,native,{max_pending_events:8,max_pending_bytes:100000,max_event_age_ms:10000,poll_interval_ms:5,native_idempotency_retention_ms:100000,policy_version:'errand-rejected-replay'});
   const runtime=new PersonalAIOSRuntime({storage,archive:new RawArchive(storage,8192),admission,native,sourceAuthority:sources,skill:'fixed',max_read_bytes:8192,
     output:new OutputAuthority(storage,{listRunReceipts:async()=>({sources:[]})}),automatic_output:{onError:error=>errors.push(error)}});
-  const dir=join(root,'errands'),failed:unknown[][]=[],spool=createErrandSpool(dir,error=>errors.push(error),{deliver:result=>runtime.deliverErrand(result,error=>errors.push(error)),
+  const dir=join(root,'errands'),failed:unknown[][]=[],spool=createErrandSpool(dir,error=>errors.push(error),{work:await runtime.workRecords(),deliver:result=>runtime.deliverErrand(result,error=>errors.push(error)),
     failed:async(...args)=>{failed.push(args);return runtime.errandDeliveryFailed(...args);}});
   runtime.setErrandRefresh(spool.refresh);
   const bridge=createFormalTextIngress({participant:{roomPort:room,disconnect:async()=>{}} as unknown as LiveKitCloudParticipantPort,
@@ -4537,7 +4545,7 @@ test('a sealed silent errand stops before producing an empty phone ambient recor
   const admission=new RunAdmission(storage,native,{max_pending_events:8,max_pending_bytes:100000,max_event_age_ms:10000,poll_interval_ms:5,native_idempotency_retention_ms:100000,policy_version:'errand-empty'});
   const runtime=new PersonalAIOSRuntime({storage,archive:new RawArchive(storage,8192),admission,native,sourceAuthority:sources,skill:'fixed',max_read_bytes:8192,
     output:new OutputAuthority(storage,{listRunReceipts:async()=>({sources:[]})}),automatic_output:{onError:error=>errors.push(error)}});
-  const dir=join(root,'errands'),spool=createErrandSpool(dir,error=>errors.push(error),{deliver:result=>runtime.deliverErrand(result,error=>errors.push(error))}),rooms=[testRoom(),testRoom()],bridges:ReturnType<typeof createFormalTextIngress>[]=[];
+  const dir=join(root,'errands'),spool=createErrandSpool(dir,error=>errors.push(error),{work:await runtime.workRecords(),deliver:result=>runtime.deliverErrand(result,error=>errors.push(error))}),rooms=[testRoom(),testRoom()],bridges:ReturnType<typeof createFormalTextIngress>[]=[];
   t.after(async()=>{await spool.close();for(const bridge of bridges)await bridge.close();await runtime.close();await fs.rm(root,{recursive:true,force:true});});
   await spool.start();
   for(const [index,f] of [mac,phone].entries()){
@@ -4591,7 +4599,7 @@ test(`round-3 errand replay (${replay}): preserve the report or the unresolved w
     output:new OutputAuthority(storage,{listRunReceipts:async()=>({sources:[]})}),automatic_output:{onError:error=>errors.push(error)}});
   let textSent=0;const markTextSent=runtime.errandTextSent.bind(runtime);
   t.mock.method(runtime,'errandTextSent',async(...args)=>{await markTextSent(...args);textSent++;});
-  const failed:unknown[][]=[],dir=join(root,'errands'),spool=createErrandSpool(dir,error=>errors.push(error),{deliver:result=>runtime.deliverErrand(result,error=>errors.push(error)),
+  const failed:unknown[][]=[],dir=join(root,'errands'),spool=createErrandSpool(dir,error=>errors.push(error),{work:await runtime.workRecords(),deliver:result=>runtime.deliverErrand(result,error=>errors.push(error)),
     failed:async(...args)=>{failed.push(args);return runtime.errandDeliveryFailed(...args);}});
   const bridge=createFormalTextIngress({participant:{roomPort:room,disconnect:async()=>{}} as unknown as LiveKitCloudParticipantPort,
     runtime,authority:f.authority,max_packet_bytes:REALTIME_ASSISTANT_MAX_PACKET_BYTES,errands:spool,onError:error=>errors.push(error)});
@@ -4792,4 +4800,291 @@ for(const media of ['voice','video'] as const)for(const tail of [false,true])tes
   if(tail)assert.ok(runtime.timeline!.page('actual-owner').items.every(item=>item.call?.media===media));
   assert.equal(closed[0].content.app_event.reason,'disconnected');
   assert.deepEqual(closed[0].content.app_event.processed_event_ids,turns.map(d=>d.processed_event_id));
+});
+
+test('online onCredentialRefreshed preserves subscriptions and live call ownership, setup claims retainedCalls, call_transcript stays within 12288 B UTF-8, and closed clears liveCallId', async t => {
+  const sources = new FormalTerminalSources();
+  const f = fixture(false, { primary: 'phone', watch: 'watch', client: 'watch-client' }, ['text'], { type: 'phone', registry: sources }, true);
+  const errors: unknown[] = [];
+  let unsubscribed = 0, thinkingUpdates = 0, ambientCb: ((d: ProcessedEvent) => void) | undefined;
+  let resultCb: ((value: any) => Promise<void>) | undefined;
+  let activeCallId: string | undefined = 'call-10m', pendingCallId: string | undefined = 'call-10m';
+  let sink!: import('../src/personal-aios-formal-text.ts').CallSink;
+  let careInOwnerCall: (() => boolean) | undefined;
+  let watchUnwatched = 0;
+  const auth = await f.authority.authenticate(f.authority.credentialForBootstrap(f.input));
+  const runtime = {
+    authenticate: async (cred: unknown) => f.authority.authenticate(cred),
+    locate: async () => undefined,
+    terminalChanged: () => {},
+    paymentDetach: async () => {},
+    watchPayments: async () => () => {},
+    watchVoiceConfirmations: async () => () => {},
+    watchActivity: async () => () => { watchUnwatched++; },
+    watchReminders: async () => () => {},
+    watchCare: async (_d: unknown, _a: unknown, _s: unknown, _c: unknown, inOwnerCall: () => boolean) => { careInOwnerCall = inOwnerCall; return () => {}; },
+    watchAmbientTurns: async (_d: unknown, _s: string, cb: (d: ProcessedEvent) => void) => { ambientCb = cb; return () => {}; },
+    replayActivity: async () => {},
+    cameraReady: async () => {},
+    movementReady: async () => {},
+    replyPrivacy: async () => ({}),
+    submit: async () => ({
+      processed_event: { event_id: 'chat-1', processed_event_id: 'pe-chat-1' },
+      admission: { state: 'accepted', run_id: 'run-1', idempotency_key: 'ik-1', session_id: 'continuity' },
+    }),
+    subscribeResult: async (_src: unknown, _sess: string, id: string, onValue: (value: any) => Promise<void>) => {
+      if (id === 'pe-chat-1') resultCb = onValue;
+      else if (id === 'pe-call-1' || id === 'pe-ambient-1') {
+        const longCn = ('你好世界😀"换行\n').repeat(600);
+        queueMicrotask(() => void onValue({ result: { say: longCn, reply_phase: 'sealed' }, chunks: [] }));
+      }
+      return () => { unsubscribed++; };
+    },
+    captureCall: async () => ({
+      source: auth,
+      locate: async () => undefined,
+      turn: async () => ({
+        processed_event: { event_id: 'vt-1', processed_event_id: 'pe-call-1' },
+        admission: { state: 'accepted', run_id: 'run-call-1', idempotency_key: 'ik-call-1', session_id: 'continuity' },
+      }),
+      close: async () => {},
+    }),
+  } as unknown as PersonalAIOSRuntime;
+  const room = testRoom();
+  const bridge = createFormalTextIngress({
+    participant: { roomPort: room, disconnect: async () => {} } as unknown as LiveKitCloudParticipantPort,
+    runtime,
+    authority: f.authority,
+    max_packet_bytes: REALTIME_ASSISTANT_MAX_PACKET_BYTES,
+    voice_call: {
+      open: async () => {},
+      close: async () => true,
+      respond: async () => true,
+      pending: () => pendingCallId,
+      active: () => activeCallId,
+      conversationMode: () => 'thinking',
+      thinkingStatus: async () => { thinkingUpdates++; },
+      thinkingSettled: async () => { thinkingUpdates++; },
+      attach: s => { sink = s; return () => {}; },
+    },
+    onError: error => errors.push(error),
+  });
+  t.after(() => bridge.close());
+
+  await bridge.onBootstrapConnected(f.input);
+  // Start an in-flight chat subscription + an active live call.
+  room.emit(RoomEvent.DataReceived, Buffer.from(JSON.stringify({ operation: 'submit', event_id: 'chat-1', captured_at: now, text: 'hello' })),
+    { identity: 'terminal' }, DataPacketKind.KIND_RELIABLE, FORMAL_TEXT_INPUT_TOPIC);
+  await eventually(() => resultCb !== undefined);
+  await sink.state('call-10m', 'opening', { mode: 'manual', intent: 'dial' });
+  await sink.state('call-10m', 'live', { mode: 'manual', intent: 'dial' });
+  assert.equal(careInOwnerCall!(), true);
+
+  // P0-3: online 10-minute onCredentialRefreshed does NOT detach room or unsubscribe chat or orphan the call.
+  const readyBefore = room.published.filter((p: any) => p.operation === 'ready').length;
+  await bridge.onCredentialRefreshed({ ...f.input, authority: { ...f.input.authority, credential_generation: '2' } });
+  assert.equal(unsubscribed, 0, 'online refresh must not clear in-flight chat subscriptions');
+  assert.equal(watchUnwatched, 0, 'online refresh must not detach room watchers');
+  assert.equal(room.published.filter((p: any) => p.operation === 'ready').length, readyBefore);
+  assert.equal(careInOwnerCall!(), true);
+
+  // P1-4: 4000+ Chinese chars with emoji/quotes/newlines fit <= 12288 B across all 4 call_transcript paths without 413.
+  const longText = ('中文测试😀"引\n').repeat(600);
+  // Path 1: mirror main_agent
+  await sink.turn({ call_id: 'call-10m', turn: 1, user: 'hi', assistant: '', interrupted: false, speaker: 'owner', route: 'handoff', phase: 'complete' });
+  // Path 2: CallSink.transcript
+  sink.transcript('call-10m', 1, 'assistant', longText, false, 'owner');
+  // Path 3 & 4: ambientReply user + main_agent
+  ambientCb!({ processed_event_id: 'pe-ambient-1', content: { wake_request: { text: longText, voice_session_id: 'manual-call-10m', voice_turn: 2 } } } as never);
+  await eventually(() => room.published.filter((p: any) => p.operation === 'call_transcript').length >= 4);
+  const transcripts = room.published.filter((p: any) => p.operation === 'call_transcript') as any[];
+  assert.equal(transcripts.length, 4);
+  for (const packet of transcripts) {
+    const rawBytes = Buffer.byteLength(JSON.stringify(packet));
+    assert.ok(rawBytes <= 12_288, `call_transcript exceeded 12288 B: ${rawBytes}`);
+    assert.ok(packet.text.length <= 4000);
+    assert.ok(!/[\uD800-\uDBFF]$/.test(packet.text), 'must not split trailing surrogate pair');
+  }
+  assert.ok(thinkingUpdates >= 1);
+
+  // P0-3 reconnect path: full onBootstrapConnected eagerly claims non-sealing retainedCalls without needing a new onState('live').
+  await bridge.onBootstrapConnected(f.input);
+  assert.equal(careInOwnerCall!(), true, 'setup() must eagerly restore liveCall/callIdentity from retainedCalls');
+  await sink.turn({ call_id: 'call-10m', turn: 3, user: 'after reconnect', assistant: '', interrupted: false, speaker: 'owner', route: 'handoff', phase: 'complete' });
+  await eventually(() => room.published.filter((p: any) => p.operation === 'call_transcript' && p.turn === 3).length === 1);
+
+  // P1-5: closing the call clears liveCallId so subsequent RoomEvent.Disconnected calls detachRoom() instead of leaking watchers.
+  pendingCallId = undefined;
+  activeCallId = undefined;
+  await sink.state('call-10m', 'closed', { reason: 'button' });
+  const unwatchedBeforeDisconnect = watchUnwatched;
+  room.emit(RoomEvent.Disconnected);
+  await eventually(() => watchUnwatched > unwatchedBeforeDisconnect);
+  assert.deepEqual(errors, []);
+});
+
+test('glasses display_card transcript budgeting stays within 12288 B UTF-8 for long CJK transcripts', async t => {
+  const sources = new FormalTerminalSources();
+  const f = fixture(false, { primary: 'glasses', watch: 'watch', client: 'watch-client' }, ['text'], { type: 'glasses', registry: sources }, true);
+  const errors: unknown[] = [];
+  let sink!: import('../src/personal-aios-formal-text.ts').CallSink;
+  let ambientCb: ((d: ProcessedEvent) => void) | undefined;
+  const auth = await f.authority.authenticate(f.authority.credentialForBootstrap(f.input));
+  const longCn = ('眼镜长中文字幕测试😀"引\n').repeat(400);
+  const runtime = {
+    authenticate: async (cred: unknown) => f.authority.authenticate(cred),
+    locate: async () => undefined,
+    terminalChanged: () => {},
+    paymentDetach: async () => {},
+    watchPayments: async () => () => {},
+    watchVoiceConfirmations: async () => () => {},
+    watchActivity: async () => () => {},
+    watchReminders: async () => () => {},
+    watchCare: async () => () => {},
+    watchAmbientTurns: async (_d: unknown, _s: string, cb: (d: ProcessedEvent) => void) => { ambientCb = cb; return () => {}; },
+    replayActivity: async () => {},
+    cameraReady: async () => {},
+    movementReady: async () => {},
+    replyPrivacy: async () => ({ private: 'payment' as const }),
+    subscribeResult: async (_src: unknown, _sess: string, _id: string, onValue: (value: any) => Promise<void>) => {
+      queueMicrotask(() => void onValue({ result: { say: longCn, reply_phase: 'sealed', private: 'payment' }, chunks: [] }));
+      return () => {};
+    },
+    captureCall: async () => ({
+      source: auth,
+      locate: async () => undefined,
+      turn: async () => ({
+        processed_event: { event_id: 'vt-g1', processed_event_id: 'pe-g1' },
+        admission: { state: 'accepted', run_id: 'run-g1', idempotency_key: 'ik-g1', session_id: 'continuity' },
+      }),
+      close: async () => {},
+    }),
+  } as unknown as PersonalAIOSRuntime;
+  const room = testRoom();
+  const bridge = createFormalTextIngress({
+    participant: { roomPort: room, disconnect: async () => {} } as unknown as LiveKitCloudParticipantPort,
+    runtime,
+    authority: f.authority,
+    max_packet_bytes: REALTIME_ASSISTANT_MAX_PACKET_BYTES,
+    voice_call: {
+      open: async () => {},
+      close: async () => true,
+      respond: async () => true,
+      pending: () => 'call-glasses',
+      active: () => 'call-glasses',
+      attach: s => { sink = s; return () => {}; },
+    },
+    onError: error => errors.push(error),
+  });
+  t.after(() => bridge.close());
+
+  await bridge.onBootstrapConnected(f.input);
+  await sink.state('call-glasses', 'opening', { mode: 'manual', intent: 'dial' });
+  await sink.state('call-glasses', 'live', { mode: 'manual', intent: 'dial' });
+  await sink.turn({ call_id: 'call-glasses', turn: 1, user: 'hi', assistant: '', interrupted: false, speaker: 'owner', route: 'handoff', phase: 'complete' });
+  sink.transcript('call-glasses', 1, 'assistant', longCn, false, 'owner');
+  ambientCb!({ processed_event_id: 'pe-g-amb', content: { wake_request: { text: longCn, voice_session_id: 'manual-call-glasses', voice_turn: 2 } } } as never);
+  await eventually(() => room.published.filter((p: any) => p.operation === 'display_card').length >= 4);
+  const cards = room.published.filter((p: any) => p.operation === 'display_card') as any[];
+  const wireContract = JSON.parse(await fs.readFile(new URL('../../../../../integrations/contracts/formal-message.v1.json', import.meta.url), 'utf8'));
+  const validateCard = createFormalWireAjv().compile({ $defs: wireContract.$defs, ...wireContract.outputs.display_card });
+  assert.equal(cards.length, 4);
+  for (const packet of cards) {
+    const rawBytes = Buffer.byteLength(JSON.stringify(packet));
+    assert.ok(rawBytes <= 12_288, `display_card exceeded 12288 B: ${rawBytes}`);
+    assert.equal(validateCard(packet), true, JSON.stringify(validateCard.errors));
+    assert.ok(typeof packet.lines[0] === 'string' && packet.lines[0].length > 0 && packet.lines[0].length <= 4000);
+    assert.ok(!/[\uD800-\uDBFF]$/.test(packet.lines[0]), 'must not split trailing surrogate pair');
+  }
+  assert.deepEqual(errors, []);
+});
+
+test('retained call expiring after RoomEvent.Disconnected detaches room, completes server-side sealing, and replays closed state on reconnect', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000_000 });
+  const sources = new FormalTerminalSources();
+  const f = fixture(false, { primary: 'phone', watch: 'watch', client: 'watch-client' }, ['text'], { type: 'phone', registry: sources }, true);
+  const errors: unknown[] = [];
+  const sinks = new Set<import('../src/personal-aios-formal-text.ts').CallSink>();
+  let watchUnwatched = 0;
+  const sealedCalls: { reason: string }[] = [];
+  const auth = await f.authority.authenticate(f.authority.credentialForBootstrap(f.input));
+  const room1 = testRoom(), room2 = testRoom();
+  const participant = { roomPort: room1, disconnect: async () => {} };
+  const call = createVoiceCallSession({
+    room: () => participant.roomPort as never,
+    callRejoinWindowS: 1,
+    greeting: { enabled: false },
+    now: () => Date.now(),
+    createPlayout: () => ({ open: async () => {}, push: () => {}, interrupt: () => {}, drain: async () => {}, close: async () => {}, rebindRoom: async () => {} }),
+    createFront: () => ({ connect: async () => {}, appendAudio: () => {}, appendImage: () => {}, respond: async () => ({ completed: true }), context: async () => {}, close: () => {} }),
+    onState: async (id, state, extra) => { for (const sink of sinks) await sink.state(id, state, extra); },
+    onTranscript: (id, turn, role, text, interrupted, identity) => { for (const sink of sinks) sink.transcript(id, turn, role, text, interrupted, identity); },
+    onTurn: async (turn, audio) => { for (const sink of sinks) await sink.turn(turn, audio); },
+    onSealed: async (id, reason, finalTurn) => { for (const sink of sinks) await sink.sealed?.(id, reason, finalTurn); },
+    onError: error => errors.push(error),
+  });
+  const runtime = {
+    authenticate: async (cred: unknown) => f.authority.authenticate(cred),
+    locate: async () => undefined,
+    terminalChanged: () => {},
+    paymentDetach: async () => {},
+    watchPayments: async () => () => {},
+    watchVoiceConfirmations: async () => () => {},
+    watchActivity: async () => () => { watchUnwatched++; },
+    watchReminders: async () => () => {},
+    watchCare: async () => () => {},
+    watchAmbientTurns: async () => () => {},
+    replayActivity: async () => {},
+    cameraReady: async () => {},
+    movementReady: async () => {},
+    replyPrivacy: async () => ({}),
+    captureCall: async () => ({
+      source: auth,
+      locate: async () => undefined,
+      turn: async () => ({ processed_event: { event_id: 'vt-1', processed_event_id: 'pe-1' }, admission: { state: 'accepted', run_id: 'r1', idempotency_key: 'ik1', session_id: 'continuity' } }),
+      close: async (summary: { reason: string }) => { sealedCalls.push({ reason: summary.reason }); },
+    }),
+  } as unknown as PersonalAIOSRuntime;
+  const bridge = createFormalTextIngress({
+    participant: participant as unknown as LiveKitCloudParticipantPort,
+    runtime,
+    authority: f.authority,
+    max_packet_bytes: REALTIME_ASSISTANT_MAX_PACKET_BYTES,
+    voice_call: {
+      open: (id, extra) => call.open(id, extra),
+      close: (id, reason, code) => call.close(id, reason, code),
+      respond: (text, target) => call.respond(text, target),
+      pending: () => call.pending(),
+      active: () => call.active(),
+      peerLost: (source, continuity) => call.peerLost(source, continuity),
+      rejoin: (source, continuity) => call.rejoin(source, continuity),
+      attach: s => { sinks.add(s); return () => { sinks.delete(s); }; },
+    },
+    onError: error => errors.push(error),
+  });
+  t.after(async () => { await call.closeAll(); await bridge.close(); });
+
+  await bridge.onBootstrapConnected(f.input);
+  await call.open('expiring-disconnected', { source: auth, continuity: 'continuity', mode: 'manual', intent: 'dial' });
+  await eventually(() => room1.published.some((p: any) => p.operation === 'call_state' && p.call_id === 'expiring-disconnected' && p.state === 'live'));
+  assert.equal(watchUnwatched, 0);
+
+  // Room disconnects while call is retained; peer never returns before the rejoin deadline expires.
+  room1.emit(RoomEvent.Disconnected);
+  await new Promise(setImmediate);
+  assert.equal(call.pending(), 'expiring-disconnected');
+  assert.equal(watchUnwatched, 0, 'watchers stay alive while the call is within its rejoin window');
+
+  t.mock.timers.tick(1000);
+  await eventually(() => call.pending() === undefined && sealedCalls.length === 1 && watchUnwatched >= 1);
+  assert.deepEqual(sealedCalls, [{ reason: 'network' }]);
+  assert.equal(room1.callbacks.get(RoomEvent.DataReceived)?.size ?? 0, 0, 'expired disconnected room detaches its listeners');
+  assert.equal(sinks.size, 0, 'call sink detaches once server-side sealing completes');
+  assert.deepEqual(errors, []);
+
+  // Subsequent authenticated reconnection replays the preserved terminal closed state.
+  participant.roomPort = room2;
+  await bridge.onBootstrapConnected(f.input);
+  await eventually(() => room2.published.some((p: any) => p.operation === 'call_state' && p.call_id === 'expiring-disconnected' && p.state === 'closed' && p.reason === 'network'));
+  assert.deepEqual(errors, []);
 });

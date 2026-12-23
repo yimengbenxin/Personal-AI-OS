@@ -1,4 +1,5 @@
-import {ContractError} from '../../../services/personal-aios-integration/src/contracts.ts';
+import {isClientBuildCommit,type ClientBuildRecorder} from './paired-device-authority.ts';
+import {ContractError,utc} from '../../../services/personal-aios-integration/src/contracts.ts';
 import {isAppearanceImageRoute,type createAppearanceImages} from './avatar-appearance-images.ts';
 import Ajv2020Module, { type ValidateFunction } from 'ajv/dist/2020.js';
 import addFormatsModule from 'ajv-formats';
@@ -8,7 +9,6 @@ import { fileURLToPath } from 'node:url';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { createGlassesEnrollment } from './paired-device-registration.ts';
 import type {ViduRetrieval} from './vidu-call-session.ts';
-import {utc} from '../../../services/personal-aios-integration/src/contracts.ts';
 import {handleWatchHttp,isWatchHttpRoute,type WatchHttpOwner} from './watch-http.ts';
 import {
   type JsonRecord,
@@ -121,11 +121,13 @@ export interface RealtimePublicControlControllerOptions {
   readonly appearanceImages?:ReturnType<typeof createAppearanceImages>;
   readonly glassesEnrollment?: ReturnType<typeof createGlassesEnrollment>;
   readonly capabilityUpgrade?: Pick<ReturnType<typeof import('./paired-device-capabilities.ts').createPairedDeviceCapabilities>,'declare'>;
+  readonly skyUpload?:{maxBytes:number;accept:(bearer:RealtimeBearerContext,path:string,value:JsonRecord)=>Promise<unknown>};
   readonly wechatPreviews?: (bearer:RealtimeBearerContext,value:JsonRecord)=>Promise<unknown>;
   readonly ownerMac?: ReturnType<typeof import('./owner-mac-ssh.ts').createOwnerMacSsh>;
   readonly viduRetrieval?:ViduRetrieval;
   readonly place?: {upload(token:string,batch:JsonRecord):Promise<unknown>;credential(token:string,input:{device_id:string;action:'issue'|'rotate'|'revoke'}):Promise<unknown>};
   readonly watch?: WatchHttpOwner;
+  readonly clientBuilds?: ClientBuildRecorder;
 }
 
 export class RealtimePublicControlControllerError extends Error {
@@ -283,7 +285,7 @@ export function parseRealtimePublicControlFeatureFlag(environment: NodeJS.Proces
 }
 
 export function isRealtimePublicControlRoute(method: string | undefined, rawTarget: string): boolean {
-  return isAppearanceImageRoute(method,rawTarget)||isWatchHttpRoute(method,rawTarget)||routeFor(rawTarget, method) !== undefined || method === 'POST' && (rawTarget === '/v1/mac/wechat/previews'||MAC_SSH.test(rawTarget)||VIDU_RETRIEVAL.test(rawTarget)||rawTarget === '/v1/terminals/capabilities'||rawTarget === '/v1/place/credential' || ENROLLMENT.test(rawTarget)||MAC_PAIRING.test(rawTarget));
+  return isAppearanceImageRoute(method,rawTarget)||isWatchHttpRoute(method,rawTarget)||routeFor(rawTarget, method) !== undefined || method === 'POST' && (rawTarget === '/v1/sky-harness/events'||rawTarget === '/v1/media/chunks'||rawTarget === '/v1/mac/wechat/previews'||MAC_SSH.test(rawTarget)||VIDU_RETRIEVAL.test(rawTarget)||rawTarget === '/v1/terminals/capabilities'||rawTarget === '/v1/place/credential' || ENROLLMENT.test(rawTarget)||MAC_PAIRING.test(rawTarget));
 }
 
 export class RealtimePublicControlController {
@@ -301,6 +303,8 @@ export class RealtimePublicControlController {
   readonly #appearanceImages:RealtimePublicControlControllerOptions['appearanceImages'];
   readonly #place:RealtimePublicControlControllerOptions['place'];
   readonly #watch:WatchHttpOwner|undefined;
+  readonly #clientBuilds:ClientBuildRecorder|undefined;
+  readonly #skyUpload:RealtimePublicControlControllerOptions['skyUpload'];
   readonly #wechatPreviews:RealtimePublicControlControllerOptions['wechatPreviews'];
   readonly #ownerMac:RealtimePublicControlControllerOptions['ownerMac'];
   #closed = false;
@@ -333,7 +337,9 @@ export class RealtimePublicControlController {
     this.#appearanceImages=options.appearanceImages;
     this.#place=options.place;
     this.#watch=options.watch;
+    this.#clientBuilds=options.clientBuilds;
     this.#ownerMac=options.ownerMac;
+    this.#skyUpload=options.skyUpload;
     this.#wechatPreviews=options.wechatPreviews;
     if (!Number.isSafeInteger(this.#maxBodyBytes) || this.#maxBodyBytes < 1024 || this.#maxBodyBytes > 4 * 1024 * 1024) {
       throw new Error('PUBLIC_CONTROL_BODY_LIMIT_INVALID');
@@ -362,7 +368,7 @@ export class RealtimePublicControlController {
       if(!this.#watch){sendJson(response,503,{status:'failed',reason:'service_unavailable'});return true;}
       await handleWatchHttp(request,response,this.#watch,()=>this.#edge.authorize({method:request.method!,url:request.url!,
         remoteAddress:request.socket.remoteAddress,rawHeaders:request.rawHeaders,controlHost:this.#controlHost}),
-        error=>process.stderr.write(`${JSON.stringify({route:request.url,safeErrorCode:safeErrorCode(error)})}\n`));return true;
+        error=>process.stderr.write(`${JSON.stringify({route:request.url,safeErrorCode:safeErrorCode(error)})}\n`),this.#clientBuilds);return true;
     }
     const began=Date.now();
     const place=request.url==='/v1/place/upload'||request.url==='/v1/place/credential';
@@ -375,10 +381,18 @@ export class RealtimePublicControlController {
       const live=retrieval?this.#viduRetrieval?.get(bearerValue(request)):undefined;
       if(retrieval&&!live)fail('VIDU_RETRIEVAL_UNAUTHORIZED',401);
       exactContentType(request);
-      const body = await readBody(request, retrieval?8192:place?DEFAULT_BODY_BYTES:this.#maxBodyBytes);
+      const sky=request.url==='/v1/sky-harness/events'||request.url==='/v1/media/chunks';
+      let skyBearer:RealtimeBearerContext|undefined;
+      if(sky){
+        await this.#edge.authorize({method:request.method!,url:request.url!,remoteAddress:request.socket.remoteAddress,rawHeaders:request.rawHeaders,controlHost:this.#controlHost});
+        if(!this.#skyUpload)fail('SKY_HARNESS_NOT_CONFIGURED',503);
+        skyBearer=await this.#bearer.authorize({token:bearerValue(request),operation:'bootstrap',request:{}});
+      }
+      const body = await readBody(request, request.url==='/v1/media/chunks'?this.#skyUpload!.maxBytes:retrieval?8192:place?DEFAULT_BODY_BYTES:this.#maxBodyBytes);
       let parsed: unknown;
       try { parsed = JSON.parse(body.toString('utf8')) as unknown; } catch { fail('INVALID_JSON', 400); }
       const value = jsonRecord(parsed);
+      if(skyBearer){sendJson(response,202,await this.#skyUpload!.accept(skyBearer,request.url!,value));return true;}
       if(request.url==='/v1/terminals/capabilities'){
         await this.#edge.authorize({method:request.method!,url:request.url,remoteAddress:request.socket.remoteAddress,rawHeaders:request.rawHeaders,controlHost:this.#controlHost});
         if(!this.#capabilityUpgrade)fail('CAPABILITY_UPGRADE_UNAVAILABLE',503);
@@ -467,6 +481,9 @@ export class RealtimePublicControlController {
       if (requestDevice !== undefined && bearer.deviceId !== requestDevice) {
         fail('CONTROL_CAPABILITY_DEVICE_MISMATCH', 403);
       }
+      const buildHeaders = rawHeaderValues(request.rawHeaders,'x-client-commit');
+      const commit = buildHeaders.length === 1 ? buildHeaders[0] : undefined;
+      if(selected.path === '/v1/realtime/bootstrap')await this.#clientBuilds?.recordClientBuild(bearer.deviceId,'app',commit);
       const authorityResult = selected.path === '/v1/realtime/bootstrap/reconcile'
         ? await this.#runtime.readBootstrapFact(value, bearer)
         : selected.route.operation === 'watch_binding'
@@ -487,8 +504,8 @@ export class RealtimePublicControlController {
         ? {...authorityResult, canonical_api_origin: this.#canonicalApiOrigin} : authorityResult;
       if (!this.#schemas.validateResponse(selected.route.operation, result, selected.route.responseSchema)) fail('REALTIME_RESPONSE_SCHEMA_INVALID', 503);
       sendJson(response, 200, result);
-      // Every public-control outcome is observable (route and status only; never bodies or credentials).
-      try { process.stderr.write(`${JSON.stringify({ route: selected.path, status: 200 })}\n`); } catch {}
+      // Public-control logs contain only route, status and a valid build prefix.
+      try { process.stderr.write(`${JSON.stringify({ route: selected.path, status: 200, ...(isClientBuildCommit(commit)?{client_commit:commit.slice(0,12)}:{}) })}\n`); } catch {}
     } catch (error) {
       const status = safeErrorStatus(error);
       const code = safeErrorCode(error);

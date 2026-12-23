@@ -1818,14 +1818,14 @@ private actor FakeRealtimeTransport: AssistantRealtimeTransporting,
     func publishCentralTextData(_ data: Data, binding: CentralTransportBinding) async throws {
         guard connected, canPublishData, binding == centralBinding else { throw CentralTextError.contextChanged() }
         let operation = (try JSONSerialization.jsonObject(with: data) as? [String: Any])?["operation"] as? String
-        if operation == "phone_presence" || operation?.hasPrefix("payment_") == true {
-            paymentPackets.append(data)
-            return
-        }
         if let operation, let refused = refusedCentral[operation], refused > 0 {
             refusedCentral[operation] = refused - 1
             refusedCentralPackets.append(data)
             throw LiveKitSessionError.notConnected
+        }
+        if operation == "phone_presence" || operation?.hasPrefix("payment_") == true {
+            paymentPackets.append(data)
+            return
         }
         centralPackets.append(data)
         let fails = nextCentralSendFails; nextCentralSendFails = false
@@ -2413,20 +2413,22 @@ extension AssistantSessionTests {
 
     func testCameraRejectionOnlyEndsItsMatchingRequestAfterPreviousTimeout() async throws {
         let harness = try await centralHarness()
-        await harness.realtime.emit(.centralText(try central(["operation": "camera_capture_once", "frame_id": "old-frame",
+        let oldFrame = "11111111-1111-4111-8111-111111111111"
+        let newFrame = "22222222-2222-4222-8222-222222222222"
+        await harness.realtime.emit(.centralText(try central(["operation": "camera_capture_once", "frame_id": oldFrame,
             "expires_at_ms": Int64(Date().addingTimeInterval(0.5).timeIntervalSince1970 * 1000)])))
         try await eventually("old camera request uploaded") { await harness.realtime.cameraRequests.count == 1 }
         try await eventually("old camera request timed out") { !(await harness.coordinator.presentationSnapshot()).cameraRequestVisible }
-        await harness.realtime.emit(.centralText(try central(["operation": "camera_capture_once", "frame_id": "new-frame"])))
+        await harness.realtime.emit(.centralText(try central(["operation": "camera_capture_once", "frame_id": newFrame])))
         try await eventually("new camera request uploaded") { await harness.realtime.cameraRequests.count == 2 }
         var rejection: [String: Any] = ["operation": "rejected", "request_operation": "camera_frame",
             "control_id": NSNull(), "event_id": NSNull(), "processed_event_id": NSNull(), "error_code": "CAMERA_CAPTURE_FAILED"]
         await harness.realtime.emit(.centralText(try central(rejection)))
-        rejection["frame_id"] = "old-frame"
+        rejection["frame_id"] = oldFrame
         await harness.realtime.emit(.centralText(try central(rejection)))
         let stillOpen = await harness.coordinator.presentationSnapshot()
         XCTAssertTrue(stillOpen.cameraRequestVisible)
-        rejection["frame_id"] = "new-frame"
+        rejection["frame_id"] = newFrame
         await harness.realtime.emit(.centralText(try central(rejection)))
         try await eventually("matching rejection ends camera request") { !(await harness.coordinator.presentationSnapshot()).cameraRequestVisible }
         _ = await harness.coordinator.stop()
@@ -2665,9 +2667,10 @@ extension AssistantSessionTests {
 
     func testRideAndNavigationFormalControlsFuseMetricsAndKeepIndependentStops() async throws {
         let harness = try await centralHarness()
+        let navID = "11111111-1111-4111-8111-111111111111"
         await harness.realtime.emit(.centralText(try central(["operation": "ride_control", "action": "start", "requested_by": "voice"])))
         try await eventually("ride started") { await self.operations(harness).contains("ride_state") }
-        let route: [String: Any] = ["operation": "nav_route", "coordinate_system": "wgs84", "nav_id": "nav-1", "revision": 1, "mode": "bicycling",
+        let route: [String: Any] = ["operation": "nav_route", "coordinate_system": "wgs84", "nav_id": navID, "revision": 1, "mode": "bicycling",
             "destination": ["name": "终点", "lat": 0, "lng": 0.01], "total_m": 1000, "total_s": 200,
             "steps": [["index": 0, "maneuver": "arrive", "instruction": "到达", "distance_m": 1000, "duration_s": 200,
                 "maneuver_location": ["lat": 0, "lng": 0.01], "polyline": [["lat": 0, "lng": 0], ["lat": 0, "lng": 0.01]]]]]
@@ -2701,7 +2704,7 @@ extension AssistantSessionTests {
         await harness.coordinator.handleMoveSensor(.tick(Date()))
         let packets = await sent(harness), navigation = try XCTUnwrap(packets.last)
         XCTAssertNil(navigation["ride"]); XCTAssertNotNil(navigation["nav"])
-        await harness.realtime.emit(.centralText(try central(["operation": "nav_control", "nav_id": "nav-1", "action": "stop"])))
+        await harness.realtime.emit(.centralText(try central(["operation": "nav_control", "nav_id": navID, "action": "stop"])))
         try await eventually("navigation cancelled") { await self.sent(harness).last?["state"] as? String == "cancelled" }
         let count = await sent(harness).count
         await harness.coordinator.handleMoveSensor(.tick(Date()))
@@ -2723,6 +2726,179 @@ extension AssistantSessionTests {
         XCTAssertTrue(newRideActive)
         await harness.realtime.emit(.centralText(try central(["operation": "ride_control", "action": "stop", "requested_by": "voice"])))
         try await eventually("new ride ended") { await self.sent(harness).last?["state"] as? String == "ended" }
+    }
+    func testNavRouteEmitsStartedNavStateWithRevisionAndClearsOutboxOnMoveAck() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("nav-start-ack-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let database = try AssistantLocalOperationDatabase(url: root.appendingPathComponent("pending.sqlite"))
+        let binding = Self.centralBinding, navID = UUID().uuidString.lowercased()
+        let harness = await Harness.make(canPublishData: true, localDatabase: database, ownerIdentity: { ("owner", binding.deviceID) })
+        await harness.bootstrap.setCentralBinding(binding)
+        try await harness.coordinator.start(AssistantStartIntent(userInitiated: true))
+        let published = expectation(description: "nav_state started published")
+        published.assertForOverFulfill = false
+        await harness.realtime.observeMovePublishes(autoAck: false) { data in
+            if let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               body["operation"] as? String == "nav_state", body["state"] as? String == "started" {
+                published.fulfill()
+            }
+        }
+        let route: [String: Any] = ["operation": "nav_route", "coordinate_system": "wgs84", "nav_id": navID, "revision": 2, "mode": "walking",
+            "destination": ["name": "终点", "lat": 0, "lng": 0.01], "total_m": 1000, "total_s": 200,
+            "steps": [["index": 0, "maneuver": "arrive", "instruction": "到达", "distance_m": 1000, "duration_s": 200,
+                "maneuver_location": ["lat": 0, "lng": 0.01], "polyline": [["lat": 0, "lng": 0], ["lat": 0, "lng": 0.01]]]]]
+        await harness.realtime.emit(.centralText(try central(route)))
+        await fulfillment(of: [published], timeout: 5)
+        let pending = try database.pendingMoveEvents(identity: "owner")
+        XCTAssertEqual(pending.count, 1)
+        let started = try XCTUnwrap(JSONSerialization.jsonObject(with: pending[0].bytes) as? [String: Any])
+        XCTAssertEqual(started["operation"] as? String, "nav_state")
+        XCTAssertEqual(started["nav_id"] as? String, navID)
+        XCTAssertEqual(started["state"] as? String, "started")
+        XCTAssertEqual(started["revision"] as? Int, 2)
+        XCTAssertEqual(started["lifecycle_id"] as? String, pending[0].id)
+        let acknowledged = expectation(description: "move_ack clears nav_state started outbox")
+        acknowledged.assertForOverFulfill = false
+        await harness.coordinator.setObserver { _ in
+            if (try? database.pendingMoveEvents(identity: "owner").isEmpty) == true { acknowledged.fulfill() }
+        }
+        await harness.realtime.emit(.centralText(try central(["operation": "move_ack", "lifecycle_id": pending[0].id])))
+        await fulfillment(of: [acknowledged], timeout: 5)
+        _ = await harness.coordinator.stop()
+    }
+
+    func testRejectedMoveOutboxHeadIsQuarantinedAndUnblocksFollowingEvent() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("move-reject-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let database = try AssistantLocalOperationDatabase(url: root.appendingPathComponent("pending.sqlite"))
+        let binding = Self.centralBinding, navID = UUID().uuidString.lowercased()
+        let harness = await Harness.make(canPublishData: true, localDatabase: database, ownerIdentity: { ("owner", binding.deviceID) })
+        await harness.bootstrap.setCentralBinding(binding)
+        try await harness.coordinator.start(AssistantStartIntent(userInitiated: true))
+        let ridePublished = expectation(description: "ride_state published")
+        ridePublished.assertForOverFulfill = false
+        let navPublished = expectation(description: "nav_state published after quarantine")
+        navPublished.assertForOverFulfill = false
+        await harness.realtime.observeMovePublishes(autoAck: false) { data in
+            guard let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let op = body["operation"] as? String else { return }
+            if op == "ride_state" { ridePublished.fulfill() }
+            if op == "nav_state" { navPublished.fulfill() }
+        }
+        await harness.realtime.emit(.centralText(try central(["operation": "ride_control", "action": "start", "requested_by": "voice"])))
+        await fulfillment(of: [ridePublished], timeout: 5)
+        let route: [String: Any] = ["operation": "nav_route", "coordinate_system": "wgs84", "nav_id": navID, "revision": 1, "mode": "bicycling",
+            "destination": ["name": "终点", "lat": 0, "lng": 0.01], "total_m": 1000, "total_s": 200,
+            "steps": [["index": 0, "maneuver": "arrive", "instruction": "到达", "distance_m": 1000, "duration_s": 200,
+                "maneuver_location": ["lat": 0, "lng": 0.01], "polyline": [["lat": 0, "lng": 0], ["lat": 0, "lng": 0.01]]]]]
+        await harness.realtime.emit(.centralText(try central(route)))
+        try await eventually("both events queued") { (try? database.pendingMoveEvents(identity: "owner").count) == 2 }
+        // Terminal rejection quarantines the ride_state head immediately and drains nav_state next.
+        let rejection: [String: Any] = ["operation": "rejected", "request_operation": "ride_state",
+            "control_id": NSNull(), "event_id": NSNull(), "processed_event_id": NSNull(),
+            "error_code": "FORMAL_RIDE_STATE_INPUT_INVALID"]
+        await harness.realtime.emit(.centralText(try central(rejection)))
+        await fulfillment(of: [navPublished], timeout: 5)
+        try await eventually("only nav_state remains pending") {
+            let remaining = (try? database.pendingMoveEvents(identity: "owner")) ?? []
+            return remaining.count == 1 && remaining[0].operation == "nav_state"
+        }
+        // Non-terminal rejections quarantine after 3 attempts.
+        let transientReject: [String: Any] = ["operation": "rejected", "request_operation": "nav_state",
+            "control_id": NSNull(), "event_id": NSNull(), "processed_event_id": NSNull(),
+            "error_code": "TEMPORARY_BACKEND_BUSY"]
+        await harness.realtime.emit(.centralText(try central(transientReject)))
+        await harness.realtime.emit(.centralText(try central(transientReject)))
+        XCTAssertEqual(try database.pendingMoveEvents(identity: "owner").count, 1)
+        await harness.realtime.emit(.centralText(try central(transientReject)))
+        try await eventually("nav_state quarantined on 3rd rejection") {
+            (try? database.pendingMoveEvents(identity: "owner").isEmpty) == true
+        }
+        _ = await harness.coordinator.stop()
+    }
+
+    func testSetAppActiveRetriesPendingStopRecoveryFailed() async throws {
+        let harness = await Harness.make()
+        await harness.bootstrap.setRestoreFailure()
+        await harness.coordinator.setObserver { _ in }
+        let failed = await harness.coordinator.presentationSnapshot()
+        XCTAssertTrue(failed.pendingStopRecoveryFailed)
+        XCTAssertEqual(failed.state, .failed(code: "pending_stop_storage_unavailable"))
+        await harness.bootstrap.clearRestoreFailure()
+        await harness.coordinator.setAppActive(true)
+        try await eventually("foreground return clears pendingStopRecoveryFailed") {
+            let snapshot = await harness.coordinator.presentationSnapshot()
+            return !snapshot.pendingStopRecoveryFailed && snapshot.state == .idle
+        }
+    }
+
+    func testReadyWithSameEpochPreservesActiveRideAndChangedEpochResetsIt() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ready-epoch-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let database = try AssistantLocalOperationDatabase(url: root.appendingPathComponent("pending.sqlite"))
+        let epoch1 = String(repeating: "a", count: 32)
+        let epoch2 = String(repeating: "b", count: 32)
+        XCTAssertFalse(try database.discardProductHistory(epoch: epoch1))
+        let binding = Self.centralBinding
+        let harness = await Harness.make(canPublishData: true, localDatabase: database, ownerIdentity: { ("owner", binding.deviceID) })
+        await harness.bootstrap.setCentralBinding(binding)
+        try await harness.coordinator.start(AssistantStartIntent(userInitiated: true))
+        await harness.realtime.emit(.centralText(try central(["operation": "ride_control", "action": "start", "requested_by": "voice"])))
+        try await eventually("ride active before ready") { await harness.coordinator.presentationSnapshot().moveActive }
+        await harness.realtime.emit(.centralText(try central(["operation": "ready", "history_epoch": epoch1])))
+        try await eventually("same epoch ready applied") {
+            let snapshot = await harness.coordinator.presentationSnapshot()
+            return snapshot.moveActive
+        }
+        let retained = await harness.coordinator.retainsSession(for: "app_background")
+        XCTAssertTrue(retained, "Same-epoch ready must preserve active ride")
+        await harness.realtime.emit(.centralText(try central(["operation": "ready", "history_epoch": epoch2])))
+        try await eventually("changed epoch resets active ride") { !(await harness.coordinator.presentationSnapshot()).moveActive }
+        _ = await harness.coordinator.stop()
+    }
+
+    func testDefaultCareIdentityUsesSessionIdentityWithoutKeychainDuringRide() async throws {
+        defer { RealtimePairingSessionIdentity.shared.invalidate() }
+        let pairing = RealtimeDevicePairing(
+            schema: RealtimeDevicePairing.schema,
+            origin: RealtimeAPIOriginMigration.canonicalOrigin,
+            deviceID: Self.centralBinding.deviceID,
+            userID: UUID().uuidString.lowercased(),
+            token: "synthetic-token",
+            governance: RealtimeWireGovernance(purposeScopes: [], consentRecordRefs: [], policyDecisionRefs: [],
+                purposeTokenRefs: [], capabilityGrantRefs: []),
+            media: ["data"],
+            pairedAt: "2026-10-25T00:00:00Z"
+        )
+        RealtimePairingSessionIdentity.shared.authenticate(pairing)
+        let details = AssistantConnectionDetails(
+            serverURL: URL(string: "wss://example.livekit.cloud")!,
+            roomName: "opaque-room",
+            participantToken: "opaque-token",
+            capabilities: AssistantMediaCapabilities(publishableSources: [.microphone, .camera], canPublishData: true)
+        )
+        let bootstrap = FakeBootstrapProvider(details: details)
+        let realtime = FakeRealtimeTransport()
+        let location = await FakeLocationProvider()
+        let coordinator = AssistantSessionCoordinator(
+            bootstrapProvider: bootstrap,
+            realtime: realtime,
+            mediaPermissions: FakePermissionProvider(status: .authorized),
+            locationService: location,
+            receipts: AppleReceiptStore(),
+            ownerDataPairing: { nil }
+        )
+        await bootstrap.setCentralBinding(Self.centralBinding)
+        try await coordinator.start(AssistantStartIntent(userInitiated: true))
+        await coordinator.handleCyclingMetric(WatchCyclingMetricEnvelope(
+            sequence: 1, observedAt: Date(), workoutID: "lock-ride",
+            heartRateBPM: 142, activeEnergyKcal: 10, distanceM: 0, elapsedS: 1,
+            cadenceSPM: nil, cyclingSpeedMPS: nil, workoutState: .started, workoutOrigin: .watch
+        ))
+        let snapshot = await coordinator.presentationSnapshot()
+        XCTAssertTrue(snapshot.moveActive)
+        XCTAssertEqual(snapshot.rideOwnerIdentity, CentralOwnerDataIdentity.pairing(pairing))
+        _ = await coordinator.stop()
     }
     func testMoveEndStopsAndRetriesAfterLocalPersistenceFailure() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("move-write-\(UUID().uuidString)")
@@ -2786,7 +2962,7 @@ extension AssistantSessionTests {
             let root = FileManager.default.temporaryDirectory.appendingPathComponent("move-reserve-\(UUID().uuidString)")
             defer { try? FileManager.default.removeItem(at: root) }
             let database = try AssistantLocalOperationDatabase(url: root.appendingPathComponent("pending.sqlite")), binding = Self.centralBinding
-            let event = MoveEvent.navState(NavState(nav_id: "old", state: "cancelled", at: Date()))
+            let event = MoveEvent.navState(NavState(nav_id: UUID().uuidString.lowercased(), state: "cancelled", at: Date()))
             try database.preserveMoveEvents((0..<count).map { _ in try MoveLifecycleRecord(event: event, identity: "owner", sourceSession: nil) })
             let gate = StopGate()
             let harness = await Harness.make(bootstrapGate: gate, canPublishData: true, localDatabase: database, ownerIdentity: { ("owner", binding.deviceID) })
@@ -3067,7 +3243,7 @@ extension AssistantSessionTests {
         await harness.realtime.emit(.centralText(try central(["operation": "call_state", "call_id": id,
             "state": "live", "video": false, "video_revision": offRevision - 1])))
         for expected in [offCount + 1, offCount + 2] {
-            try await eventually("off resent on healthy connection despite stale ACK") {
+            try await eventually("off resent on healthy connection despite stale ACK", seconds: 4) {
                 await self.sent(harness).filter { $0["operation"] as? String == "call_video" && $0["video"] as? Bool == false }.count >= expected
             }
         }
@@ -5980,6 +6156,39 @@ extension AssistantSessionTests {
 
 extension AssistantSessionTests {
     @MainActor
+    func testAvatarOffKeepsInFlightSpeechUntilGatewayMovesItToCallAudio() async throws {
+        // Owner 11-30: 「把数字人关掉的一瞬间，如果它正在说话，语音就直接断掉了」
+        let rtc = RecordingARTC(), harness = try await centralHarness(artc: rtc, formalVoice: true)
+        _ = try await harness.coordinator.startCall(video: false, camera: true)
+        let opened = await harness.coordinator.centralTextSnapshot().call
+        let id = try XCTUnwrap(opened.id)
+        await harness.realtime.emit(.centralText(try central(["operation": "call_state", "call_id": id,
+            "state": "live", "video": false, "video_revision": 0])))
+        try await eventually("call live") { await harness.coordinator.centralTextSnapshot().call.state == "live" }
+        try await harness.coordinator.setCallAvatar(true)
+        let requests = await sent(harness)
+        let revision = try XCTUnwrap(requests.last { $0["operation"] as? String == "call_avatar" }?["avatar_revision"] as? Int)
+        var credentials = Self.artcMedia; credentials["audio_input"] = "gateway"
+        await harness.realtime.emit(.centralText(try central(["operation": "call_avatar_state", "call_id": id, "state": "live",
+            "avatar": true, "avatar_revision": revision, "media": credentials])))
+        try await eventually("avatar renderer joined") { rtc.joins.count == 1 }
+        rtc.emit(.firstFrame)
+        try await eventually("avatar first frame") { await harness.coordinator.centralTextSnapshot().call.videoFrameRendered }
+
+        let off = Task { try await harness.coordinator.setCallAvatar(false) }
+        try await eventually("OFF requested") {
+            await self.sent(harness).contains { $0["operation"] as? String == "call_avatar" && $0["avatar"] as? Bool == false }
+        }
+        XCTAssertEqual(rtc.leaves, 0, "the avatar's in-flight speech keeps playing until the gateway hands over")
+        XCTAssertEqual(rtc.flushes, 0)
+        await harness.realtime.emit(.centralText(try central(["operation": "call_playback_reset", "call_id": id, "target": "avatar"])))
+        try await off.value
+        XCTAssertEqual(rtc.flushes, 1)
+        XCTAssertEqual(rtc.leaves, 1)
+        _ = await harness.coordinator.stop()
+    }
+
+    @MainActor
     func testExplicitAvatarWaitsForAcknowledgementAndFrameWithoutChangingCameraOrCall() async throws {
         let rtc = RecordingARTC(), harness = try await centralHarness(artc: rtc, formalVoice: true)
         let cameraOn = try await harness.coordinator.startCall(video: false, camera: true)
@@ -6306,4 +6515,397 @@ extension AssistantSessionTests {
             "Late completion must preserve the current coordinator registration")
         _ = observers.beginRegistration() // Retire fake handles after the assertion.
     }
+}
+
+extension AssistantSessionTests {
+    #if !SWIFT_PACKAGE
+    // P0-1: "重新来一段" + navigate-back race cannot reopen the mic, and failed remote pause still releases enrollment mic locally.
+    @MainActor
+    func testVoiceEnrollmentRestartExitDoesNotReopenMicAndFailedPauseReleasesMicLocally() async throws {
+        let harness = try await centralHarness()
+        let vm = AssistantViewModel(coordinator: harness.coordinator, locationService: LocationService())
+        try await eventually("vm active") { vm.sessionState == AssistantSessionState.active(encryptionActive: true) }
+
+        func enrollmentState(_ phase: String, controlID: String?, callID: String? = nil) throws -> CentralTextPacket {
+            var enrollment: [String: Any] = [
+                "available": true,
+                "session_id": "ven-0f8fad5b-d9cb-469f-a165-70867728950e",
+                "call_id": callID ?? NSNull(),
+                "phase": phase,
+                "recorded_ms": 1000,
+                "clean_speech_ms": 800,
+                "target_speech_ms": 30_000,
+                "can_use": phase == "checked",
+                "issue": NSNull(),
+                "updated_at": NSNull(),
+                "source_device": ["device_id": "phone", "device_type": "iphone"],
+                "owner": ["enrolled": false, "reenrollment_required": false, "samples": 0]
+            ]
+            if callID == nil { enrollment["call_id"] = NSNull() }
+            var body: [String: Any] = [
+                "operation": "voice_enrollment_state",
+                "enrollment": enrollment
+            ]
+            if let controlID { body["control_id"] = controlID }
+            return try central(body)
+        }
+
+        // Seed checked enrollment draft (the state where "重新来一段" is shown).
+        await harness.realtime.emit(.centralText(try enrollmentState("checked", controlID: nil)))
+        try await eventually("checked enrollment projected") { vm.voiceEnrollment.phase == .checked }
+
+        // 1. Navigate back while "discard" inside "重新来一段" is awaiting its ack: "start" must never run.
+        let gen1 = vm.enterVoiceEnrollmentPage()
+        let restartTask = Task { await vm.restartVoiceEnrollment(generation: gen1) }
+        try await eventually("discard sent") {
+            await self.sent(harness).contains { $0["operation"] as? String == "voice_enrollment_control" && $0["action"] as? String == "discard" }
+        }
+        let sentBeforeExit = await sent(harness)
+        let discardID = try XCTUnwrap(sentBeforeExit.last { $0["action"] as? String == "discard" }?["control_id"] as? String)
+        vm.requestVoiceEnrollmentPauseOnExit(generation: gen1)
+        await harness.realtime.emit(.centralText(try enrollmentState("discarded", controlID: discardID)))
+        let restarted = await restartTask.value
+        XCTAssertFalse(restarted)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        let afterRestart = await sent(harness)
+        XCTAssertFalse(afterRestart.contains { $0["operation"] as? String == "voice_enrollment_control" && $0["action"] as? String == "start" })
+        XCTAssertFalse(afterRestart.contains { $0["operation"] as? String == "call_open" })
+        let micAfterExit = await harness.coordinator.presentationSnapshot().media.microphone
+        XCTAssertEqual(micAfterExit, .off)
+
+        // 2. Active enrollment call releases its microphone locally even if remote pause fails.
+        await harness.coordinator.setAppActive(true)
+        let gen2 = vm.enterVoiceEnrollmentPage()
+        let startTask = Task { await vm.controlVoiceEnrollment("start", generation: gen2) }
+        try await eventually("start sent") {
+            await self.sent(harness).contains { $0["operation"] as? String == "voice_enrollment_control" && $0["action"] as? String == "start" }
+        }
+        let sentForStart = await sent(harness)
+        let startReq = try XCTUnwrap(sentForStart.last { $0["action"] as? String == "start" })
+        let startControlID = try XCTUnwrap(startReq["control_id"] as? String)
+        let enrollCallID = try XCTUnwrap(startReq["call_id"] as? String)
+        await harness.realtime.emit(.centralText(try enrollmentState("collecting", controlID: startControlID, callID: enrollCallID)))
+        let started = await startTask.value
+        XCTAssertTrue(started)
+        try await eventually("enrollment mic on") {
+            await harness.coordinator.presentationSnapshot().media.microphone == .on
+        }
+        await harness.realtime.refuseCentral("voice_enrollment_control", times: 2)
+        await harness.realtime.refuseCentral("call_close", times: 1)
+        vm.requestVoiceEnrollmentPauseOnExit(generation: gen2)
+        try await eventually("enrollment mic released locally despite remote pause failure") {
+            await harness.coordinator.presentationSnapshot().media.microphone == .off
+        }
+        _ = await harness.coordinator.stop()
+    }
+    #endif
+
+    // P0-2: App-lock retry & foreground refresh recover detached payment channel via coordinator.attachPaymentChannel().
+    @MainActor
+    func testAppLockRetryAndForegroundRefreshRecoverDetachedPaymentChannelOnActiveSession() async throws {
+        let harness = Harness.make(canPublishData: true, ownerIdentity: { ("owner", Self.centralBinding.deviceID) })
+        await harness.bootstrap.setCentralBinding(Self.centralBinding)
+        await harness.realtime.refuseCentral("payment_contract_version", times: 2)
+
+        let suite = "PaymentRecoverTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let payment = YimiPaymentModel(
+            appLock: YimiAppLock(defaults: defaults, protectedDataAvailable: true),
+            timeout: 2
+        )
+        payment.connect(harness.coordinator)
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        try await harness.coordinator.start(AssistantStartIntent(userInitiated: true))
+        try await eventually("encrypted session active while payment failed to attach") {
+            let state = await harness.coordinator.presentationSnapshot().state
+            return state == .active(encryptionActive: true) && payment.binding == nil && payment.error != nil
+        }
+        XCTAssertFalse(payment.available)
+
+        // Foreground refresh recovers attachment on the active encrypted session.
+        await payment.refreshIfNeeded()
+        try await eventually("payment channel reattached via refreshIfNeeded") {
+            payment.binding == Self.centralBinding
+        }
+        try await eventually("payment_settings_get requested after reattach") {
+            let packets = await harness.realtime.paymentPackets
+            return packets.contains { (try? JSONSerialization.jsonObject(with: $0) as? [String: Any])?["operation"] as? String == "payment_settings_get" }
+        }
+
+        // App-lock retry also recovers after another detach.
+        await harness.coordinator.paymentChannel.detach()
+        try await eventually("payment detached") { payment.binding == nil }
+        await payment.refresh()
+        try await eventually("payment channel reattached via app-lock retry") {
+            payment.binding == Self.centralBinding
+        }
+        _ = await harness.coordinator.stop()
+    }
+
+    // P0-3: Delayed duplicate rejection for retried Event A never deletes next same-operation Event B.
+    func testDelayedDuplicateRejectionForRetriedMoveEventNeverDeletesNextSameOperationEvent() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("move-dup-reject-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let database = try AssistantLocalOperationDatabase(url: root.appendingPathComponent("pending.sqlite"))
+        let binding = Self.centralBinding
+        let harness = await Harness.make(canPublishData: true, localDatabase: database, ownerIdentity: { ("owner", binding.deviceID) })
+        await harness.bootstrap.setCentralBinding(binding)
+        try await harness.coordinator.start(AssistantStartIntent(userInitiated: true))
+
+        let sentIDs = LockedStrings()
+        await harness.realtime.observeMovePublishes(autoAck: false) { data in
+            guard let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  body["operation"] as? String == "ride_state",
+                  let id = body["lifecycle_id"] as? String else { return }
+            sentIDs.append(id)
+        }
+        await harness.realtime.emit(.centralText(try central(["operation": "ride_control", "action": "start", "requested_by": "voice"])))
+        try await eventually("event A persisted") { (try? database.pendingMoveEvents(identity: "owner").count) == 1 }
+        let eventA = try XCTUnwrap(try database.pendingMoveEvents(identity: "owner").first)
+        await harness.realtime.emit(.centralText(try central(["operation": "ride_control", "action": "stop", "requested_by": "voice"])))
+        try await eventually("both same-operation events queued") { (try? database.pendingMoveEvents(identity: "owner").count) == 2 }
+        let eventB = try XCTUnwrap(try database.pendingMoveEvents(identity: "owner").last)
+        XCTAssertEqual(eventA.operation, "ride_state")
+        XCTAssertEqual(eventB.operation, "ride_state")
+
+        // Wait for Event A to be transmitted twice (initial send + 2s retry).
+        try await eventually("event A transmitted twice", seconds: 5) {
+            sentIDs.values.filter { $0 == eventA.id }.count >= 2
+        }
+
+        // First terminal rejection quarantines Event A and advances to Event B.
+        let rejection: [String: Any] = [
+            "operation": "rejected", "request_operation": "ride_state",
+            "control_id": NSNull(), "event_id": NSNull(), "processed_event_id": NSNull(),
+            "error_code": "FORMAL_RIDE_STATE_INPUT_INVALID"
+        ]
+        await harness.realtime.emit(.centralText(try central(rejection)))
+        try await eventually("event B transmitted after A quarantined") {
+            let pending = (try? database.pendingMoveEvents(identity: "owner")) ?? []
+            return pending.map(\.id) == [eventB.id] && sentIDs.values.contains(eventB.id)
+        }
+
+        // Delayed duplicate rejection for A's second transmission arrives after B is already in-flight: B MUST survive.
+        await harness.realtime.emit(.centralText(try central(rejection)))
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(try database.pendingMoveEvents(identity: "owner").map(\.id), [eventB.id])
+
+        // Event B is still acknowledged cleanly via move_ack.
+        await harness.realtime.emit(.centralText(try central(["operation": "move_ack", "lifecycle_id": eventB.id])))
+        try await eventually("event B acked cleanly") {
+            (try? database.pendingMoveEvents(identity: "owner").isEmpty) == true
+        }
+        _ = await harness.coordinator.stop()
+    }
+
+    // P0-4 (coordinator integration): Fresh launch pre-ready Watch workout & careSafe survive initial ready epoch seeding.
+    func testInitialReadySeedingPreservesPreReadyWatchRideAndCareSafe() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("pre-ready-seed-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let database = try AssistantLocalOperationDatabase(url: root.appendingPathComponent("pending.sqlite"))
+        let binding = Self.centralBinding
+        let harness = await Harness.make(canPublishData: true, localDatabase: database, ownerIdentity: { ("owner", binding.deviceID) })
+        await harness.bootstrap.setCentralBinding(binding)
+        await harness.realtime.observeMovePublishes(autoAck: false) { _ in }
+
+        // Admit a Watch ride and careSafe before first authenticated ready.
+        try await harness.coordinator.start(AssistantStartIntent(userInitiated: true))
+        await harness.coordinator.handleCyclingMetric(WatchCyclingMetricEnvelope(
+            sequence: 1, observedAt: Date(), workoutID: "pre-ready-workout",
+            heartRateBPM: 138, activeEnergyKcal: 5, distanceM: 0, elapsedS: 1,
+            cadenceSPM: nil, cyclingSpeedMPS: nil, workoutState: .started, workoutOrigin: .watch
+        ))
+        _ = try await harness.coordinator.careSafe(identity: "owner")
+        let before = await harness.coordinator.presentationSnapshot()
+        XCTAssertTrue(before.moveActive)
+        XCTAssertTrue(before.careSafePending)
+
+        let epoch1 = String(repeating: "c", count: 32)
+        await harness.realtime.emit(.centralText(try central(["operation": "ready", "history_epoch": epoch1])))
+        try await eventually("ready processed") {
+            await self.operations(harness).contains("turns_sync")
+        }
+        let after = await harness.coordinator.presentationSnapshot()
+        XCTAssertTrue(after.moveActive, "Initial epoch seeding must preserve newly admitted Watch ride")
+        XCTAssertTrue(after.careSafePending, "Initial epoch seeding must preserve newly admitted careSafe")
+        XCTAssertFalse(try database.pendingMoveEvents(identity: "owner").isEmpty)
+        XCTAssertNotNil(try database.pendingCareSafe(identity: "owner"))
+        for pending in try database.pendingMoveEvents(identity: "owner") {
+            await harness.realtime.emit(.centralText(try central(["operation": "move_ack", "lifecycle_id": pending.id])))
+        }
+        try await eventually("pre-ready move outbox drained before teardown") {
+            (try? database.pendingMoveEvents(identity: "owner").isEmpty) == true
+        }
+        _ = await harness.coordinator.stop()
+    }
+
+    #if !SWIFT_PACKAGE
+    // P1-1 & P1-2: Payment voiceprint interrupt resets .measuring; gesture-state reset only cancels still-owned presses.
+    @MainActor
+    func testPaymentVoiceprintInterruptResetsMeasuringAndGestureCancellationNeverCommits() {
+        XCTAssertEqual(YimiPaymentVoiceprintEnrollment.phaseAfterInterrupt(.opening), .ready)
+        XCTAssertEqual(YimiPaymentVoiceprintEnrollment.phaseAfterInterrupt(.recording), .ready)
+        XCTAssertEqual(YimiPaymentVoiceprintEnrollment.phaseAfterInterrupt(.measuring), .ready)
+        XCTAssertEqual(YimiPaymentVoiceprintEnrollment.phaseAfterInterrupt(.ready), .ready)
+        XCTAssertEqual(YimiPaymentVoiceprintEnrollment.phaseAfterInterrupt(.committing), .committing)
+        XCTAssertEqual(YimiPaymentVoiceprintEnrollment.phaseAfterInterrupt(.enrolled), .enrolled)
+
+        XCTAssertTrue(YimiPaymentVoiceprintEnrollment.shouldCancelGestureReset(was: true, now: false, phase: .opening))
+        XCTAssertTrue(YimiPaymentVoiceprintEnrollment.shouldCancelGestureReset(was: true, now: false, phase: .recording))
+        XCTAssertFalse(YimiPaymentVoiceprintEnrollment.shouldCancelGestureReset(was: true, now: false, phase: .measuring),
+            "Normal onEnded already moved to .measuring; @GestureState reset must not cancel measurement")
+        XCTAssertFalse(YimiPaymentVoiceprintEnrollment.shouldCancelGestureReset(was: true, now: false, phase: .ready))
+
+        // HoldToTalk: onEnded decides commit vs drag-cancel; @GestureState reset only cancels an unended press.
+        XCTAssertFalse(HoldToTalk.shouldCancelOnEnd(translationHeight: -10))
+        XCTAssertTrue(HoldToTalk.shouldCancelOnEnd(translationHeight: -91))
+        var began = 0
+        var cancelled = 0
+        HoldToTalk.handlePressChange(was: false, now: true, hasActivePress: false, begin: { began += 1 }, cancel: { cancelled += 1 })
+        XCTAssertEqual(began, 1)
+        XCTAssertEqual(cancelled, 0)
+        // Normal onEnded cleared ui.voicePress -> hasActivePress == false -> reset is a no-op.
+        HoldToTalk.handlePressChange(was: true, now: false, hasActivePress: false, begin: { began += 1 }, cancel: { cancelled += 1 })
+        XCTAssertEqual(cancelled, 0)
+        // System interruption left ui.voicePress non-nil -> hasActivePress == true -> reset strictly cancels.
+        HoldToTalk.handlePressChange(was: true, now: false, hasActivePress: true, begin: { began += 1 }, cancel: { cancelled += 1 })
+        XCTAssertEqual(cancelled, 1)
+    }
+    #endif
+
+    // P1-3: Genuine epoch reset clears careSafeStatus and publishes reset snapshot immediately before awaiting sync requests.
+    func testGenuineHistoryEpochResetClearsCareSafeStatusAndPublishesBeforeSyncAwaits() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ready-reset-pub-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let database = try AssistantLocalOperationDatabase(url: root.appendingPathComponent("pending.sqlite"))
+        let epoch1 = String(repeating: "a", count: 32)
+        let epoch2 = String(repeating: "b", count: 32)
+        XCTAssertFalse(try database.discardProductHistory(epoch: epoch1))
+        let binding = Self.centralBinding
+        let harness = await Harness.make(canPublishData: true, localDatabase: database, ownerIdentity: { ("owner", binding.deviceID) })
+        await harness.bootstrap.setCentralBinding(binding)
+        try await harness.coordinator.start(AssistantStartIntent(userInitiated: true))
+
+        await harness.realtime.emit(.centralText(try central(["operation": "ride_control", "action": "start", "requested_by": "voice"])))
+        let navID = UUID().uuidString.lowercased()
+        let route: [String: Any] = ["operation": "nav_route", "coordinate_system": "wgs84", "nav_id": navID, "revision": 1, "mode": "walking",
+            "destination": ["name": "终点", "lat": 0, "lng": 0.01], "total_m": 1000, "total_s": 200,
+            "steps": [["index": 0, "maneuver": "arrive", "instruction": "到达", "distance_m": 1000, "duration_s": 200,
+                "maneuver_location": ["lat": 0, "lng": 0.01], "polyline": [["lat": 0, "lng": 0], ["lat": 0, "lng": 0.01]]]]]
+        await harness.realtime.emit(.centralText(try central(route)))
+        _ = try await harness.coordinator.careSafe(identity: "owner")
+        try await eventually("ride, nav, and careSafe active") {
+            let snap = await harness.coordinator.presentationSnapshot()
+            return snap.moveActive && snap.activeNavigation != nil && snap.careSafeStatus != nil
+        }
+
+        // Gate avatar_sync so ready suspends before subsequent sync publishes complete.
+        let syncGate = StopGate()
+        await harness.realtime.setCentralPublishGate(syncGate, operation: "avatar_sync")
+        let resetObserved = expectation(description: "reset snapshot published before avatar_sync finishes")
+        resetObserved.assertForOverFulfill = false
+        await harness.coordinator.setObserver { snapshot in
+            if !snapshot.moveActive && snapshot.activeNavigation == nil && !snapshot.careSafePending && snapshot.careSafeStatus == nil {
+                resetObserved.fulfill()
+            }
+        }
+        await harness.realtime.emit(.centralText(try central(["operation": "ready", "history_epoch": epoch2])))
+        await syncGate.waitUntilEntered()
+        await fulfillment(of: [resetObserved], timeout: 2)
+        await syncGate.release()
+        _ = await harness.coordinator.stop()
+    }
+
+    #if !SWIFT_PACKAGE
+    // P1-5: Qwen retry banner binds to current owner + persisted unexpired nonce and clears on expiry, history reset, or identity switch.
+    @MainActor
+    func testQwenRetryBannerClearsOnExpiryHistoryResetAndIdentityChange() async throws {
+        defer { RealtimePairingSessionIdentity.shared.invalidate() }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("qwen-retry-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let database = try AssistantLocalOperationDatabase(url: root.appendingPathComponent("qwen.sqlite"))
+        let epoch1 = String(repeating: "1", count: 32)
+        let epoch2 = String(repeating: "2", count: 32)
+        XCTAssertFalse(try database.discardProductHistory(epoch: epoch1))
+
+        let pairingA = RealtimeDevicePairing(
+            schema: RealtimeDevicePairing.schema,
+            origin: RealtimeAPIOriginMigration.canonicalOrigin,
+            deviceID: "phone-a", userID: UUID().uuidString.lowercased(), token: "tok-a",
+            governance: RealtimeWireGovernance(purposeScopes: [], consentRecordRefs: [], policyDecisionRefs: [], purposeTokenRefs: [], capabilityGrantRefs: []),
+            media: ["data"], pairedAt: "2026-10-25T00:00:00Z"
+        )
+        let pairingB = RealtimeDevicePairing(
+            schema: RealtimeDevicePairing.schema,
+            origin: RealtimeAPIOriginMigration.canonicalOrigin,
+            deviceID: "phone-b", userID: UUID().uuidString.lowercased(), token: "tok-b",
+            governance: RealtimeWireGovernance(purposeScopes: [], consentRecordRefs: [], policyDecisionRefs: [], purposeTokenRefs: [], capabilityGrantRefs: []),
+            media: ["data"], pairedAt: "2026-10-25T00:00:01Z"
+        )
+        let ownerA = CentralOwnerDataIdentity.pairing(pairingA)
+        RealtimePairingSessionIdentity.shared.authenticate(pairingA)
+
+        var openedURLs: [URL] = []
+        let harness = Harness.make(canPublishData: true, localDatabase: database, ownerIdentity: { (ownerA, pairingA.deviceID) })
+        let vm = AssistantViewModel(
+            coordinator: harness.coordinator,
+            locationService: LocationService(),
+            qwenDatabase: database,
+            openURL: { url, completion in
+                openedURLs.append(url)
+                completion(false)
+            }
+        )
+
+        let fixture = try CentralTextTestFixture()
+        func presentation(sourceID: String) throws -> CentralTextPresentation {
+            var chunk = try XCTUnwrap((fixture.values["text_chunks"] as? [[String: Any]])?.last)
+            chunk["processed_event_id"] = sourceID
+            let packet = try AssistantCentralTextWire.decode(JSONSerialization.data(withJSONObject: chunk, options: .sortedKeys))
+            return CentralTextPresentation(binding: fixture.binding, packet: packet, text: "【交给千问】帮我买杯咖啡", isFinal: true)
+        }
+
+        let t0 = Date(timeIntervalSince1970: 1_760_000_000)
+        // 1. Failed automatic open retains retry; expiry (>30 min) disables and clears it without relaunching.
+        vm.handOffToQwenIfNeeded(try presentation(sourceID: "src-1"), identity: ownerA, now: t0)
+        XCTAssertEqual(openedURLs.count, 1)
+        XCTAssertTrue(vm.canRetryQwen(at: t0))
+        XCTAssertNotNil(vm.qwenPendingURL)
+
+        let expired = t0.addingTimeInterval(QwenHandoff.validity + 1)
+        XCTAssertFalse(vm.canRetryQwen(at: expired))
+        vm.openQwen(at: expired)
+        XCTAssertEqual(openedURLs.count, 1, "Expired Qwen handoff must not relaunch")
+        XCTAssertNil(vm.qwenPendingURL)
+
+        // 2. History reset deletes persisted nonce, disabling and clearing retry.
+        vm.handOffToQwenIfNeeded(try presentation(sourceID: "src-2"), identity: ownerA, now: t0)
+        XCTAssertEqual(openedURLs.count, 2)
+        XCTAssertTrue(vm.canRetryQwen(at: t0))
+        XCTAssertTrue(try database.discardProductHistory(epoch: epoch2))
+        XCTAssertFalse(vm.canRetryQwen(at: t0))
+        vm.openQwen(at: t0)
+        XCTAssertEqual(openedURLs.count, 2, "History-reset Qwen handoff must not relaunch")
+        XCTAssertNil(vm.qwenPendingURL)
+
+        // 3. Identity switch invalidates previous owner's retry.
+        vm.handOffToQwenIfNeeded(try presentation(sourceID: "src-3"), identity: ownerA, now: t0)
+        XCTAssertEqual(openedURLs.count, 3)
+        XCTAssertTrue(vm.canRetryQwen(at: t0))
+        RealtimePairingSessionIdentity.shared.authenticate(pairingB)
+        XCTAssertFalse(vm.canRetryQwen(at: t0))
+        vm.openQwen(at: t0)
+        XCTAssertEqual(openedURLs.count, 3, "Switched-owner Qwen handoff must not relaunch")
+        XCTAssertNil(vm.qwenPendingURL)
+    }
+    #endif
+}
+
+private final class LockedStrings: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [String] = []
+    func append(_ value: String) { lock.withLock { storage.append(value) } }
+    var values: [String] { lock.withLock { storage } }
 }

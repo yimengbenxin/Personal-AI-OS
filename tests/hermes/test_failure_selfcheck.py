@@ -6,8 +6,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent.turn_context import _stage_turn_user_message
-
 
 @pytest.fixture(autouse=True)
 def isolated_native_home(tmp_path):
@@ -19,34 +17,12 @@ def isolated_native_home(tmp_path):
         reset_hermes_home_override(token)
 
 
-def test_system_ingress_has_real_role():
-    row, _ = _stage_turn_user_message(SimpleNamespace(), 'native evidence', None, None, None, None, None,
-                                     message_role='system')
-    assert row['role'] == 'system'
-
-
 @pytest.mark.parametrize('prior', [{}, {'turn_exit_reason': ''}])
 def test_native_failure_reason_retains_the_actual_error(prior):
     from gateway.platforms.api_server_runs import _native_run_body
     body = _native_run_body({'run_id': 'failed', 'status': 'failed', 'error': 'model step 1 provider disconnected', **prior},
                             'hermes.run.v2')
     assert body['turn_exit_reason'] == 'model step 1 provider disconnected'
-
-
-def test_system_input_keeps_role_through_compaction_and_interrupted_admission():
-    from agent.turn_context import reanchor_current_turn_user_idx
-    from agent.conversation_loop import _restore_user_after_reference_handoff
-    from agent.turn_facade_lease import carry_unadmitted_user_message
-    messages = [{'role': 'user', 'content': 'owner speech'}, {'role': 'system', 'content': 'failure evidence'}]
-    assert reanchor_current_turn_user_idx(messages, 'failure evidence', message_role='system') == 1
-    assert reanchor_current_turn_user_idx(messages, 'rewritten system evidence', message_role='system') == -1
-    assert _restore_user_after_reference_handoff(messages, 'failure evidence', message_role='system') is False
-    assert _restore_user_after_reference_handoff(messages, 'restored failure', message_role='system') is True
-    assert messages[-1]['role'] == 'system'
-    early = {'interrupted': True, 'messages': []}
-    carry_unadmitted_user_message(early, 'failure evidence', None, timestamp=None, display_kind=None,
-        display_metadata=None, platform_id=None, message_role='system')
-    assert early['messages'][0]['role'] == 'system'
 
 
 def test_native_completion_deduplicates_across_replay_and_busy_sessions(tmp_path):
@@ -88,3 +64,56 @@ def test_child_interrupt_attribution_uses_native_authority(reason, is_user):
     entry = _build_result_entry(SimpleNamespace(_tool_interrupt_reason=reason),
         {'interrupted': True, 'final_response': 'Operation interrupted.'}, 0, 1.0, _SchemaOutcome(None, None, [], 0))
     assert entry['cancelled_by_user'] is is_user and entry['interrupt_reason'] == reason
+
+
+def test_api_server_delegation_defers_while_turn_lease_held_and_delivers_immediately_after(tmp_path):
+    import asyncio
+    import time
+    from gateway.config import GatewayConfig, Platform
+    from gateway.run import GatewayRunner
+    from hermes_state import SessionDB
+    from tools import async_delegation as ad
+
+    db = SessionDB(tmp_path / 'state.db')
+    db.create_session('owner', source='api_server')
+    delegation_id = 'deleg_busy1234'
+    now = time.time()
+    ad._persist_dispatch({
+        'delegation_id': delegation_id, 'session_key': '', 'origin_ui_session_id': '',
+        'parent_session_id': 'owner', 'origin_session_id': 'owner', 'dispatched_at': now,
+    })
+    evt = {
+        'type': 'async_delegation', 'delegation_id': delegation_id, 'origin_session_id': 'owner',
+        'parent_session_id': 'owner', 'platform': 'api_server', 'chat_id': 'owner',
+        'status': 'completed', 'completed_at': now, 'results': [{'status': 'completed'}],
+    }
+    ad._persist_completion(evt, {'results': [{'status': 'completed'}]})
+    runner = GatewayRunner(GatewayConfig())
+    runner.adapters[Platform.API_SERVER] = SimpleNamespace(
+        supports_async_delivery=False, _ensure_session_db=lambda: db)
+    text = f'[ASYNC DELEGATION COMPLETE — {delegation_id}]\nResult: 7000m'
+
+    async def exercise():
+        assert db.acquire_session_turn_lease('owner', 'active-turn', wait_seconds=0)
+        try:
+            for _ in range(12):
+                delivered = await runner._deliver_completion_notification(text, evt)
+                assert delivered is False
+                runner._back_off_refused_completions([evt])
+                assert evt.get('_watch_next_retry_at') == 0.0
+                assert '_watch_retry_step' not in evt
+                row = ad.get_durable_delegation(delegation_id)
+                assert row is not None and row['delivery_attempts'] == 0 and row['delivery_state'] == 'pending'
+        finally:
+            db.release_session_turn_lease('owner', 'active-turn')
+        assert await runner._deliver_completion_notification(text, evt) is True
+        assert '_watch_busy_defer' not in evt
+        row = ad.get_durable_delegation(delegation_id)
+        assert row is not None and row['delivery_state'] == 'delivered'
+        msgs = db.get_messages('owner')
+        assert len(msgs) == 1 and '7000m' in msgs[0]['content']
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        db.close()

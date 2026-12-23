@@ -56,12 +56,16 @@ internal fun captureFailureReason(error: Throwable): String = when (error) {
     else -> "摄像头暂不可用"
 }
 
+internal fun shouldListenGyro(worn: Boolean?, memoryAllowed: Boolean, policy: CapturePolicy?): Boolean =
+    worn == true && memoryAllowed && policy?.triggers?.any { it == "head_dwell" || it == "scene_change" } == true
+
 /** One camera owner: short JPEG sessions for memory, or a published call track with optional memory sampling. */
 class FirstPersonCapture(context: Context, parent: CoroutineScope,
     private val onFrame: suspend (ByteArray, Int, Int, String) -> Unit,
     private val onWear: (Boolean) -> Unit, private val onFailure: (Throwable) -> Unit,
     private val senses: DeviceSenses = DeviceSenses(context)
 ) : SensorEventListener {
+    private val appContext = context.applicationContext ?: context
     private val scope = CoroutineScope(parent.coroutineContext + SupervisorJob(parent.coroutineContext[Job]) + Dispatchers.Main.immediate)
     private val cameras = context.getSystemService(CameraManager::class.java)
     private val sensors = context.getSystemService(SensorManager::class.java)
@@ -104,6 +108,24 @@ class FirstPersonCapture(context: Context, parent: CoroutineScope,
     private var intervalMs = 0L
     private var nextInterval = 0L
     private val rtcQueued = java.util.concurrent.atomic.AtomicBoolean()
+    private var gyroRegistered = false
+    private val evidenceLock = Any()
+    private val cameraSessionStartedNs = SystemClock.elapsedRealtimeNanos()
+    private var cameraSequence = 0L
+    private var cameraExposures = 0L
+    private var cameraStopGeneration = 0L
+    private var cameraStopSequence = 0L
+    private var cameraStopExposures = 0L
+    private var cameraStoppedAtNs = 0L
+    private var cameraStopRecorded = true
+    private var evidenceClosing = false
+    private var evidenceReleased = true
+    private var evidenceAmbient = false
+    private var evidenceAllowed = false
+    private var evidencePolicyCurrent = false
+    private var evidenceEnabled = false
+    private var evidenceIntervalMs = 0L
+    private var evidenceIntervalEnabled = false
     private fun externallyBusy() = cameraId?.let { cameraAvailable[it] == false } == true && video == null && operation == null && closing == 0
     private val availability = object : CameraManager.AvailabilityCallback() {
         override fun onCameraUnavailable(id: String) {
@@ -125,10 +147,6 @@ class FirstPersonCapture(context: Context, parent: CoroutineScope,
                     val worn = withTimeout(3000) { io { senses.wearState() == "WEARING" } }
                     if (mutable.value.worn != worn) {
                         mutable.value = mutable.value.copy(worn = worn); motion.reset()
-                        sensors.unregisterListener(this@FirstPersonCapture)
-                        if (worn) sensors.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let {
-                            sensors.registerListener(this@FirstPersonCapture, it, SensorManager.SENSOR_DELAY_GAME, handler)
-                        }
                         onWear(worn); reconcile(clearError = true)
                     }
                 } catch (cancelled: CancellationException) { if (cancelled !is TimeoutCancellationException) throw cancelled; wearFailure(cancelled) }
@@ -156,7 +174,7 @@ class FirstPersonCapture(context: Context, parent: CoroutineScope,
     }
     private fun wearFailure(error: Throwable) {
         val known = mutable.value.worn != null
-        mutable.value = mutable.value.copy(worn = null); sensors.unregisterListener(this); stop()
+        mutable.value = mutable.value.copy(worn = null); sensors.unregisterListener(this); motion.reset(); gyroRegistered = false; stop()
         mutable.value = mutable.value.copy(status = "unavailable", error = "佩戴状态读取失败")
         if (known) onWear(false)
         onFailure(error)
@@ -205,6 +223,69 @@ class FirstPersonCapture(context: Context, parent: CoroutineScope,
             }
         }
     }
+    private fun syncGyro() {
+        val wanted = shouldListenGyro(mutable.value.worn, memoryAllowed(), policy)
+        if (wanted == gyroRegistered) return
+        if (wanted) {
+            sensors.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let {
+                motion.reset()
+                sensors.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME, handler)
+                gyroRegistered = true
+            }
+        } else {
+            sensors.unregisterListener(this)
+            motion.reset()
+            gyroRegistered = false
+        }
+    }
+    private fun syncCaptureEvidence() {
+        val releasedNow = video == null && device == null && session == null && reader == null && operation == null && closing == 0
+        val allowedNow = memoryAllowed()
+        val activeNow = ambient || allowedNow || callAllowed() || !releasedNow
+        synchronized(evidenceLock) {
+            if (activeNow) cameraStopRecorded = false
+            else if (!cameraStopRecorded && releasedNow) {
+                cameraStopRecorded = true
+                cameraStopGeneration++
+                cameraStopSequence = cameraSequence
+                cameraStopExposures = cameraExposures
+                cameraStoppedAtNs = SystemClock.elapsedRealtimeNanos()
+            }
+            evidenceClosing = closing > 0
+            evidenceReleased = releasedNow
+            evidenceAmbient = ambient
+            evidenceAllowed = allowedNow
+            evidencePolicyCurrent = policyCurrent
+            evidenceEnabled = policy?.enabled == true
+            evidenceIntervalMs = policy?.intervalMs ?: 0L
+            evidenceIntervalEnabled = policy?.triggers?.contains("interval") == true
+        }
+    }
+    fun captureEvidence(): JSONObject {
+        val stateSnapshot = mutable.value
+        val permitted = appContext.checkSelfPermission(android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        return synchronized(evidenceLock) {
+            JSONObject()
+                .put("camera_session_started_ns", cameraSessionStartedNs)
+                .put("camera_sequence", cameraSequence)
+                .put("camera_exposures", cameraExposures)
+                .put("camera_stop_generation", cameraStopGeneration)
+                .put("camera_stop_sequence", cameraStopSequence)
+                .put("camera_stop_exposures", cameraStopExposures)
+                .put("camera_stopped_at_ns", cameraStoppedAtNs)
+                .put("camera_interval_ms", evidenceIntervalMs)
+                .put("camera_paused", stateSnapshot.paused)
+                .put("camera_closing", evidenceClosing)
+                .put("camera_released", evidenceReleased)
+                .put("camera_ambient", evidenceAmbient)
+                .put("camera_allowed", evidenceAllowed)
+                .put("camera_permission", permitted)
+                .put("camera_policy_current", evidencePolicyCurrent)
+                .put("camera_enabled", evidenceEnabled)
+                .put("camera_private_paused", stateSnapshot.privatePaused)
+                .put("camera_interval_enabled", evidenceIntervalEnabled)
+        }
+    }
     private fun reconcile(clearError: Boolean = false) {
         if (!memoryAllowed()) { pending = null; photoDeadline?.cancel() }
         if ((!callAllowed() && video != null) || (!memoryAllowed() && !callAllowed() && operation != null)) stop()
@@ -212,9 +293,11 @@ class FirstPersonCapture(context: Context, parent: CoroutineScope,
             privacyPending = privacyPending, policyCurrent = policyCurrent,
             privatePaused = privacyPending || !policyCurrent || policy?.privatePaused != false, closing = closing > 0,
             status = when { current.error != null -> "error"; externallyBusy() -> "unavailable"; !callAllowed() && !memoryAllowed() -> "paused"; cameraId == null -> "unavailable"; operation?.isActive == true -> "capturing"; video != null -> "call"; closing > 0 -> "closing"; else -> "ready" }) }
+        syncGyro()
         if (cameraId == null && (callAllowed() || memoryAllowed()) && operation == null && closing == 0 && retryAt <= SystemClock.elapsedRealtime()) discoverCamera()
         if (callAllowed() && video == null && operation == null && closing == 0 && cameraId != null && !externallyBusy() && retryAt <= SystemClock.elapsedRealtime()) startCall()
         scheduleInterval()
+        syncCaptureEvidence()
     }
     private fun stop() {
         epoch++; operation?.cancel(); operation = null; pending = null; photoDeadline?.cancel(); interval?.cancel(); interval = null
@@ -226,6 +309,7 @@ class FirstPersonCapture(context: Context, parent: CoroutineScope,
         else if (oldSetup != null) teardown(after = oldSetup) {}
         mutable.value = mutable.value.copy(capturing = false, paused = !memoryAllowed(),
             callCameraPublished = mutable.value.callCameraPublished && closing > 0, closing = closing > 0)
+        syncCaptureEvidence()
     }
     private fun failed(error: Throwable) {
         stop(); failures = (failures + 1).coerceAtMost(5)
@@ -333,6 +417,7 @@ class FirstPersonCapture(context: Context, parent: CoroutineScope,
                 }
                 // Completing may resume teardown inline; release the Image first.
                 if (result != null) {
+                    synchronized(evidenceLock) { cameraSequence++ }
                     if (generation == epoch && image.isActive) image.complete(result) else result.first.fill(0)
                 }
             } catch (error: Exception) { image.completeExceptionally(error) }
@@ -354,12 +439,15 @@ class FirstPersonCapture(context: Context, parent: CoroutineScope,
             override fun onConfigureFailed(value: CameraCaptureSession) { teardown { value.close() }; configured.completeExceptionally(IllegalStateException("Camera session failed")) }
         }, handler) }
         val ready = configured.await()
-        io { ready.capture(camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-            addTarget(source.surface); set(CaptureRequest.JPEG_QUALITY, 85.toByte())
-            set(CaptureRequest.JPEG_ORIENTATION, checkNotNull(traits.get(CameraCharacteristics.SENSOR_ORIENTATION)))
-        }.build(), object : CameraCaptureSession.CaptureCallback() {
-            override fun onCaptureFailed(s: CameraCaptureSession, r: CaptureRequest, failure: CaptureFailure) { image.completeExceptionally(IllegalStateException("Camera capture failed ${failure.reason}")) }
-        }, handler) }
+        io {
+            ready.capture(camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                addTarget(source.surface); set(CaptureRequest.JPEG_QUALITY, 85.toByte())
+                set(CaptureRequest.JPEG_ORIENTATION, checkNotNull(traits.get(CameraCharacteristics.SENSOR_ORIENTATION)))
+            }.build(), object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureFailed(s: CameraCaptureSession, r: CaptureRequest, failure: CaptureFailure) { image.completeExceptionally(IllegalStateException("Camera capture failed ${failure.reason}")) }
+            }, handler)
+            synchronized(evidenceLock) { cameraExposures++ }
+        }
         return image.await()
     }
     private fun closeStill(): List<Job> {
@@ -412,6 +500,7 @@ class FirstPersonCapture(context: Context, parent: CoroutineScope,
     private fun teardown(after: Deferred<Unit>? = null, action: () -> Unit): Job {
         closing++
         mutable.value = mutable.value.copy(closing = true)
+        syncCaptureEvidence()
         return scope.launch(NonCancellable + Dispatchers.Main) {
             try {
                 after?.await()
@@ -426,6 +515,7 @@ class FirstPersonCapture(context: Context, parent: CoroutineScope,
                 closing--
                 mutable.value = mutable.value.copy(closing = closing > 0)
                 if (closing == 0 && video == null) mutable.value = mutable.value.copy(callCameraPublished = false)
+                syncCaptureEvidence()
                 if (scope.isActive) reconcile()
             }
         }
@@ -441,8 +531,8 @@ class FirstPersonCapture(context: Context, parent: CoroutineScope,
         })
     }
     override fun onSensorChanged(event: SensorEvent) {
-        if (mutable.value.worn == true) motion.sample(event.timestamp, event.values[0], event.values[1], event.values[2])?.let(::trigger)
+        if (mutable.value.worn == true && memoryAllowed()) motion.sample(event.timestamp, event.values[0], event.values[1], event.values[2])?.let(::trigger)
     }
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
-    fun close() { available = false; stop(); retry?.cancel(); sensors.unregisterListener(this); dispatch { cameras.unregisterAvailabilityCallback(availability) }; scope.cancel() }
+    fun close() { available = false; stop(); retry?.cancel(); sensors.unregisterListener(this); motion.reset(); gyroRegistered = false; dispatch { cameras.unregisterAvailabilityCallback(availability) }; scope.cancel() }
 }

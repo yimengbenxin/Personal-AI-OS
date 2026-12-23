@@ -1,6 +1,5 @@
 # Standalone remote builder beside staging, with its own secrets and project.
-# Before exposing this port, allow only the runtime host's egress IPv4 in the cloud firewall.
-# To expose it deliberately, set PAIOS_BUILDER_BIND to the host's selected interface address.
+# Plaintext HTTP stays bound strictly to host loopback; forward it into the runtime front namespace over an SSH tunnel.
 name: ${PAIOS_BUILDER_PROJECT:-paios-workshop-builder}
 services:
   builder:
@@ -10,7 +9,7 @@ services:
     working_dir: /opt/hermes
     restart: unless-stopped
     init: true
-    ports: ["${PAIOS_BUILDER_BIND:-127.0.0.1}:${PAIOS_BUILDER_PORT:-18664}:18664"]
+    ports: ["127.0.0.1:${PAIOS_BUILDER_PORT:-18664}:18664"]
     environment:
       PAIOS_APP_ROOT: /opt/paios
       HERMES_HOME: /opt/data
@@ -23,8 +22,6 @@ services:
       PAIOS_SECRET_ROOT: /run/secrets
       PAIOS_BUILDER_BIND: 0.0.0.0
       PAIOS_BUILDER_PORT: "18664"
-      PAIOS_BUILDER_TLS_CERT_FILE: /run/secrets/workshop-builder.crt
-      PAIOS_BUILDER_TLS_KEY_FILE: /run/secrets/workshop-builder.tls.key
       PAIOS_BUILDER_MAX_TOOL_CALLS: ${PAIOS_BUILDER_MAX_TOOL_CALLS:-120}
       PAIOS_BUILDER_TOOL_CALL_MILESTONE_INTERVAL: ${PAIOS_BUILDER_TOOL_CALL_MILESTONE_INTERVAL:-20}
       PAIOS_RELEASE_REQUESTS: /srv/release-requests
@@ -39,11 +36,10 @@ services:
     pids_limit: 128
     volumes:
       - workshop-access:/run/workshop-access
+      - workshop-trust:/run/workshop-trust:ro
       - ${PAIOS_MODEL_SETTINGS_PROJECTION_DIR:?}:/etc/paios/model-settings:ro
       - ${PAIOS_SECRET_ROOT:?}/model-settings-service.key:/run/secrets/model-settings-service.key:ro
       - ${PAIOS_SECRET_ROOT:?}/workshop-builder.key:/run/secrets/workshop-builder.key:ro
-      - ${PAIOS_SECRET_ROOT:?}/workshop-builder.crt:/run/secrets/workshop-builder.crt:ro
-      - ${PAIOS_SECRET_ROOT:?}/workshop-builder.tls.key:/run/secrets/workshop-builder.tls.key:ro
       # Product repair queue: the builder writes request.json + candidate.patch; the host release runner (root)
       # builds, tests and stages them and writes result.json. base.json names the accepted repair base.
       - ${PAIOS_RELEASE_REQUESTS:?}:/srv/release-requests
@@ -73,6 +69,7 @@ services:
     tmpfs: [/run, /tmp, /workshop, /srv/workshop-snapshots, /srv/owner, /var/lib/workshop-ssh]
     volumes:
       - workshop-access:/run/workshop-access:ro
+      - workshop-trust:/run/workshop-trust
       - ${PAIOS_BUILDER_PUBLIC_IPV4_FILE:?}:/run/workshop-public-ipv4:ro
       # The build host's product Git store (core.sharedRepository=0644): repair jobs clone it shared and sparse.
       - ${PAIOS_RELEASE_REPO:?}:/srv/source.git:ro
@@ -84,3 +81,4 @@ services:
       retries: 6
 volumes:
   workshop-access:
+  workshop-trust:

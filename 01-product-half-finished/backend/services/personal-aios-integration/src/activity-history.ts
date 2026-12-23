@@ -1,5 +1,7 @@
+import {existsSync} from 'node:fs';
 import {join} from 'node:path';
 import {ActivityJournal,type ActivityJournalEvent,type ActivityJournalInput,type ActivitySource} from './activity-journal.ts';
+import {WorkRecords} from './work-record.ts';
 import {ActivityJournalReplay,type ActivityMutationAction,type ActivitySaved,type ActivityUpdate} from './activity.ts';
 import {ActivityReferences} from './activity-references.ts';
 import {CapabilityGateway} from './capability/gateway.ts';
@@ -41,14 +43,20 @@ export type ActivityFacts=(event:ActivityJournalEvent)=>Promise<readonly Receipt
 export class ActivityHistory {
   readonly views=new Map<string,ActivityView>();
   writes:Promise<void>=Promise.resolve();
-  private readonly pendingWrites:(()=>Promise<void>)[]=[];
   private journal:ActivityJournal|undefined;
   private ready:Promise<void>|undefined;
+  private workReady:Promise<void>|undefined;
+  private readOnlyWork:{work:WorkRecords;close:()=>void}|undefined;
+  private readOnlyWorkOpened=false;
   private readonly storage:StoragePort;
   private readonly facts:()=>ActivityFacts;
   private readonly published:(view:ActivityView,previous:ActivitySaved|undefined)=>void;
   constructor(storage:StoragePort,facts:()=>ActivityFacts,
     published:(view:ActivityView,previous:ActivitySaved|undefined)=>void) {this.storage=storage;this.facts=facts;this.published=published;}
+  private openJournal():ActivityJournal {
+    check(this.storage instanceof PosixStorage&&!this.storage.readOnly,'ACTIVITY_JOURNAL_STORAGE_REQUIRED',503);
+    return this.journal??=new ActivityJournal({directory:join(this.storage.root,'activity-journal'),storage:this.storage});
+  }
   has(principal:string,session:string,processed:string):boolean {return this.views.has(digest([principal,session,processed]));}
   view(principal:string,session:string,processed:string):ActivityView {
     const key=digest([principal,session,processed]);let view=this.views.get(key);
@@ -56,17 +64,30 @@ export class ActivityHistory {
   }
   initialize():Promise<void> {
     return this.ready??=(async()=>{
-      check(this.storage instanceof PosixStorage,'ACTIVITY_JOURNAL_STORAGE_REQUIRED',503);
-        this.journal??=new ActivityJournal({directory:join(this.storage.root,'activity-journal'),storage:this.storage});
-        await this.journal.initialize();
-        let cursor=0;
-        for(;;){const page=this.journal.allEvents(cursor);if(!page.length)break;
-          for(const event of page)this.accept(event);cursor=page.at(-1)!.seq;}
-        for(const view of this.views.values())await this.rebuild(view,false);
+      const journal=this.openJournal();
+      await journal.initialize();
+      let cursor=0;
+      for(;;){const page=journal.allEvents(cursor);if(!page.length)break;
+        for(const event of page)this.accept(event);cursor=page.at(-1)!.seq;}
+      for(const view of this.views.values())await this.rebuild(view,false);
     })().catch(error=>{this.ready=undefined;throw error;});
   }
   async workRecords() {
-    await this.initialize();return this.journal!.work;
+    const journal=this.openJournal();
+    await (this.workReady??=journal.initializeWork().catch(error=>{this.workReady=undefined;throw error;}));
+    return journal.work;
+  }
+  async optionalWorkRecords(create=true):Promise<WorkRecords|undefined> {
+    if(!(this.storage instanceof PosixStorage))return undefined;
+    if(this.storage.readOnly){
+      if(!this.readOnlyWorkOpened){
+        this.readOnlyWork=WorkRecords.openReadOnly(join(this.storage.root,'activity-journal'));
+        this.readOnlyWorkOpened=true;
+      }
+      return this.readOnlyWork?.work;
+    }
+    if(!create&&!existsSync(join(this.storage.root,'activity-journal','activity-journal.sqlite')))return undefined;
+    return this.workRecords();
   }
   private accept(event:ActivityJournalEvent):ActivityView {
     let view:ActivityView|undefined;
@@ -100,9 +121,9 @@ export class ActivityHistory {
     if(publish)this.published(view,previous);
   }
   private enqueue(work:()=>Promise<void>):Promise<void> {
-    this.pendingWrites.push(work);
-    const drain=async()=>{while(this.pendingWrites.length){await this.pendingWrites[0]!();this.pendingWrites.shift();}};
-    const pending=this.writes.then(drain,drain);this.writes=pending;return pending;
+    const next=this.writes.then(work);
+    this.writes=next.catch(()=>{});
+    return next;
   }
   mutate(view:ActivityView,source:ActivitySource,action:ActivityMutationAction,args:unknown[],atMs=Date.now()):Promise<void> {
     const values=structuredClone(args);while(values.length&&values.at(-1)===undefined)values.pop();
@@ -155,7 +176,10 @@ export class ActivityHistory {
     }
     journal.finishLegacyExport(versions);return {cards:Object.keys(versions).length};
   }
-  async close():Promise<void> {try{await this.ready;await this.writes;}finally{this.journal?.close();}}
+  async close():Promise<void> {
+    try{await this.workReady;await this.ready;await this.drain();}
+    finally{try{const journal=this.journal;this.journal=undefined;journal?.close();}finally{this.readOnlyWork?.close();this.readOnlyWork=undefined;this.readOnlyWorkOpened=false;}}
+  }
 }
 
 /** What the live gateway holds for each card (`key`: one card id without `a:`), for a separate process on the live storage.

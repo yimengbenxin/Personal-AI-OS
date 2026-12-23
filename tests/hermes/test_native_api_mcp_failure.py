@@ -59,6 +59,7 @@ async def test_real_failed_mcp_does_not_publish_running(tmp_path, monkeypatch, r
                      if recovers else {'command': '/usr/bin/false', 'args': [], 'timeout': 2, 'lazy': False})
     server_config['tools'] = {'resources': False, 'prompts': False}
     (tmp_path / 'config.yaml').write_text(json.dumps({'memory': {'provider': 'personal_aios/memory'},
+                                                     'model_catalog': {'enabled': False},
                                                      'mcp_servers': {fixture: server_config}}))
     from gateway import config, status, run
     # Restore this process-global owner after the real runner lifecycle completes.

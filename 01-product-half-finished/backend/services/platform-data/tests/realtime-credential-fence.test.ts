@@ -7,6 +7,7 @@ import {
   normalizeCredentialFenceTuple,
   type CredentialFenceTuple,
 } from "../src/realtime-credential-fence.ts";
+import { withTransaction } from "../src/transaction.ts";
 
 const HASH = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const TUPLE: CredentialFenceTuple = Object.freeze({
@@ -98,5 +99,32 @@ test("install rejects an active tuple and withAdmission runs only when clear", a
   assert.deepEqual(order, ["callback"]);
   assert.ok(client.statements.findIndex((sql) => sql.startsWith("SELECT pg_advisory_xact_lock")) >= 0);
   assert.ok(client.statements.findIndex((sql) => sql.includes("FROM public.realtime_external_effects")) >= 0);
+  await fence.close();
+});
+
+test("withAdmission reuses an outer managed transaction client without borrowing a second pool connection", async () => {
+  const client = new FakeClient();
+  let connects = 0;
+  const pool = {
+    connect: async () => {
+      connects += 1;
+      return client;
+    },
+  };
+  const fence = createRealtimeCredentialFence(pool as never);
+  await assert.rejects(
+    () => fence.withAdmission(TUPLE, async () => "never", client as never),
+    /managed transaction client is required/,
+  );
+  assert.equal(connects, 0);
+  const result = await withTransaction(pool as never, (txClient) =>
+    fence.withAdmission(TUPLE, async (admittedClient) => {
+      assert.strictEqual(admittedClient, txClient);
+      return "reused";
+    }, txClient));
+  assert.equal(result, "reused");
+  assert.equal(connects, 1);
+  assert.equal(client.statements.filter((sql) => sql === "BEGIN").length, 1);
+  assert.equal(client.statements.filter((sql) => sql.startsWith("SELECT pg_advisory_xact_lock")).length, 1);
   await fence.close();
 });

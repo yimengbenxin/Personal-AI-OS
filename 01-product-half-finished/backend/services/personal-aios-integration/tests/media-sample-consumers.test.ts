@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {mkdtemp, rm} from 'node:fs/promises';
@@ -25,7 +26,7 @@ const cap: Capability = {
 
 async function fixture(t: test.TestContext) {
   const directory = await mkdtemp(join(tmpdir(), 'paios-sample-consumers-'));
-  t.after(() => rm(directory, {recursive: true, force: true}));
+  scope(t).defer(() => rm(directory, {recursive: true, force: true}));
   const storage = new PosixStorage(directory);
   const archive = new StreamArchive(storage, budget);
   const append = (start_ms: number, seq: number) => {
@@ -84,7 +85,7 @@ test('source sample intervals pass through VAD, fresh C selection and durable D 
       });
     }}
   });
-  t.after(() => service.close());
+  scope(t).defer(() => service.close());
   const result = await service.process('owner', {
     raw_ref: f.archived.event.raw_ref, archive_revision: f.archived.event.archive_revision,
     time_range: range(1000.01, 1199.91), clock_maps: [{
@@ -138,7 +139,7 @@ test('out-of-bounds sample results fail before any worker or D publication', asy
       return [];
     }}
   });
-  t.after(() => service.close());
+  scope(t).defer(() => service.close());
   await assert.rejects(service.process('owner', {
     raw_ref: f.archived.event.raw_ref, archive_revision: f.archived.event.archive_revision,
     time_range: range(1000, 1200), clock_maps: [{

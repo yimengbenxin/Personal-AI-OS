@@ -69,6 +69,43 @@ class CloudRenderTests(unittest.TestCase):
         self.assertNotIn("${PAIOS_SECRETS_DIR:?}:/run/secrets:ro", services["hermes"]["volumes"])
         self.assertIn("${PAIOS_SECRETS_DIR:?}/hermes-api.key:/run/secrets/hermes-api.key:ro", services["hermes"]["volumes"])
 
+    def test_single_host_includes_watchdogs_without_local_builder(self):
+        services = self.single_host_overlay()["services"]
+        for name in ("task-watchdog", "release-watchdog"):
+            self.assertEqual(services[name]["profiles"], ["single-host"], name)
+        for name in ("compose.yaml", "compose.single-host.yaml", "staging/compose.isolated.yaml",
+                     "release-contract.json", "release_checks.py"):
+            self.assertNotRegex((ROOT / "deploy/cloud" / name).read_text(),
+                                r"workshop-builder|builder-sandbox|builder-credentials|PAIOS_BUILDER_(URL|TOKEN_FILE)", name)
+
+    def test_migrate_compose_cloud_accepts_repeatable_profiles_and_stage_default(self):
+        import importlib.util
+        from types import SimpleNamespace
+        spec = importlib.util.spec_from_file_location("migrate_cli", ROOT / "deploy/cloud/migrate.py")
+        migrate = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(migrate)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            compose = root / "compose.yaml"
+            env_beijing = root / "beijing.env"
+            env_single = root / "single.env"
+            env_beijing.write_text("PAIOS_PROJECT=bj\n")
+            env_single.write_text("PAIOS_DEPLOYMENT=single-host\n")
+            self.assertEqual(
+                migrate.compose_cloud(SimpleNamespace(compose=str(compose), env_file=str(env_beijing))),
+                ["docker", "compose", "--env-file", str(env_beijing), "-f", str(compose), "--profile", "production"])
+            self.assertEqual(
+                migrate.compose_cloud(SimpleNamespace(compose=str(compose), env_file=str(env_beijing), profile=[]), "staging"),
+                ["docker", "compose", "--env-file", str(env_beijing), "-f", str(compose), "--profile", "staging"])
+            self.assertEqual(
+                migrate.compose_cloud(SimpleNamespace(compose=str(compose), env_file=str(env_single),
+                                                      profile=["single-host", "owner-mac"])),
+                ["docker", "compose", "--env-file", str(env_single), "-f", str(compose),
+                 "-f", str(root / "compose.single-host.yaml"), "--profile", "single-host", "--profile", "owner-mac"])
+            self.assertEqual(
+                migrate.compose_cloud(SimpleNamespace(compose=str(compose), env_file=str(env_beijing), profile="staging")),
+                ["docker", "compose", "--env-file", str(env_beijing), "-f", str(compose), "--profile", "staging"])
+
     def test_single_host_preserves_bounded_workshop_and_output_volumes(self):
         base = yaml.safe_load((ROOT / "deploy/cloud/compose.yaml").read_text())
         overlay = self.single_host_overlay()
@@ -78,40 +115,231 @@ class CloudRenderTests(unittest.TestCase):
 
     def test_first_run_prepares_bounded_workshop_before_starting_services(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            base = Path(temporary).resolve()
+            release_root = base / "release"
+            root = release_root / "releases/deadbeef"
             cloud = root / "deploy/cloud"
             cloud.mkdir(parents=True)
             shutil.copyfile(ROOT / "deploy/cloud/build.sh", cloud / "build.sh")
-            env = cloud / "fixture.env"
-            env.write_text("PAIOS_SECRETS_DIR=secrets\nPAIOS_TLS_DIR=tls\nPAIOS_PUBLIC_HOST=fixture.invalid\n"
-                           "PAIOS_PUBLIC_IPV4=192.0.2.10\nPAIOS_ENABLE_PHONE=0\n"
+            (release_root / "current").symlink_to(root)
+            env = root / ".release/env"
+            env.parent.mkdir(parents=True)
+            env.write_text(f"PAIOS_PROJECT=fixture\nPAIOS_RELEASE_ROOT={release_root}\n"
+                           f"PAIOS_SECRETS_DIR={base / 'secrets'}\nPAIOS_TLS_DIR={base / 'tls'}\n"
+                           "PAIOS_PUBLIC_HOST=fixture.invalid\nPAIOS_PUBLIC_IPV4=192.0.2.10\nPAIOS_ENABLE_PHONE=0\n"
                            "PAIOS_GATEWAY_IMAGE=fixture-gateway:test\nPAIOS_HERMES_IMAGE=fixture-hermes:test\n"
-                           "PAIOS_FRONT_IMAGE=fixture-front:test\nPAIOS_WORKSHOP_IMAGE=fixture-workshop:test\n")
-            bin_dir = root / "bin"
+                           "PAIOS_FRONT_IMAGE=fixture-front:test\nPAIOS_WORKSHOP_IMAGE=fixture-workshop:test\n"
+                           "PAIOS_WATCHDOG_IMAGE=fixture-watchdog:test\n")
+            bin_dir = base / "bin"
             bin_dir.mkdir()
-            calls = root / "commands.jsonl"
-            for tool, code in (("docker", ""), ("python3", "sys.exit(73)")):
-                target = bin_dir / tool
-                target.write_text(f"#!{sys.executable}\nimport json,sys\nfrom pathlib import Path\n"
-                    f"with Path({str(calls)!r}).open('a') as out: out.write(json.dumps(sys.argv)+'\\n')\n" + code)
-                target.chmod(0o755)
+            calls = base / "commands.jsonl"
+            docker_bin = bin_dir / "docker"
+            docker_bin.write_text(f"#!{sys.executable}\nimport json,sys\nfrom pathlib import Path\n"
+                f"with Path({str(calls)!r}).open('a') as out: out.write(json.dumps(sys.argv)+'\\n')\n")
+            docker_bin.chmod(0o755)
+            py_bin = bin_dir / "python3"
+            py_bin.write_text(f"#!{sys.executable}\nimport json,os,sys\nfrom pathlib import Path\n"
+                f"if len(sys.argv)>1 and sys.argv[1]=='migrate.py':\n"
+                f"    with Path({str(calls)!r}).open('a') as out: out.write(json.dumps(sys.argv)+'\\n')\n"
+                f"    sys.exit(73)\n"
+                f"os.execv({sys.executable!r}, [{sys.executable!r}, *sys.argv[1:]])\n")
+            py_bin.chmod(0o755)
             result = subprocess.run(["sh", str(cloud / "build.sh"), "--up", "--env-file", str(env)],
                 # Exercise the admitted child; host admission has its own real-process regressions.
                 env={**os.environ, "PAIOS_BUILD_DISK_GUARDED": "1",
+                     "PAIOS_RELEASE_CONFIG": str(base / "release.json"),
                      "PATH": str(bin_dir) + ":" + os.environ["PATH"]}, capture_output=True)
             self.assertEqual(result.returncode, 73, result.stdout + result.stderr)
             rows = [json.loads(line) for line in calls.read_text().splitlines()]
             self.assertEqual(rows[-1][1:], ["migrate.py", "prepare-workshop", "--compose", "compose.yaml",
-                                           "--env-file", str(env)])
+                                            "--env-file", str(env), "--profile", "single-host"])
             self.assertFalse(any("up" in row or "Dockerfile.gateway" in row for row in rows))
 
+    def test_build_sh_up_creates_managed_release_handoff_and_records_images(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary).resolve()
+            checkout = base / "checkout"
+            cloud = checkout / "deploy/cloud"
+            cloud.mkdir(parents=True)
+            (checkout / ".dockerignore").write_text(".git\ndeploy/cloud/.build\n.release\n**/.env\n")
+            for src in (*(ROOT / "deploy/cloud").glob("*.py"), ROOT / "deploy/cloud/build.sh",
+                        ROOT / "deploy/cloud/test-suites.json",
+                        ROOT / "integrations/hermes/personal_aios/release_status.py",
+                        ROOT / "integrations/hermes/personal_aios/model-settings-projection-layout.json"):
+                dst = checkout / src.relative_to(ROOT)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dst)
+            (cloud / "watchdog-timing.single-host.json").write_text(json.dumps({"poll_seconds": 5}) + "\n")
+            subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+            subprocess.run(["git", "-C", str(checkout), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(checkout), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                            "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
+                            "commit", "-qm", "initial"], check=True)
+            commit = subprocess.run(["git", "-C", str(checkout), "rev-parse", "HEAD"],
+                                    check=True, capture_output=True, text=True).stdout.strip()
+            release_root = base / "release-root"
+            release_config = base / "etc/release.json"
+            watchdog_state = base / "watchdog-state"
+            env_file = cloud / ".env"
+            env_file.write_text(
+                f"PAIOS_PROJECT=fresh-test\nPAIOS_RELEASE_ROOT={release_root}\n"
+                f"PAIOS_SECRETS_DIR={base / 'secrets'}\nPAIOS_TLS_DIR={base / 'tls'}\n"
+                f"PAIOS_WATCHDOG_STATE_DIR={watchdog_state}\n"
+                "PAIOS_PUBLIC_HOST=fresh.invalid\nPAIOS_PUBLIC_IPV4=127.0.0.1\n"
+                "PAIOS_BRAIN_MODEL=m\nPAIOS_BRAIN_BASE_URL=https://model.invalid\nPAIOS_BRAIN_API_KEY=sk-synthetic-secret\n"
+                "PAIOS_ENABLE_PHONE=0\nPAIOS_ENABLE_OWNER_MAC=1\n"
+                "PAIOS_GATEWAY_IMAGE=paios-gateway:0.1.7\nPAIOS_HERMES_IMAGE=paios-hermes:0.1.7\n"
+                "PAIOS_FRONT_IMAGE=paios-front:0.1.7\nPAIOS_WORKSHOP_IMAGE=paios-workshop:0.1.7\n"
+                "PAIOS_WATCHDOG_IMAGE=paios-watchdog:0.1.7\n")
+            bin_dir = base / "bin"
+            bin_dir.mkdir()
+            calls = base / "calls.jsonl"
+            digests = {f"paios-{r}:0.1.7": "sha256:" + str(i) * 64
+                       for i, r in enumerate(("gateway", "hermes", "front", "workshop", "watchdog"))}
+            (bin_dir / "docker").write_text(f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+with Path({str(calls)!r}).open('a') as out:
+    out.write(json.dumps({{'cwd': os.getcwd(), 'argv': sys.argv}}) + '\\n')
+args = sys.argv[1:]
+if args[:3] == ['image', 'inspect', '--format']:
+    ref = args[4]
+    print({digests!r}.get(ref, ref if ref in set({digests!r}.values()) else ''))
+elif args[:1] == ['run'] and 'prepare-build.py' in args:
+    b = Path(os.getcwd()) / '.build'
+    b.mkdir(exist_ok=True)
+    (b / 'front.conf').write_text('server {{}}\\n')
+    (b / 'paios_roaming_guard.js').write_text('// guard\\n')
+elif args[:1] == ['compose'] and 'config' in args and '--services' in args:
+    print('gateway\\nhermes\\nfront')
+""")
+            (bin_dir / "docker").chmod(0o755)
+            (bin_dir / "python3").write_text(f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+if len(sys.argv) > 1 and sys.argv[1] in ('migrate.py', 'build_images.py'):
+    with Path({str(calls)!r}).open('a') as out:
+        out.write(json.dumps({{'cwd': os.getcwd(), 'argv': sys.argv}}) + '\\n')
+    sys.exit(0)
+os.execv({sys.executable!r}, [{sys.executable!r}, *sys.argv[1:]])
+""")
+            (bin_dir / "python3").chmod(0o755)
+            run_env = {**os.environ, "PAIOS_BUILD_DISK_GUARDED": "1",
+                       "PAIOS_RELEASE_CONFIG": str(release_config),
+                       "PATH": str(bin_dir) + ":" + os.environ["PATH"]}
+            first = subprocess.run(["sh", str(cloud / "build.sh"), "--up", "--env-file", str(env_file)],
+                                   env=run_env, capture_output=True, text=True)
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+            target = (release_root / "releases" / commit[:8]).resolve()
+            self.assertEqual((release_root / "current").resolve(), target)
+            self.assertTrue((release_root / "repo/HEAD").is_file())
+            self.assertTrue((release_root / "watchdog-timing.json").is_file())
+            # Release config matches the formal contract and never persists *_API_KEY.
+            cfg = json.loads(release_config.read_text())
+            self.assertEqual(set(cfg), {"root", "stage", "project", "profiles", "repo",
+                                        "build_public_env", "native_root", "timing"})
+            self.assertEqual(cfg["stage"], "production")
+            self.assertEqual(cfg["project"], "fresh-test")
+            self.assertEqual(cfg["profiles"], ["single-host", "owner-mac"])
+            self.assertEqual(cfg["native_root"], str(release_root / "hermes-native"))
+            self.assertEqual(cfg["build_public_env"]["PAIOS_DEPLOYMENT"], "single-host")
+            self.assertEqual(cfg["build_public_env"]["PAIOS_FRONT_LIVE_DIR"], str(release_root / "front-live"))
+            self.assertEqual(cfg["build_public_env"]["PAIOS_SINGLE_HOST_MAC_ROOT"], "/run/owner-mac")
+            self.assertFalse(any(k.endswith("_API_KEY") for k in cfg["build_public_env"]))
+            # Immutable image IDs were written back to current/.release/env and front files copied to front-live.
+            rel_env = dict(line.split("=", 1) for line in (target / ".release/env").read_text().splitlines() if "=" in line)
+            for role, tag in [(r, f"paios-{r}:0.1.7") for r in ("gateway", "hermes", "front", "workshop", "watchdog")]:
+                self.assertEqual(rel_env[f"PAIOS_{role.upper()}_IMAGE"], digests[tag])
+            self.assertEqual((release_root / "front-live/front.conf").read_text(), "server {}\n")
+            self.assertEqual((release_root / "front-live/paios_roaming_guard.js").read_text(), "// guard\n")
+            # Zero docker calls ran from the checkout; task-watchdog-token ran before full compose up.
+            rows = [json.loads(line) for line in calls.read_text().splitlines()]
+            self.assertTrue(all(Path(r["cwd"]).resolve() == target / "deploy/cloud" for r in rows), rows)
+            compose_rows = [r["argv"] for r in rows if r["argv"][0].endswith("/docker") and r["argv"][1] == "compose"]
+            self.assertTrue(all("-p" in a and "fresh-test" in a and "compose.single-host.yaml" in a for a in compose_rows))
+            tok_idx = next(i for i, a in enumerate(compose_rows) if "task-watchdog-token" in a)
+            up_idx = next(i for i, a in enumerate(compose_rows) if "up" in a and "--force-recreate" in a)
+            self.assertLess(tok_idx, up_idx)
+            # Re-running from checkout once current exists is refused with ALREADY_MANAGED and no Docker calls.
+            calls.write_text("")
+            second = subprocess.run(["sh", str(cloud / "build.sh"), "--up", "--env-file", str(env_file)],
+                                    env=run_env, capture_output=True, text=True)
+            self.assertEqual(second.returncode, 2)
+            self.assertIn("ALREADY_MANAGED", second.stderr)
+            self.assertEqual(calls.read_text(), "")
+            # Resuming from current with immutable image IDs skips build_images and preserves front-live inode.
+            front_inode = (release_root / "front-live/front.conf").stat().st_ino
+            resumed = subprocess.run(["sh", str(release_root / "current/deploy/cloud/build.sh"),
+                                      "--up", "--env-file", str(release_root / "current/.release/env")],
+                                     env=run_env, capture_output=True, text=True)
+            self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+            resume_rows = [json.loads(line) for line in calls.read_text().splitlines()]
+            self.assertFalse(any("build_images.py" in r["argv"] for r in resume_rows))
+            self.assertTrue(any("prepare-build.py" in r["argv"] and "--config-only" in r["argv"] for r in resume_rows))
+            self.assertEqual((release_root / "front-live/front.conf").stat().st_ino, front_inode)
+
     def copy_renderer(self, root):
-        for relative in ("deploy/cloud/prepare-build.py", "deploy/cloud/staging_config.py", "deploy/cloud/cloud.json",
+        for relative in ("deploy/cloud/prepare-build.py", "deploy/cloud/release_migrations.py", "deploy/cloud/staging_config.py",
+                         "deploy/cloud/cloud.json", "deploy/cloud/release-contract.json",
+                         "deploy/cloud/single_host_models.py", "deploy/cloud/model-settings-import.example.json",
                          "deploy/cloud/front.conf.in", "deploy/cloud/paios-staging-snapshot.timer",
                          "deploy/cloud/paios_roaming_guard.js.in"):
             target = root / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / relative, target)
+
+    def test_render_prunes_conditional_packages_for_both_hermes_and_gateway(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.copy_renderer(root)
+            base_env = {k: v for k, v in os.environ.items() if not k.startswith("PAIOS_")}
+            base_env.update(PAIOS_PUBLIC_HOST="single.example.invalid", PAIOS_BRAIN_MODEL="fixture-brain",
+                            PAIOS_BRAIN_BASE_URL="https://model.invalid/v1",
+                            PAIOS_BRAIN_CONTEXT_LIMIT="32768", PAIOS_BRAIN_MAX_OUTPUT_TOKENS="128")
+            script = str(root / "deploy/cloud/prepare-build.py")
+            prod_path = root / "deploy/cloud/.build/production.json"
+            packages_ts = ROOT / "01-product-half-finished/backend/services/personal-aios-integration/src/capability/packages.ts"
+
+            def gateway_packages(config_path):
+                code = ("import {packageCatalog} from " + json.dumps(str(packages_ts)) + ";"
+                        "console.log(JSON.stringify([...new Set([...packageCatalog().values()].map(t=>t.package))].sort()));")
+                env = {k: v for k, v in os.environ.items() if not k.startswith("PAIOS_")}
+                env["PAIOS_PRODUCT_CONFIG"] = str(config_path)
+                out = subprocess.run(["node", "--input-type=module", "-e", code], env=env, check=True, capture_output=True, text=True).stdout
+                return set(json.loads(out))
+
+            # Beijing shape (no PAIOS_DEPLOYMENT): unchanged package lists, no single_host_flags.
+            subprocess.run([sys.executable, script, "--config-only"], env=base_env, check=True, capture_output=True)
+            beijing = json.loads(prod_path.read_text())
+            self.assertNotIn("single_host_flags", beijing["capability_packages"])
+            cloud_pkgs = json.loads((ROOT / "deploy/cloud/cloud.json").read_text())["capability_packages"]
+            self.assertEqual(beijing["capability_packages"]["enabled"], cloud_pkgs["enabled"])
+            self.assertEqual(beijing["capability_packages"]["gateway"], cloud_pkgs["gateway"])
+
+            # Single-host all switches off: conditional packages pruned from both enabled and gateway.
+            sh_env = {**base_env, "PAIOS_DEPLOYMENT": "single-host"}
+            subprocess.run([sys.executable, script, "--config-only"], env=sh_env, check=True, capture_output=True)
+            off_cfg = json.loads(prod_path.read_text())
+            self.assertIs(off_cfg["desktop"]["enabled"], False)
+            stage = json.loads((root / "deploy/cloud/.build/staging.json").read_text())
+            for config in (beijing, off_cfg, stage):
+                self.assertNotIn("build_activation_url", config["model_settings"])
+            off_set = {"phone", "wechat-mac", "owner-mac", "desktop", "meeting-assistant", "mijia"}
+            for field in ("enabled", "gateway"):
+                self.assertEqual(off_set & set(off_cfg["capability_packages"][field]), set())
+            self.assertEqual(off_set & gateway_packages(prod_path), set())
+
+            # Single-host PAIOS_ENABLE_OWNER_MAC=1: desktop, owner-mac, meeting-assistant present on gateway without runtime env flags.
+            subprocess.run([sys.executable, script, "--config-only"],
+                           env={**sh_env, "PAIOS_ENABLE_OWNER_MAC": "1"}, check=True, capture_output=True)
+            mac_cfg = json.loads(prod_path.read_text())
+            self.assertIs(mac_cfg["desktop"]["enabled"], True)
+            for field in ("enabled", "gateway"):
+                self.assertTrue({"desktop", "owner-mac", "meeting-assistant"} <= set(mac_cfg["capability_packages"][field]))
+                self.assertEqual({"phone", "wechat-mac", "mijia"} & set(mac_cfg["capability_packages"][field]), set())
+            gw_mac = gateway_packages(prod_path)
+            self.assertTrue({"desktop", "owner-mac", "meeting-assistant"} <= gw_mac)
+            self.assertEqual({"phone", "wechat-mac", "mijia"} & gw_mac, set())
 
     def test_candidate_render_keeps_folding_off_without_a_formal_gate(self):
         for gate in ('', 'NOT_PASSED', 'PASS'):
@@ -422,6 +650,94 @@ esac'''}
             self.assertEqual(config["turn"]["tls_port"], 15350)
             self.assertEqual(config["turn"]["domain"], "bj.xn--fsq092h.xn--0zwm56d")
             self.assertEqual(config["rtc"]["node_ip"], "192.0.2.10")
+
+    def test_prepare_secrets_and_owner_mac_default_to_uid_10000_under_root(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            secrets_dir = Path(temporary) / "secrets"
+            chowned = []
+            fchowned = []
+            with patch("os.geteuid", return_value=0), \
+                    patch("os.chown", side_effect=lambda p, u, g: chowned.append((Path(p).name, u, g))), \
+                    patch("os.fchown", side_effect=lambda fd, u, g: fchowned.append((u, g))), \
+                    patch.dict(os.environ, {"PAIOS_PHONE_PROVIDER": "off"}), \
+                    patch.object(sys, "argv", ["prepare-secrets.py", "--secrets-dir", str(secrets_dir),
+                                               "--public-host", "fixture.invalid", "--public-ipv4", "192.0.2.10"]):
+                runpy.run_path(str(ROOT / "deploy/cloud/prepare-secrets.py"))
+            self.assertIn(("secrets", 10000, 10000), chowned)
+            self.assertIn(("secrets-capability", 10000, 10000), chowned)
+            self.assertTrue(fchowned and all(pair == (10000, 10000) for pair in fchowned))
+
+            chowned.clear()
+            fchowned.clear()
+            fake_stat = os.stat_result((0o40700, 1, 1, 1, 0, 0, 0, 0, 0, 0))
+            real_stat = Path.stat
+            with patch("os.geteuid", return_value=0), \
+                    patch.object(Path, "stat", autospec=True,
+                                 side_effect=lambda p, *a, **k: fake_stat if p == secrets_dir else real_stat(p, *a, **k)), \
+                    patch("os.chown", side_effect=lambda p, u, g: chowned.append((Path(p).name, u, g))), \
+                    patch("os.fchown", side_effect=lambda fd, u, g: fchowned.append((u, g))), \
+                    patch.object(sys, "argv", ["prepare-owner-mac.py", "--secrets-dir", str(secrets_dir),
+                                               "--relay-host", "fixture.invalid"]):
+                runpy.run_path(str(ROOT / "deploy/cloud/prepare-owner-mac.py"))
+            self.assertIn(("owner-mac", 10000, 10000), chowned)
+            self.assertTrue(fchowned and all(pair == (10000, 10000) for pair in fchowned))
+
+            # Re-running under default-root fixes existing root-owned managed credentials without rotating bytes.
+            tls_dir = Path(temporary) / "tls"
+            tls_dir.mkdir()
+            (tls_dir / "fullchain.pem").write_bytes(b"existing-cert\n")
+            (tls_dir / "privkey.pem").write_bytes(b"existing-key\n")
+            before_api = (secrets_dir / "hermes-api.key").read_bytes()
+            before_master = (secrets_dir / "model-settings-master.key").read_bytes()
+            before_relay = (secrets_dir / "owner-mac-relay.json").read_bytes()
+            chowned.clear()
+            fchowned.clear()
+            root_file_stat = os.stat_result((0o100600, 1, 1, 1, 0, 0, 0, 0, 0, 0))
+            def root_stat(p, *a, **k):
+                actual = real_stat(p, *a, **k)
+                if not p.is_relative_to(Path(temporary)):
+                    return actual
+                return fake_stat if os.path.isdir(p) else root_file_stat
+            with patch("os.geteuid", return_value=0), \
+                    patch.object(Path, "stat", autospec=True, side_effect=root_stat), \
+                    patch("os.chown", side_effect=lambda p, u, g: chowned.append((Path(p).name, u, g))), \
+                    patch("os.fchown", side_effect=lambda fd, u, g: fchowned.append((u, g))), \
+                    patch.dict(os.environ, {"PAIOS_PHONE_PROVIDER": "off"}), \
+                    patch.object(sys, "argv", ["prepare-secrets.py", "--secrets-dir", str(secrets_dir),
+                                               "--tls-dir", str(tls_dir),
+                                               "--public-host", "fixture.invalid", "--public-ipv4", "192.0.2.10"]):
+                runpy.run_path(str(ROOT / "deploy/cloud/prepare-secrets.py"))
+            for name in ("hermes-api.key", "model-settings-master.key", "fullchain.pem", "privkey.pem", "owner-mac-relay.json"):
+                self.assertIn((name, 10000, 10000), chowned)
+            self.assertEqual((secrets_dir / "hermes-api.key").read_bytes(), before_api)
+            self.assertEqual((secrets_dir / "model-settings-master.key").read_bytes(), before_master)
+            self.assertEqual((tls_dir / "fullchain.pem").read_bytes(), b"existing-cert\n")
+
+            chowned.clear()
+            with patch("os.geteuid", return_value=0), \
+                    patch.object(Path, "stat", autospec=True,
+                                 side_effect=lambda p, *a, **k: (fake_stat if p == secrets_dir else root_file_stat)
+                                 if p in (secrets_dir, secrets_dir / "owner-mac-relay.json") else real_stat(p, *a, **k)), \
+                    patch("os.chown", side_effect=lambda p, u, g: chowned.append((Path(p).name, u, g))), \
+                    patch("os.fchown", side_effect=lambda fd, u, g: fchowned.append((u, g))), \
+                    patch.object(sys, "argv", ["prepare-owner-mac.py", "--secrets-dir", str(secrets_dir),
+                                               "--relay-host", "fixture.invalid"]):
+                runpy.run_path(str(ROOT / "deploy/cloud/prepare-owner-mac.py"))
+            self.assertIn(("owner-mac-relay.json", 10000, 10000), chowned)
+            self.assertEqual((secrets_dir / "owner-mac-relay.json").read_bytes(), before_relay)
+
+            # Explicit --uid preserves existing credential ownership instead of forcing 10000.
+            chowned.clear()
+            with patch("os.geteuid", return_value=0), \
+                    patch.object(Path, "stat", autospec=True, side_effect=root_stat), \
+                    patch("os.chown", side_effect=lambda p, u, g: chowned.append((Path(p).name, u, g))), \
+                    patch("os.fchown", side_effect=lambda fd, u, g: fchowned.append((u, g))), \
+                    patch.dict(os.environ, {"PAIOS_PHONE_PROVIDER": "off"}), \
+                    patch.object(sys, "argv", ["prepare-secrets.py", "--secrets-dir", str(secrets_dir),
+                                               "--uid", "2000", "--public-host", "fixture.invalid",
+                                               "--public-ipv4", "192.0.2.10"]):
+                runpy.run_path(str(ROOT / "deploy/cloud/prepare-secrets.py"))
+            self.assertEqual(chowned, [])
 
 
 if __name__ == "__main__":

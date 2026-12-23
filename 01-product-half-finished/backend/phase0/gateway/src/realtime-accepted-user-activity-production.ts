@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: infra
+ * responsibility: Deliver accepted user actions from the production owner to the session sink.
+ * invariants: T04 receipts must match user-originated activity and authority evidence.
+ * forbidden: Do not count transport traffic as user activity.
+ * entry_usage: Call createRealtimeAcceptedUserActivityProduction(options), bind(), then await close().
+ */
 import type { OpaqueEqualityPort } from '../../../services/realtime-core/src/ports.ts';
 import type {
   AcceptedUserActivity,

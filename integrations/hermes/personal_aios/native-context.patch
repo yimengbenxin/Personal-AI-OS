@@ -629,81 +629,6 @@ index dcb93af1809c0c1de16c6df9c1257a26db0cdf91..875339ed778c130198f93c8f1887de1b
          raise
      except Exception as e:
          logger.warning("Failed to get summary response: %s", e)
-diff --git a/agent/conversation_loop.py b/agent/conversation_loop.py
-index a16c43669c6c44188fd470f5271e35acd38b5553..79ec4ab556ec528fde28ec83a48a1465150b6ae9 100644
---- a/agent/conversation_loop.py
-+++ b/agent/conversation_loop.py
-@@ -157,7 +157,7 @@ def _maybe_inject_run_budget_wrapup(agent: Any, messages: list[dict[str, Any]])
- 
- 
- def _restore_user_after_reference_handoff(
--    messages: list[dict[str, Any]], user_message: Any
-+    messages: List[Dict[str, Any]], user_message: Any, message_role: str="user"
- ) -> bool:
-     """Re-append this turn's real user ask when compaction left only a handoff (#80622).
-     Returns True when a restore append happened."""
-@@ -168,21 +168,21 @@ def _restore_user_after_reference_handoff(
-     if not restorable:
-         return False
-     last = messages[-1] if messages else None
--    if isinstance(last, dict) and last.get("role") == "user" and last.get("content") == user_message:
-+    if isinstance(last, dict) and last.get("role") == message_role and last.get("content") == user_message:
-         return False
--    append_message(messages, {"role": "user", "content": user_message})
-+    append_message(messages, {"role": message_role, "content": user_message})
-     return True
- 
- 
- def _should_skip_model_call_for_reference_handoff(
--    messages: list[dict[str, Any]], user_message: Any
-+    messages: List[Dict[str, Any]], user_message: Any, message_role: str="user"
- ) -> bool:
-     """Guard post-compaction continues against sole-handoff active turns (#80622)."""
-     from agent.context_compressor import reference_handoff_would_drive_next_model_call
-     # A restored ask is an actionable non-synthetic user row appended after the
-     # handoff — by construction the handoff no longer drives.
-     return reference_handoff_would_drive_next_model_call(messages) and not (
--        _restore_user_after_reference_handoff(messages, user_message)
-+        _restore_user_after_reference_handoff(messages, user_message, message_role)
-     )
- 
- 
-@@ -1632,7 +1632,8 @@ def _run_conversation_turn(
-     persist_user_display_kind: Optional[str] = None,
-     persist_user_display_metadata: Optional[dict[str, Any]] = None,
-     persist_user_platform_id: Optional[str] = None,
--    turn_author: Optional[dict[str, Any]] = None,
-+    turn_author: Optional[Dict[str, Any]] = None,
-+    message_role: str = "user",
-     moa_config: Optional[dict[str, Any]] = None,
-     title_user_message: Optional[str] = None,
-     prelude: Optional[Prelude] = None,
-@@ -1673,7 +1674,7 @@ def _run_conversation_turn(
-             persist_user_display_kind=persist_user_display_kind,
-             persist_user_display_metadata=persist_user_display_metadata,
-             persist_user_platform_id=persist_user_platform_id,
--            turn_author=turn_author,
-+            turn_author=turn_author, message_role=message_role,
-             restore_or_build_system_prompt=_restore_or_build_system_prompt,
-             install_safe_stdio=_install_safe_stdio,
-             sanitize_surrogates=_sanitize_surrogates,
-@@ -1796,6 +1797,7 @@ def run_conversation(
-     persist_user_platform_id: Optional[str] = None,
-     moa_config: Optional[dict[str, Any]] = None,
-     turn_author: Optional[dict[str, Any]] = None,
-+    message_role: str = "user",
-     title_user_message: Optional[str] = None,
-     prelude: Optional[Prelude] = None,
- ) -> dict[str, Any]:
-@@ -1829,7 +1831,7 @@ def run_conversation(
-                 persist_user_display_metadata=persist_user_display_metadata,
-                 persist_user_platform_id=persist_user_platform_id,
-                 moa_config=moa_config,
--                turn_author=turn_author,
-+                turn_author=turn_author, message_role=message_role,
-                 title_user_message=title_user_message,
-                 prelude=prelude,
-             )
 diff --git a/agent/delegation_provider.py b/agent/delegation_provider.py
 index 1ff587aaa6ee4b9f073c0911826f11b6a6d5d6d7..0cc44a948b8cb86111a5d269d8bf3d507f31e63e 100644
 --- a/agent/delegation_provider.py
@@ -1336,153 +1261,8 @@ index 1be4db0a6286c81d9024197964902b99e975b089..f57c51b5374517f603bd9531142161ed
      agent._reset_stream_delivery_tracking()
      # Per-attempt first-chunk timestamp so a stale value never leaks into post_api_request.
      agent._last_api_first_chunk_at = None
-diff --git a/agent/turn_context.py b/agent/turn_context.py
-index 009f43c7957f6325bb9b7d59993f5b8c4404d831..6ef3f25416f8ace766a3caf9c7aa73e8fe56dacd 100644
---- a/agent/turn_context.py
-+++ b/agent/turn_context.py
-@@ -279,7 +279,7 @@ def start_deferred_title_upgrade(agent: Any) -> None:
-     start_title_upgrade(upgrade)
- 
- 
--def reanchor_current_turn_user_idx(messages: list[Any], user_message: Any) -> int:
-+def reanchor_current_turn_user_idx(messages: List[Any], user_message: Any, message_role: str="user") -> int:
-     """Locate this turn's user message after compaction rebuilt ``messages``.
- 
-     Prefers the LAST user message whose content exactly matches this turn's text, else
-@@ -300,12 +300,14 @@ def reanchor_current_turn_user_idx(messages: list[Any], user_message: Any) -> in
-     fallback = -1
-     for i in range(len(messages) - 1, -1, -1):
-         msg = messages[i]
--        if not (isinstance(msg, dict) and msg.get("role") == "user"):
-+        if not (isinstance(msg, dict) and msg.get("role") == message_role):
-             continue
-         # Typed synthetic current events keep their persistence anchor when raw
-         # content is unchanged; not eligible for the human-only fallback below.
-         if msg.get("content") == user_message:
-             return i
-+        if message_role == "system":
-+            continue
-         live_view = user_originated_turn_view(msg)
-         if live_view is None:
-             continue
-@@ -338,7 +340,7 @@ def export_current_turn_boundary(agent: Any, result: Any, user_message: Any) ->
-     turn_id = str(getattr(agent, "_current_turn_id", "") or "")
-     if not isinstance(messages, list) or not turn_id or user_message is None:
-         return result
--    idx = reanchor_current_turn_user_idx(messages, user_message)
-+    idx = reanchor_current_turn_user_idx(messages, user_message, getattr(agent, "_input_message_role", "user"))
-     if idx < 0 or idx >= len(messages):
-         return result
-     row = messages[idx]
-@@ -670,8 +672,9 @@ def _stage_turn_user_message(
-     agent: Any, user_message: Any, persist_user_message: Any,
-     persist_user_timestamp: Optional[float], persist_user_platform_id: Optional[str],
-     persist_user_display_kind: Optional[str],
--    persist_user_display_metadata: Optional[dict[str, Any]],
--) -> tuple[dict[str, Any], Any]:
-+    persist_user_display_metadata: Optional[Dict[str, Any]],
-+    message_role: str = "user",
-+) -> Tuple[Dict[str, Any], Any]:
-     """Build this turn's user dict, reusing CLI-staged input only when its clean text
-     matches this turn (a stale handoff must not replace later input; voice turns
-     compare the clean override). Returns ``(user_msg, pending_cli_message)``."""
-@@ -680,7 +683,7 @@ def _stage_turn_user_message(
-         persist_user_message if persist_user_message is not None else user_message
-     )
-     if (
--        isinstance(pending_cli_message, dict)
-+        message_role == "user" and isinstance(pending_cli_message, dict)
-         and pending_cli_message.get("content") == expected_persist_content
-     ):
-         user_msg = pending_cli_message
-@@ -688,7 +691,7 @@ def _stage_turn_user_message(
-         # prefix) on the same dict, keeping any close-path durable marker.
-         user_msg["content"] = user_message
-     else:
--        user_msg = {"role": "user", "content": user_message}
-+        user_msg = {"role": message_role, "content": user_message}
-         if isinstance(pending_cli_message, dict):
-             agent._pending_cli_user_message = None
-     # CLI input is stamped when staged; gateway input may carry the platform event
-@@ -1038,7 +1041,8 @@ def build_turn_context(
-     conversation_history: Optional[list[dict[str, Any]]], task_id: Optional[str], stream_callback,
-     persist_user_message: Optional[Any], persist_user_timestamp: Optional[float]=None,
-     persist_user_platform_id: Optional[str]=None, *, persist_user_display_kind: Optional[str]=None,
--    persist_user_display_metadata: Optional[dict[str, Any]]=None, turn_author: Optional[dict[str, Any]]=None,
-+    persist_user_display_metadata: Optional[Dict[str, Any]]=None, turn_author: Optional[Dict[str, Any]]=None,
-+    message_role: str="user",
-     restore_or_build_system_prompt,
-     install_safe_stdio, sanitize_surrogates, summarize_user_message_for_log, set_session_context,
-     set_current_write_origin, ra, moa_active: bool=False,
-@@ -1056,8 +1060,11 @@ def build_turn_context(
-     install_safe_stdio()
- 
-     # Reset first: a cached gateway agent must never carry the previous turn's bot author into a human turn.
--    turn_author = parse_turn_author(turn_author)
-+    if message_role not in {"user", "system"}:
-+        raise ValueError("message_role must be user or system")
-+    turn_author = parse_turn_author(turn_author) if message_role == "user" else None
-     agent._turn_author = turn_author
-+    agent._input_message_role = message_role
- 
-     # Recover a rotated session before binding log/turn ids or copying client history so
-     # everything in this turn belongs to the canonical child.
-@@ -1112,7 +1119,7 @@ def build_turn_context(
-     messages = list(conversation_history) if conversation_history else []
-     user_msg, pending_cli_message = _stage_turn_user_message(
-         agent, user_message, persist_user_message, persist_user_timestamp,
--        persist_user_platform_id, persist_user_display_kind, persist_user_display_metadata,
-+        persist_user_platform_id, persist_user_display_kind, persist_user_display_metadata, message_role,
-     )
-     _hydrate_from_history(agent, conversation_history)
-     # Every estimator this turn prices images at the cost learned from this model's real usage.
-diff --git a/agent/turn_context_compaction.py b/agent/turn_context_compaction.py
-index c7ec2d65b88ce2cb46b4982c07dcbf16bb3ed8d6..e96687831c89649c39bf437b366c3dbd9aa1405c 100644
---- a/agent/turn_context_compaction.py
-+++ b/agent/turn_context_compaction.py
-@@ -118,7 +118,7 @@ def _reanchor(agent: Any, messages: list[Any], user_message: Any) -> int:
-     api_content stamp, injection site and persist-override row hit the same dict."""
-     from agent.turn_context import reanchor_current_turn_user_idx
- 
--    idx = reanchor_current_turn_user_idx(messages, user_message)
-+    idx = reanchor_current_turn_user_idx(messages, user_message, getattr(agent, "_input_message_role", "user"))
-     agent._persist_user_message_idx = idx
-     return idx
- 
-diff --git a/agent/turn_facade.py b/agent/turn_facade.py
-index 3830058dce47b13f1846a6805e994f0a468a02de..93693835baad271360fe2f21f86b776b1900c67b 100644
---- a/agent/turn_facade.py
-+++ b/agent/turn_facade.py
-@@ -28,7 +28,8 @@ class TurnFacadeMixin:
-         persist_user_platform_id: Optional[str]=None, moa_config: Optional[dict[str, Any]]=None,
-         turn_author: Optional[dict[str, Any]] = None,
-         relay_metadata: Optional[dict[str, Any]] = None,
--        title_user_message: Optional[str]=None,
-+        title_user_message: Optional[str] = None,
-+        message_role: str = "user",
-         prelude: Optional[Generator]=None,
-     ) -> dict[str, Any]:
-         """Forwarder — see ``agent.conversation_loop.run_conversation``."""
-@@ -88,7 +89,7 @@ class TurnFacadeMixin:
-                 carry_unadmitted_user_message(
-                     admission.early_result, user_message, persist_user_message,
-                     timestamp=persist_user_timestamp, display_kind=persist_user_display_kind,
--                    display_metadata=persist_user_display_metadata, platform_id=persist_user_platform_id,
-+                    display_metadata=persist_user_display_metadata, platform_id=persist_user_platform_id, message_role=message_role,
-                 )
-                 relay_outcome = (
-                     "cancelled" if admission.early_result.get("interrupted") else "timed_out"
-@@ -152,7 +153,7 @@ class TurnFacadeMixin:
-                         persist_user_display_kind=persist_user_display_kind,
-                         persist_user_display_metadata=persist_user_display_metadata,
-                         persist_user_platform_id=persist_user_platform_id, moa_config=moa_config,
--                        turn_author=turn_author,
-+                        turn_author=turn_author, message_role=message_role,
-                         title_user_message=title_user_message,
-                         prelude=prelude,
-                     )
 diff --git a/agent/turn_facade_lease.py b/agent/turn_facade_lease.py
-index 82b3673834747f5318282d3e9eb15855eac73f68..db597efa64770f507c4baafc5889a97b37e51429 100644
+index 82b3673834747f5318282d3e9eb15855eac73f68..cbb30da7d58202a8cacc6ceb8d2e92f0c983164f 100644
 --- a/agent/turn_facade_lease.py
 +++ b/agent/turn_facade_lease.py
 @@ -371,15 +371,18 @@ def admit_durable_turn_lease(
@@ -1506,24 +1286,6 @@ index 82b3673834747f5318282d3e9eb15855eac73f68..db597efa64770f507c4baafc5889a97b
              reloaded = db.get_messages_as_conversation(
                  agent.session_id, repair_alternation=True, include_row_ids=True
              )
-@@ -407,7 +410,7 @@ def admit_durable_turn_lease(
- def carry_unadmitted_user_message(
-     early_result: dict[str, Any], user_message: Any, persist_user_message: Any, *,
-     timestamp: Optional[float], display_kind: Optional[str], display_metadata: Optional[dict[str, Any]],
--    platform_id: Optional[str],
-+    platform_id: Optional[str], message_role: str="user",
- ) -> None:
-     """A follow-up that interrupted the lease wait must not consume the accepted input: append it to
-     the early result's history so the follow-up turn sees it and persists it (the flush honours
-@@ -425,7 +428,7 @@ def carry_unadmitted_user_message(
-     ):
-         durable_content = persist_user_message
-     deferred_user: dict[str, Any] = {
--        "role": "user", "content": durable_content, _PERSIST_AFTER_ADMISSION_INTERRUPT: True,
-+        "role": message_role, "content": durable_content, _PERSIST_AFTER_ADMISSION_INTERRUPT: True,
-     }
-     if isinstance(user_message, str) and user_message != durable_content:
-         deferred_user["api_content"] = user_message
 diff --git a/agent/turn_final_response.py b/agent/turn_final_response.py
 index 8b0c9b1493038a08408d0e28d6d32cf0335cb012..a5d8d2883c3c77111ab3d5416f8800fbb105643e 100644
 --- a/agent/turn_final_response.py
@@ -1592,7 +1354,7 @@ index c882efb7d611186eefa773e7df642720feb0072f..371b7f4853112d30dcf90034d3726679
 +        result["native_final_response"] = proof
      return result
 diff --git a/agent/turn_iteration_prep.py b/agent/turn_iteration_prep.py
-index e4a9df850ccf579909df1c0fefe4a2cd7181fb13..c272b1ce4359d864a433d2523236694c59384930 100644
+index e4a9df850ccf579909df1c0fefe4a2cd7181fb13..1110ba13650840e7aff35ef2fcf6d11ecec49c34 100644
 --- a/agent/turn_iteration_prep.py
 +++ b/agent/turn_iteration_prep.py
 @@ -387,6 +387,13 @@ def begin_iteration(
@@ -1609,37 +1371,6 @@ index e4a9df850ccf579909df1c0fefe4a2cd7181fb13..c272b1ce4359d864a433d2523236694c
      # Aggregate input budget for detached auxiliary forks bounds the whole review, not
      # each request; checked between iterations so the crossing request's writes landed.
      if _review_input_budget_exhausted(agent):
-@@ -506,7 +513,7 @@ def apply_retry_restarts(
-             # api_content stamp below, the loop's injection site, and the flush's persist-override row
-             # (#48677) must all target the surviving dict, not a stale position. Exact-content match first
-             # so a todo-snapshot user message appended after the tail can't steal the anchor.
--            messages, user_message
-+            messages, user_message, getattr(agent, "_input_message_role", "user")
-         ):
-             logger.info(
-                 "Skipping compressed-restart model call: reference-only "
-diff --git a/agent/turn_preflight.py b/agent/turn_preflight.py
-index 0495d2aaee16064a29c4bd51f50cf2aceea8ac12..1bf8160723927bb1d0e8306daadd32029d87aee3 100644
---- a/agent/turn_preflight.py
-+++ b/agent/turn_preflight.py
-@@ -177,7 +177,7 @@ def run_preflight_compression(
-             # Never reaches the provider on skip or re-run — refund the call/budget
-             # in BOTH cases, else budget leaks and api_call_count over-reports.
-             v.api_call_count = _refund_api_call(agent, v.api_call_count)
--            if _should_skip_model_call_for_reference_handoff(v.messages, user_message):
-+            if _should_skip_model_call_for_reference_handoff(v.messages, user_message, getattr(agent, "_input_message_role", "user")):
-                 # Reference-only handoff must not become the active turn after a
-                 # completed assistant response.
-                 logger.info(
-@@ -347,7 +347,7 @@ def compress_after_tool_results(
-             conversation_history = conversation_history_after_compression(
-                 agent, messages, conversation_history
-             )
--            if _should_skip_model_call_for_reference_handoff(messages, user_message):
-+            if _should_skip_model_call_for_reference_handoff(messages, user_message, getattr(agent, "_input_message_role", "user")):
-                 logger.info(
-                     "Skipping post-tool compaction model call: "
-                     "reference-only handoff would be the sole "
 diff --git a/agent/turn_tool_round.py b/agent/turn_tool_round.py
 index 457fe024d1b1df438df104fd0ace85d290b66495..710d652eb867948cd014f91d6de05874d76417d0 100644
 --- a/agent/turn_tool_round.py
@@ -2284,7 +2015,7 @@ index 0000000000000000000000000000000000000000..71abe2fd339c42cd491889f8636d1df5
 +        return "delegate", delivered
 +    return ("parent_replan", []) if agent.steer(text) else (None, [])
 diff --git a/gateway/platforms/api_server.py b/gateway/platforms/api_server.py
-index f8160def3de65aa3a26d61196ca1e080e0d1c4f8..6fcdb1643b08c82107f66fa8fe4ad943e092700b 100644
+index f8160def3de65aa3a26d61196ca1e080e0d1c4f8..8263efd4b448df2500a9aeb2177c77d0664c389b 100644
 --- a/gateway/platforms/api_server.py
 +++ b/gateway/platforms/api_server.py
 @@ -857,6 +857,8 @@ def _release_pending_api_work(adapter, reservation: dict[str, bool]) -> None:
@@ -2306,17 +2037,7 @@ index f8160def3de65aa3a26d61196ca1e080e0d1c4f8..6fcdb1643b08c82107f66fa8fe4ad943
          self._browser_control_broker = get_browser_control_broker()
          # One-shot artifact transport: lazy per-profile stores + limiter (tests inject).
          self._browser_control_artifacts: dict[str, ArtifactStore] = {}
-@@ -1199,7 +1202,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
-         try:
-             return (int(getattr(self, "_pending_agent_requests", 0))
-                     + int(self._inflight_agent_runs)
--                    + sum(not task.done() for task in self._active_run_tasks.values()))
-+                    + sum(not task.done() and self._run_statuses.get(run_id, {}).get("turn_exit_reason") != "delegation_waiting"
-+                          for run_id, task in self._active_run_tasks.items()))
-         except Exception:
-             return 0
- 
-@@ -2284,8 +2288,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
+@@ -2284,8 +2287,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
          requested_model: Optional[str] = None, requested_provider: Optional[str] = None,
          model_options: Optional[dict[str, Any]] = None, route: Optional[dict[str, Any]] = None,
          session_model: Optional[str] = None, confirmed_runtime_lock: bool = False,
@@ -2328,7 +2049,7 @@ index f8160def3de65aa3a26d61196ca1e080e0d1c4f8..6fcdb1643b08c82107f66fa8fe4ad943
          """Create an AIAgent from the gateway runtime config + platform toolsets.
          ``gateway_session_key`` persists across transcripts (memory scope), unlike ``session_id``;
          ``route`` / ``session_model`` are mutually exclusive; ``confirmed_runtime_lock`` beats the
-@@ -2313,12 +2318,20 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
+@@ -2313,12 +2317,20 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
              session_model=session_model, confirmed_runtime_lock=confirmed_runtime_lock,
              gateway_session_key=gateway_session_key, session_id=session_id)
          user_config = _load_gateway_config()
@@ -2350,7 +2071,7 @@ index f8160def3de65aa3a26d61196ca1e080e0d1c4f8..6fcdb1643b08c82107f66fa8fe4ad943
          if room_dispatch is not None:
              from gateway.hosted_room_execution_policy import RoomExecutionPolicy
              policy = RoomExecutionPolicy.from_mapping(room_execution_policy or {})
-@@ -4044,9 +4057,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
+@@ -4044,9 +4056,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
          if hasattr(task, "add_done_callback"):
              task.add_done_callback(self._background_tasks.discard)
  
@@ -2363,7 +2084,7 @@ index f8160def3de65aa3a26d61196ca1e080e0d1c4f8..6fcdb1643b08c82107f66fa8fe4ad943
          limit = self._max_concurrent_runs
          if limit <= 0:
              return None
-@@ -4055,10 +4068,22 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
+@@ -4055,10 +4067,22 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
          reservation = _api_agent_request_reservation.get()
          if reservation and reservation["active"]:
              inflight -= 1
@@ -2387,7 +2108,7 @@ index f8160def3de65aa3a26d61196ca1e080e0d1c4f8..6fcdb1643b08c82107f66fa8fe4ad943
          return None
  
      @staticmethod
-@@ -4325,16 +4350,22 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
+@@ -4325,16 +4349,22 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
          self._activate_admitted_request()
          self._inflight_agent_runs += 1
          started_at = time.perf_counter()
@@ -2551,7 +2272,7 @@ index f7713f34b9d206b0829529b6657aafe2d80ba40e..a2ab2e420afd900cb8481cc8bd9547e3
 +            self._conn.commit()
 +        return [row[2] for row in records]
 diff --git a/gateway/platforms/api_server_runs.py b/gateway/platforms/api_server_runs.py
-index c7296d95cc01445479ce8b21e43c8ac716a662dd..c1b919d60c957b495fbe69ea8f55211bdec67eaa 100644
+index c7296d95cc01445479ce8b21e43c8ac716a662dd..b8836bafa33c22244a60b6a0b55e6391650f97bf 100644
 --- a/gateway/platforms/api_server_runs.py
 +++ b/gateway/platforms/api_server_runs.py
 @@ -5,6 +5,8 @@ import hashlib
@@ -2674,7 +2395,7 @@ index c7296d95cc01445479ce8b21e43c8ac716a662dd..c1b919d60c957b495fbe69ea8f55211b
      return current
  
  
-@@ -321,39 +314,57 @@ def _mark_shutdown_requested(self) -> int:
+@@ -321,39 +314,56 @@ def _mark_shutdown_requested(self) -> int:
      return marked
  
  
@@ -2748,9 +2469,8 @@ index c7296d95cc01445479ce8b21e43c8ac716a662dd..c1b919d60c957b495fbe69ea8f55211b
 +                "subagent_id", "parent_id", "child_session_id", "delegation_id", "depth", "task_index", "task_count", "tool_count", "status", "tool_call_id", "progress", "total") if key in kwargs}
 +            if event_type == "subagent.start":
 +                fields["goal"] = _public_activity_line(kwargs.get("goal"), _api_server.redact_sensitive_text)
-+            if event_type == "subagent.complete":
-+                if "exit_reason" in kwargs:
-+                    fields["exit_reason"] = kwargs["exit_reason"]
++            if event_type == "subagent.complete" and "exit_reason" in kwargs:
++                fields["exit_reason"] = kwargs["exit_reason"]
 +        else:
 +            return
 +        if event_type in {"tool.progress", "subagent.progress"}:
@@ -2765,7 +2485,7 @@ index c7296d95cc01445479ce8b21e43c8ac716a662dd..c1b919d60c957b495fbe69ea8f55211b
  
      return _callback
  
-@@ -431,9 +442,13 @@ def _durable_run_status(self, request: web.Request, run_id: str) -> dict[str, An
+@@ -431,9 +441,13 @@ def _durable_run_status(self, request: web.Request, run_id: str) -> dict[str, An
      status = dict(record["status"])
      if status.get("status") not in TERMINAL_STATUSES and not _owner_alive(
          int(record.get("owner_pid") or 0), int(record.get("owner_started") or 0)):
@@ -2780,7 +2500,7 @@ index c7296d95cc01445479ce8b21e43c8ac716a662dd..c1b919d60c957b495fbe69ea8f55211b
          self._run_idempotency_store.update_status(run_id, status)
      self._run_statuses[run_id] = status
      self._run_idempotency_ids.add(run_id)
-@@ -503,6 +518,37 @@ def _accepted_response(run_id: str, status: str, gateway_session_key, *, replaye
+@@ -503,6 +517,37 @@ def _accepted_response(run_id: str, status: str, gateway_session_key, *, replaye
          headers["X-Hermes-Session-Key"] = gateway_session_key
      return web.json_response(
          {"run_id": run_id, "status": status, "replayed": replayed}, status=202, headers=headers)
@@ -2818,7 +2538,7 @@ index c7296d95cc01445479ce8b21e43c8ac716a662dd..c1b919d60c957b495fbe69ea8f55211b
  
  
  def _replay_or_conflict(self, request, outcome, record, gateway_session_key, _openai_error) -> web.Response:
-@@ -512,8 +558,18 @@ def _replay_or_conflict(self, request, outcome, record, gateway_session_key, _op
+@@ -512,8 +557,18 @@ def _replay_or_conflict(self, request, outcome, record, gateway_session_key, _op
              _openai_error, "Idempotency-Key was already used with a different request payload",
              code="idempotency_key_conflict", status=409)
      original_id = str(record["run_id"])
@@ -2839,7 +2559,7 @@ index c7296d95cc01445479ce8b21e43c8ac716a662dd..c1b919d60c957b495fbe69ea8f55211b
  
  
  @dataclass(slots=True)
-@@ -539,6 +595,7 @@ class _RunLaunch:
+@@ -539,6 +594,7 @@ class _RunLaunch:
      browser_control_principal: Any
      browser_control_transport_family: Any
      turn_author: Optional[dict[str, Any]] = None  # memory-attribution label only; grants nothing
@@ -2847,7 +2567,7 @@ index c7296d95cc01445479ce8b21e43c8ac716a662dd..c1b919d60c957b495fbe69ea8f55211b
      admission: Any = None
      walked_from: Optional[str] = None  # the swept stored session the chain moved past (``bind_api_steps``)
  
-@@ -547,10 +604,12 @@ class _RunLaunch:
+@@ -547,10 +603,12 @@ class _RunLaunch:
          # Isolated per run: session ids are conversation scopes, not authorization namespaces.
          return self.run_id
  
@@ -2864,7 +2584,7 @@ index c7296d95cc01445479ce8b21e43c8ac716a662dd..c1b919d60c957b495fbe69ea8f55211b
  
  
  def _forget_run(self, run_id: str, *tables) -> None:
-@@ -720,6 +779,8 @@ async def _admit_run_to_authority(
+@@ -720,6 +778,8 @@ async def _admit_run_to_authority(
  async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Response:
      """POST /v1/runs — start an agent run, return run_id immediately."""
      _openai_error = _api_server._openai_error
@@ -2873,7 +2593,7 @@ index c7296d95cc01445479ce8b21e43c8ac716a662dd..c1b919d60c957b495fbe69ea8f55211b
      # Long-term memory scope header (see chat_completions for details).
      gateway_session_key, key_err = self._parse_session_key_header(request)
      if key_err is not None:
-@@ -742,6 +803,10 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
+@@ -742,6 +802,10 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
              code="invalid_idempotency_key", status=400)
      idempotency_scope, idempotency_fingerprint = _run_idempotency_identity(
          self, request, body, gateway_session_key, idempotency_key)
@@ -2884,7 +2604,7 @@ index c7296d95cc01445479ce8b21e43c8ac716a662dd..c1b919d60c957b495fbe69ea8f55211b
      raw_input = body.get("input")
      user_message, input_err = _run_user_message(raw_input, _openai_error)
      if input_err is not None:
-@@ -773,7 +838,7 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
+@@ -773,7 +837,7 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
          if outcome == "conflict" or (outcome == "reused" and record is not None):
              return _replay_or_conflict(self, request, outcome, record, gateway_session_key, _openai_error)
      # Enforce concurrency only for a genuinely new run.
@@ -2893,7 +2613,7 @@ index c7296d95cc01445479ce8b21e43c8ac716a662dd..c1b919d60c957b495fbe69ea8f55211b
      if limited is not None:
          return limited
      run_id = f"run_{uuid.uuid4().hex}"
-@@ -785,6 +850,7 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
+@@ -785,6 +849,7 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
      selected_session_id = session_id or (
          await asyncio.to_thread(self._declared_conversation_session, gateway_session_key)
          if _declared_selected else None)
@@ -2901,7 +2621,7 @@ index c7296d95cc01445479ce8b21e43c8ac716a662dd..c1b919d60c957b495fbe69ea8f55211b
      # A client-addressed id from before a compression rotation must adopt the live tip (#98619):
      # history loads from it, the turn writes to it, and a detached delivery row persisted to it
      # is what the next same-id run consumes below.
-@@ -806,7 +872,9 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
+@@ -806,7 +871,9 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
      created_at = self._run_streams_created[run_id] = time.time()
      self._run_approval_sessions[run_id] = run_id  # approval session key (see _RunLaunch)
      initial_status = self._set_run_status(
@@ -2912,7 +2632,7 @@ index c7296d95cc01445479ce8b21e43c8ac716a662dd..c1b919d60c957b495fbe69ea8f55211b
      if idempotency_key:
          outcome, record = self._run_idempotency_store.reserve(
              idempotency_scope, idempotency_key, idempotency_fingerprint, run_id, initial_status,
-@@ -824,35 +892,49 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
+@@ -824,35 +891,49 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
          agent_kwargs=dict(
              ephemeral_system_prompt=instructions, session_id=session_id, gateway_session_key=gateway_session_key,
              route=route, room_dispatch=room_dispatch, room_execution_policy=room_execution_policy,
@@ -2977,12 +2697,14 @@ index c7296d95cc01445479ce8b21e43c8ac716a662dd..c1b919d60c957b495fbe69ea8f55211b
  
  
  def _retarget_to_delivered_chat(self, launch: _RunLaunch, admitted) -> None:
-@@ -886,6 +968,21 @@ def _served_runtime(agent) -> dict[str, str]:
+@@ -886,6 +967,23 @@ def _served_runtime(agent) -> dict[str, str]:
      return pair
  
  
 +def _model_usage_journal(self, run, loop):
 +    def append(fact):
++        if not loop.is_running():
++            return
 +        from concurrent.futures import Future
 +        written = Future()
 +        def persist():
@@ -2992,14 +2714,14 @@ index c7296d95cc01445479ce8b21e43c8ac716a662dd..c1b919d60c957b495fbe69ea8f55211b
 +            except Exception as error:
 +                written.set_exception(error)
 +        loop.call_soon_threadsafe(persist)
-+        written.result()
++        written.result(timeout=10.0)
 +    return append
 +
 +
  def _run_agent_sync(self, run: _RunLaunch, agent, approval_notify, *, _api_server):
      """Executor-thread body of one run; returns ``(result, usage, served_runtime)``."""
      from gateway.session_context import clear_session_vars
-@@ -935,36 +1032,108 @@ def _run_agent_sync(self, run: _RunLaunch, agent, approval_notify, *, _api_serve
+@@ -935,36 +1033,107 @@ def _run_agent_sync(self, run: _RunLaunch, agent, approval_notify, *, _api_serve
              _api_server._publish_turn_process_ownership(agent, effective_task_id)
              # Passed only when set: a human turn keeps today's call shape.
              author_kwargs = {"turn_author": run.turn_author} if run.turn_author is not None else {}
@@ -3008,9 +2730,8 @@ index c7296d95cc01445479ce8b21e43c8ac716a662dd..c1b919d60c957b495fbe69ea8f55211b
 -                task_id=effective_task_id, **author_kwargs)
 +            from gateway.session_context import bind_api_run_conversation, reset_api_run_conversation
 +            resets.append((bind_api_run_conversation(run.run_id, run.conversation_session_id), reset_api_run_conversation))
-+            from agent.model_usage import journal_context
++            from agent.model_usage import journal_context, origin_context
 +            resets.append((journal_context.set(_model_usage_journal(self, run, agent._native_run_loop)), journal_context.reset))
-+            from agent.model_usage import origin_context
 +            try:
 +                original = json.JSONDecoder().raw_decode(run.user_message)[0]
 +            except json.JSONDecodeError:
@@ -3069,11 +2790,7 @@ index c7296d95cc01445479ce8b21e43c8ac716a662dd..c1b919d60c957b495fbe69ea8f55211b
      """Approval-request bridge: redact, stamp the event envelope, park the run status, enqueue."""
 -    run_id, q, loop = run.run_id, run.queue, asyncio.get_running_loop()
 +    run_id, loop = run.run_id, asyncio.get_running_loop()
- 
--    def _approval_notify(approval_data: dict[str, Any]) -> None:
--        # Clients must never receive the raw flagged command (#48456): the shared builder redacts.
--        event = _api_server._approval_request_event(run_id, approval_data)
--        self._set_run_status(run_id, "waiting_for_approval", last_event="approval.request", approval=event)
++
 +    from tools.approval import list_gateway_approvals, register_gateway_settle
 +
 +    def _pending(data):
@@ -3088,10 +2805,13 @@ index c7296d95cc01445479ce8b21e43c8ac716a662dd..c1b919d60c957b495fbe69ea8f55211b
 +        pending = list_gateway_approvals(run.approval_session_key)
 +        if pending:
 +            self._set_run_status(run_id, "waiting_for_approval", last_event="approval.request", approval=_pending(pending[0]))
-         with suppress(Exception):
--            loop.call_soon_threadsafe(q.put_nowait, event)
++        with suppress(Exception):
 +            run.put_event(event)
-+
+ 
+-    def _approval_notify(approval_data: dict[str, Any]) -> None:
+-        # Clients must never receive the raw flagged command (#48456): the shared builder redacts.
+-        event = _api_server._approval_request_event(run_id, approval_data)
+-        self._set_run_status(run_id, "waiting_for_approval", last_event="approval.request", approval=event)
 +    def _settled(pending, reason, choice, confirmation):
 +        current = self._run_statuses.get(run_id)
 +        if current is None:
@@ -3107,7 +2827,8 @@ index c7296d95cc01445479ce8b21e43c8ac716a662dd..c1b919d60c957b495fbe69ea8f55211b
 +            if queued:
 +                fields["approval"] = _pending(queued[0])
 +        self._set_run_status(run_id, status, **fields)
-+        with suppress(Exception):
+         with suppress(Exception):
+-            loop.call_soon_threadsafe(q.put_nowait, event)
 +            run.put_event(_run_event(run_id, "approval.settled", **results[-1]))
 +
 +    def _approval_notify(approval_data: Dict[str, Any]) -> None:
@@ -3257,7 +2978,7 @@ index c7296d95cc01445479ce8b21e43c8ac716a662dd..c1b919d60c957b495fbe69ea8f55211b
 +    if status is None and (run_id not in self._run_streams or request.headers.get("X-Hermes-Run-Contract") == "hermes.run.v2"):
          return _run_not_found(_api_server._openai_error, run_id)
 +    if run_id not in self._run_streams:
-+        self._run_streams[run_id] = _RunStream()
++        self._run_streams[run_id], self._run_streams_created[run_id] = _RunStream(), time.time()
 +        self._run_streams[run_id].next_seq = status.get("seq", 0) + 1
      stream = self._run_streams[run_id]
 -    raw_last_seq = request.headers.get("Last-Event-ID") or request.query.get("last_seq")
@@ -3437,7 +3158,7 @@ index c7296d95cc01445479ce8b21e43c8ac716a662dd..c1b919d60c957b495fbe69ea8f55211b
      for run_id, status in list(self._run_statuses.items()):
 -        if (status.get("status") in {"completed", "failed", "cancelled"}
 +        task = self._active_run_tasks.get(run_id)
-+        if ((task is None or task.done()) and status.get("status") in {"completed", "failed", "cancelled"}
++        if ((task is None or task.done()) and status.get("status") in (TERMINAL_STATUSES | {"expired"})
                  and now - float(status.get("updated_at", 0) or 0) > self._RUN_STATUS_TTL):
              _forget_run(self, run_id, self._run_statuses, self._run_idempotency_ids)
 diff --git a/gateway/readiness.py b/gateway/readiness.py
@@ -3482,6 +3203,86 @@ index 2db32d7fea601f4ba3266adf0495035ed57362f3..fbe7ff32b6dcf2e14230dbc5e8ef7939
  
  
  @dataclasses.dataclass(frozen=True)
+diff --git a/gateway/run_notifications.py b/gateway/run_notifications.py
+index f0ca76d21623858d3a2926f91acb7b92c9fcb641..1a9c79148a641883374336a430a42909dcc078fe 100644
+--- a/gateway/run_notifications.py
++++ b/gateway/run_notifications.py
+@@ -781,14 +781,15 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
+                 return a
+         return None
+ 
+-    async def _self_post_api_server(self, adapter, synth_text: str, raw_sid: str, evt: dict) -> bool:
++    async def _self_post_api_server(self, adapter, synth_text: str, raw_sid: str, evt: dict, *, raise_not_accepted: bool = False) -> bool:
+         """Deliver to a non-push (api_server) session by raw session id.
+ 
+         Async-delegation completions are persisted as a durable delivery row — after the parent
+         turn's event.complete the CLIENT owns the next turn on this stateless surface, so never
+         self-post them as a new role=user prompt. Other watch events wake the session via self-post.
+         """
+-        from gateway.wake import deliver_wake, persist_delegation_delivery
++        from gateway.wake import WakeNotAccepted, deliver_wake, persist_delegation_delivery
++        from hermes_state_errors import SessionCompressionInProgressError, SessionTurnLeaseLostError
+         scope = contextlib.nullcontext()
+         if evt.get("type") == "async_delegation":
+             info = "Async delegation completion — persisting delivery row for api_server session %s (no wake turn)"
+@@ -817,6 +818,11 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
+                 await deliver()
+             return True
+         except Exception as e:
++            if evt.get("type") == "async_delegation" and isinstance(e, (SessionTurnLeaseLostError, SessionCompressionInProgressError)):
++                logger.info("Async delegation delivery deferred for busy session %s: %s", raw_sid, e)
++                if raise_not_accepted:
++                    raise WakeNotAccepted(str(e), reason="session_busy") from e
++                return False
+             logger.warning(fail, raw_sid, e)
+             return False
+ 
+@@ -883,7 +889,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
+             if raw_sid:
+                 adapter = self.adapters.get(Platform.API_SERVER)
+                 if adapter is not None and not adapter_supports_push(adapter):
+-                    return await self._self_post_api_server(adapter, synth_text, raw_sid, evt)
++                    return await self._self_post_api_server(adapter, synth_text, raw_sid, evt, raise_not_accepted=raise_not_accepted)
+                 logger.debug(
+                     "Deferring watch notification for raw session %s: no api_server adapter to self-post through",
+                     raw_sid,
+@@ -906,7 +912,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
+             # Non-push adapter (api_server): its chat_id IS the raw session id, so handle_message would
+             # key the wake under a build_session_key() that never matches — self-post instead.
+             raw_sid = str(evt.get("origin_session_id") or "").strip() or str(source.chat_id or "")
+-            return await self._self_post_api_server(adapter, synth_text, raw_sid, evt)
++            return await self._self_post_api_server(adapter, synth_text, raw_sid, evt, raise_not_accepted=raise_not_accepted)
+         try:
+             synth_text = _mark_internal_notification(synth_text)
+             metadata = _watch_notification_metadata(evt, source)
+@@ -1230,6 +1236,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
+         from tools.process_registry_notifications import should_surface_notification
+         if not should_surface_notification(evt):
+             return None  # Suppressed noise is terminal, not a consumed process result.
++        queued_evt = evt
++        queued_evt.pop("_watch_busy_defer", None)
+         identity = self._completion_delivery_identity(evt)
+         claim = self._CompletionClaim()
+         accepted = identity_claimed = refused = False
+@@ -1267,6 +1275,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
+             # ``dropped`` across restarts too (#141153); any other (restart wait, full FIFO, an owner
+             # not yet proven) is refunded and never drops a completion the owner will take later.
+             refused = not exc.permanent
++            if refused and exc.reason == "session_busy":
++                queued_evt["_watch_busy_defer"] = True
+             return False
+         finally:
+             if identity_claimed and not accepted:
+@@ -1636,6 +1646,9 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
+         The backoff only paces; the durable ledger decides when a row gives up (a permanent refusal
+         spends a delivery attempt there, so the count survives restarts) (#141153)."""
+         for evt in group:
++            if evt.pop("_watch_busy_defer", False):
++                evt["_watch_next_retry_at"] = 0.0
++                continue
+             step = int(evt.get("_watch_retry_step") or 0) + 1
+             evt["_watch_retry_step"] = step
+             evt["_watch_next_retry_at"] = _refusal_retry_at(step)
 diff --git a/gateway/run_shutdown.py b/gateway/run_shutdown.py
 index 9cc69130b559889b8e85104e5df906ac5032dfdb..5f6bfc7150d33018bbd31891903bae7970d09d6c 100644
 --- a/gateway/run_shutdown.py

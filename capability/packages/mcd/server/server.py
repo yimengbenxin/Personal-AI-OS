@@ -6,8 +6,15 @@ import json
 import os
 from pathlib import Path
 
+from capability.sdk.python.streamable_http import (
+    McpToolResultError,
+    call_streamable_http_mcp,
+    classify_business_error,
+    classify_mcp_error,
+)
 from capability.sdk.python.yimi_receipt import effect, receipt, unknown_fact, value
 
+AUTH_DETAIL = '请在 https://open.mcd.cn/mcp 登录并激活 MCP Token。'
 OPERATIONS = ('describe', 'query-nearby-stores', 'delivery-query-stores', 'query-meals',
               'query-meal-detail', 'query-store-coupons', 'query-promotions',
               'calculate-price', 'query-order', 'order-list', 'prepare-order')
@@ -23,17 +30,7 @@ def public_data(data):
 
 
 async def official_call(url, headers, operation, arguments):
-    from mcp import ClientSession
-    from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
-
-    async with create_mcp_http_client(headers=headers) as client:
-        client.follow_redirects = False
-        async with streamable_http_client(url, http_client=client) as streams:
-            async with ClientSession(*streams[:2]) as session:
-                await session.initialize()
-                if operation == 'describe':
-                    return await session.list_tools()
-                return await session.call_tool(operation, arguments)
+    return await call_streamable_http_mcp(url, headers, operation, arguments)
 
 
 async def remote(operation, arguments, token):
@@ -47,7 +44,7 @@ async def remote(operation, arguments, token):
         return listing
     result = result.model_dump(by_alias=True, exclude_none=True)
     if result['isError']:
-        return None
+        raise McpToolResultError(result)
     if 'structuredContent' in result:
         return result['structuredContent']
     if len(result['content']) != 1 or result['content'][0]['type'] != 'text':
@@ -73,13 +70,17 @@ def query(operation, arguments, payment_intent=None, quote_receipt_ref=None):
         token = ''
     if not token:
         return receipt('waiting', status={'reason_code': 'CREDENTIAL_NOT_CONFIGURED'},
-            next={'waiting_on':'owner', 'waiting_detail':'请在 https://open.mcd.cn/mcp 登录并激活 MCP Token。'})
+            next={'waiting_on':'owner', 'waiting_detail':AUTH_DETAIL})
     if operation == 'prepare-order':
         if not payment_intent or not quote_receipt_ref:
             return receipt('waiting', status={'reason_code':'MCD_QUOTE_REQUIRED'},
                 next={'waiting_on':'owner', 'waiting_detail':'需要付款意图与平台报价回执。'})
         return asyncio.run(create_order(arguments, quote_receipt_ref, token))
-    result = asyncio.run(remote(operation, arguments, token))
+    try:
+        result = asyncio.run(remote(operation, arguments, token))
+    except Exception as error:
+        return classify_mcp_error(error, auth_detail=AUTH_DETAIL, service_prefix='MCD', redact=(token,),
+            transport_unknowns=(unknown_fact('result', '官方服务连接超时或中断。'),))
     if operation == 'query-order':
         content = ([{'key':'mcd:query-order', 'text':json.dumps(public_data(result['data']), ensure_ascii=False), 'provenance':'observed'}]
                    if isinstance(result, dict) and result.get('success') is True and 'data' in result else [])
@@ -97,8 +98,8 @@ def query(operation, arguments, payment_intent=None, quote_receipt_ref=None):
             unknowns=[unknown_fact('result', '官方服务未返回可识别的业务结果。')])
     if not result['success']:
         message = result.get('message') or result.get('msg')
-        content = [{'key':'mcd:error', 'text':message[:300], 'provenance':'observed'}] if isinstance(message, str) and message else []
-        return receipt('failed', status={'reason_code':'MCD_REQUEST_FAILED'}, content=content)
+        return classify_business_error(result, auth_detail=AUTH_DETAIL, service_prefix='MCD',
+            detail_text=message if isinstance(message, str) else '', redact=(token,))
     data = result.get('data')
     if operation == 'calculate-price':
         price = data.get('price') if isinstance(data, dict) else None
@@ -114,7 +115,16 @@ def query(operation, arguments, payment_intent=None, quote_receipt_ref=None):
 
 async def create_order(arguments, quote_receipt_ref, token):
     """Create exactly once. The platform owns quote admission and amount comparison."""
-    result = await remote('create-order', arguments, token)
+    try:
+        result = await remote('create-order', arguments, token)
+    except Exception as error:
+        return classify_mcp_error(error, auth_detail=AUTH_DETAIL, service_prefix='MCD', redact=(token,),
+            transport_state='unknown', transport_reason='MCD_ORDER_UNCONFIRMED', retry='forbidden',
+            transport_unknowns=(unknown_fact('order', '请查询订单，切勿重复建单。'),))
+    if isinstance(result, dict) and result.get('success') is False and not (isinstance(result.get('data'), dict) and result['data'].get('orderId')):
+        message = result.get('message') or result.get('msg')
+        return classify_business_error(result, auth_detail=AUTH_DETAIL, service_prefix='MCD',
+            detail_text=message if isinstance(message, str) else '', redact=(token,))
     data = result.get('data') if isinstance(result, dict) and result.get('success') is True else None
     order_id = data.get('orderId') if isinstance(data, dict) else None
     if not isinstance(order_id, str) or not order_id:

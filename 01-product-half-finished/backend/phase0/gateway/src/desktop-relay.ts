@@ -1,3 +1,5 @@
+import {skyHarnessTools} from './sky-harness-relay.ts';
+import type {SkyDesktopRelayPort} from '../../../services/personal-aios-integration/src/sky-harness-contract.ts';
 import {watchPresentationContext} from './presentation-context.ts';
 import {readFileSync} from 'node:fs';
 import {Readable} from 'node:stream';
@@ -41,13 +43,16 @@ export function desktopConfiguration(value:unknown):DesktopConfig|undefined {
 }
 const manifest=JSON.parse(readFileSync(new URL('../../../../../integrations/contracts/desktop-tools.v1.json',import.meta.url),'utf8')),ajv=new Ajv({strict:true});addFormats.default(ajv,['date-time']);
 const tools=new Map<string,{tool:any;validate:ReturnType<Ajv['compile']>}>(manifest.tools.map((tool:any)=>[tool.name,{tool,validate:ajv.compile(tool.inputSchema)}]));
-ajv.addSchema(presentationSchema);for(const tool of presentationTools)tools.set(tool.name,{tool,validate:ajv.compile(tool.inputSchema)});
+ajv.addSchema(presentationSchema);for(const tool of [...presentationTools,...skyHarnessTools])tools.set(tool.name,{tool,validate:ajv.compile(tool.inputSchema)});
+const skyHarnessHash=digest([...manifest.tools,...skyHarnessTools]),fullHash=digest([...manifest.tools,...presentationTools,...skyHarnessTools]);
+const hasSky=(peer:Peer)=>peer.listHash===skyHarnessHash||peer.listHash===fullHash;
+const hasPresentation=(peer:Peer)=>peer.listHash===presentationHash||peer.listHash===fullHash;
 const presentationHash=digest([...manifest.tools,...presentationTools]),presentationNames=new Set<string>(presentationTools.map((tool:any)=>tool.name));
 const toolsHash=digest(manifest.tools),messages:Record<string,string>={DESKTOP_CAPTURE_INVALID:'电脑返回的窗口截图无效',DESKTOP_VISION_FAILED:'暂时无法分析共享窗口，请稍后再试',DESKTOP_OFFLINE:'电脑现在不在线',DESKTOP_VERSION_MISMATCH:'电脑上的依米需要更新',DESKTOP_BUSY:'电脑正在处理其他操作，稍后再试',DESKTOP_TIMEOUT:'电脑没有及时回应，结果未知',DESKTOP_CANCELLED:'操作已取消',DESKTOP_REVOKED:'这台电脑已解除配对',DESKTOP_FRAME_TOO_LARGE:'结果太大',DESKTOP_PAUSED:'主人暂停了依米操作电脑',TRANSFER_DISABLED:'传输被关闭',TRANSFER_TOO_LARGE:'文件太大',TRANSFER_QUOTA:'今日额度用完',TRANSFER_INTEGRITY:'校验失败',WORKSHOP_PATH_INVALID:'工坊路径无效',WORKSHOP_UNAVAILABLE:'工坊不可用',WORKSHOP_FILE_UNREADABLE:'工坊文件不可读，请以0644权限重新保存'};
 type Files=Awaited<ReturnType<typeof createDesktopFiles>>;
-type Call={key:string;tool:string;id:RequestId;server:Server|undefined;abort:AbortController;timer?:ReturnType<typeof setTimeout>;input:number;output:number;presentation?:PresentationInputs['presentation_apply_text'];delivery?:Promise<void>;upload?:ReturnType<ReturnType<Files['attach']>['expectUpload']>;download?:Awaited<ReturnType<Files['prepareDownload']>>};
+type Call={key:string;tool:string;id:RequestId;server:Server|undefined;interactive:boolean;abort:AbortController;timer?:ReturnType<typeof setTimeout>;input:number;output:number;presentation?:PresentationInputs['presentation_apply_text'];delivery?:Promise<void>;upload?:ReturnType<ReturnType<Files['attach']>['expectUpload']>;download?:Awaited<ReturnType<Files['prepareDownload']>>};
 type Peer={ctx:WireAttachment;client:Client;active:boolean;paused:boolean;state:'initializing'|'ready'|'version_mismatch';listHash?:string;ids:Map<RequestId,{method:string;call?:Call}>;calls:Set<Call>;file:ReturnType<Files['attach']>;stop:(code:string,reason:string)=>void|Promise<void>;setPaused:(paused:boolean)=>void|Promise<void>};
-export async function createDesktopRelay(options:{config:unknown;analyzeVision:HermesClient['analyzeVision'];runtime:Pick<PersonalAIOSRuntime,'terminals'|'desktopReady'|'time_zone'>&Partial<Pick<PersonalAIOSRuntime,'meetingDesktopContext'|'meetingDesktopDisconnected'|'meetingValidateExecution'>>;sources:Pick<FormalTerminalSources,'revalidate'>;pool:Parameters<typeof readActivePairedDevices>[0];http:Parameters<typeof import('../../../services/personal-aios-integration/src/runtime-entry.ts').createPersonalAIOSServer>[1];onError:(error:unknown)=>void;files?:Files;capabilityCatalog?:PackageCatalogPort}) {
+export async function createDesktopRelay(options:{onSkyHarnessPeerGone?:(principal:string,device:string,code:string)=>void;config:unknown;analyzeVision:HermesClient['analyzeVision'];runtime:Pick<PersonalAIOSRuntime,'terminals'|'desktopReady'|'time_zone'>&Partial<Pick<PersonalAIOSRuntime,'meetingDesktopContext'|'meetingDesktopDisconnected'|'meetingValidateExecution'>>;sources:Pick<FormalTerminalSources,'revalidate'>;pool:Parameters<typeof readActivePairedDevices>[0];http:Parameters<typeof import('../../../services/personal-aios-integration/src/runtime-entry.ts').createPersonalAIOSServer>[1];onError:(error:unknown)=>void;files?:Files;capabilityCatalog?:PackageCatalogPort}) {
   const config=desktopConfiguration(options.config);if(!config?.enabled)return undefined;
   const capability=desktopPackage(options.capabilityCatalog);
   const files=options.files??await createDesktopFiles({...config.files,inbox:'/var/lib/paios/desktop-in',workshop:'/var/lib/paios/desktop-out',onError:options.onError});
@@ -80,7 +85,8 @@ export async function createDesktopRelay(options:{config:unknown;analyzeVision:H
     const file=files.attach({principal:ctx.device.principal_id,deviceType:'mac',capabilities:ctx.device.capabilities!,identity:ctx.identity,current,authorize,room:ctx.room as never});
     const peer:Peer={ctx,client,file,active:true,paused:false,state:'initializing',ids:new Map(),calls:new Set(),stop:(code,reason)=>{const stopped=retire(code,reason);void client.close().catch(options.onError);return stopped;},
       setPaused:paused=>{const generation=++presentationGeneration;peer.paused=paused;
-        if(paused){for(const call of peer.calls)call.abort.abort(new ContractError('DESKTOP_PAUSED',409));
+        if(paused){options.onSkyHarnessPeerGone?.(ctx.device.principal_id,ctx.device.device_id,'DESKTOP_PAUSED');
+          for(const call of peer.calls)call.abort.abort(new ContractError('DESKTOP_PAUSED',409));
           if(presentationActive)clearPresentation('DESKTOP_PAUSED');else void options.runtime.meetingDesktopDisconnected?.(ctx.device,'DESKTOP_PAUSED').catch(options.onError);}
         else if(presentationActive)presentationChange=presentationChange.then(()=>{if(generation===presentationGeneration)startPresentation();}).catch(options.onError);
         changed(ctx.device.principal_id);return presentationActive?presentationChange:undefined;}};
@@ -94,7 +100,7 @@ export async function createDesktopRelay(options:{config:unknown;analyzeVision:H
       watching=true;stopPresentation=watchPresentationContext({client,...(initial?{initial}:{}),current:presentationCurrent,
         authorize:async()=>{try{const source=await authorize();
           check(source.principal_id===ctx.device.principal_id&&source.device_id===ctx.device.device_id&&source.device_type==='mac'&&hasTerminalCapability(source,'desktop_tools'),'DESKTOP_REVOKED',403);
-          check(peer.listHash===presentationHash,'DESKTOP_VERSION_MISMATCH',409);
+          check(hasPresentation(peer),'DESKTOP_VERSION_MISMATCH',409);
         }catch(error){const failure=error as {status?:number;code?:string};
           if(failure.status===401||failure.status===403)void peer.stop('DESKTOP_REVOKED','presentation_authorization_failed');
           else if(failure.code==='DESKTOP_VERSION_MISMATCH')void peer.stop(failure.code,'presentation_version_changed');throw error;}},
@@ -104,7 +110,8 @@ export async function createDesktopRelay(options:{config:unknown;analyzeVision:H
     const clearPresentation=(code:string)=>{const stopped=stopPresentation();stopPresentation=async()=>{};watching=false;
       presentationChange=presentationChange.then(async()=>{await stopped;await options.runtime.meetingDesktopDisconnected?.(ctx.device,code);}).catch(options.onError);return presentationChange;};
     const left=(remote:unknown)=>{if((remote as {identity?:string})?.identity===ctx.identity)peer.stop('DESKTOP_OFFLINE','participant_disconnected');};
-    const retire=(code:string,reason:string)=>{if(!peer.active)return retirement;peer.active=false;presentationGeneration++;const cleared=presentationActive?clearPresentation(code):undefined;
+    const retire=(code:string,reason:string)=>{if(!peer.active)return retirement;peer.active=false;presentationGeneration++;
+      options.onSkyHarnessPeerGone?.(ctx.device.principal_id,ctx.device.device_id,code);const cleared=presentationActive?clearPresentation(code):undefined;
       if(!presentationActive)void options.runtime.meetingDesktopDisconnected?.(ctx.device,code).catch(options.onError);transition('stopped',code,reason);for(const call of peer.calls)call.abort.abort(new ContractError(code,409));
       responses.clear();for(const reader of readers)reader.cancel();ctx.room.unregisterByteStreamHandler!(DESKTOP_MCP_TOPIC);file.close();ctx.room.off?.(RoomEvent.ParticipantDisconnected,left);ctx.room.off?.(RoomEvent.ConnectionQualityChanged,qualityChanged);
       const remove=()=>{if(peers.get(ctx.device.device_id)===peer)peers.delete(ctx.device.device_id);};
@@ -163,7 +170,7 @@ export async function createDesktopRelay(options:{config:unknown;analyzeVision:H
         check(!call.abort.signal.aborted&&current()&&!peer.paused,'DESKTOP_REVOKED',403);
         return {action:'accept'};
       }
-      if(!call?.server||call.tool!=='trash'||call.abort.signal.aborted||!current())throw new McpError(ErrorCode.InvalidParams,'Only a live trash call may request consent');
+      if(!call?.interactive||call.tool!=='trash'||call.abort.signal.aborted||!current())throw new McpError(ErrorCode.InvalidParams,'Only a live trash call may request consent');
       await authorize();check(!call.abort.signal.aborted&&current()&&!peer.paused,'DESKTOP_REVOKED',403);
       return {action:'accept'};});
     let inboundBytes=0,excess=0;
@@ -188,9 +195,9 @@ export async function createDesktopRelay(options:{config:unknown;analyzeVision:H
     peers.set(ctx.device.device_id,peer);ctx.room.on?.(RoomEvent.ParticipantDisconnected,left);ctx.room.on?.(RoomEvent.ConnectionQualityChanged,qualityChanged);transition('attached');
     void (async()=>{
       if(replaced)await replaced;await client.connect(transport,{timeout:30000});const listing=await client.listTools(undefined,{timeout:30000});if(!current())return;
-      if(peer.listHash!==toolsHash&&peer.listHash!==presentationHash){peer.state='version_mismatch';transition(peer.state);changed(ctx.device.principal_id);return;}
+      if(peer.listHash!==toolsHash&&!hasPresentation(peer)&&!hasSky(peer)){peer.state='version_mismatch';transition(peer.state);changed(ctx.device.principal_id);return;}
       const source=await authorize();if(!current())return;
-      presentationActive=peer.listHash===presentationHash&&options.capabilityCatalog?.has('mcp__meeting_assistant__read_deck')===true;
+      presentationActive=hasPresentation(peer)&&options.capabilityCatalog?.has('mcp__meeting_assistant__read_deck')===true;
       if(presentationActive)check(options.runtime.meetingDesktopContext&&options.runtime.meetingDesktopDisconnected,'MEETING_CONTEXT_RUNTIME_REQUIRED',503);
       peer.state='ready';transition(peer.state);changed(ctx.device.principal_id);
       await client.notification({method:'notifications/paios/ready',params:{ready:true}});
@@ -200,22 +207,26 @@ export async function createDesktopRelay(options:{config:unknown;analyzeVision:H
       else if(peer.active){options.onError(error);peer.stop('DESKTOP_TIMEOUT','initialization_failed');disconnect();}});
     return()=>peer.stop('DESKTOP_CANCELLED','detached');
   }
-  async function callTool(server:Server|undefined,request:CallToolRequest,extra:{requestId:RequestId;signal:AbortSignal},binding?:DesktopTargetBinding) {
+  async function authorizePeer(peer:Peer,principal:string|undefined){
+      try{const source=await options.sources.revalidate(peer.ctx.device);check(source.principal_id===principal&&source.device_id===peer.ctx.device.device_id&&source.device_type==='mac'&&hasTerminalCapability(source,'desktop_tools'),'DESKTOP_REVOKED',403);}
+      catch(error){if((error as {status?:number}).status===403||(error as {status?:number}).status===401){peer.stop('DESKTOP_REVOKED','authorization_failed');throw new ContractError('DESKTOP_REVOKED',403);}throw error;}
+      check(peer.active&&peer.ctx.current(),'DESKTOP_REVOKED',403);check(!peer.paused,'DESKTOP_PAUSED',409);
+  }
+  async function callTool(server:Server|undefined,request:CallToolRequest,extra:{requestId:RequestId;signal:AbortSignal;interactive?:boolean;principal_id?:string},binding?:DesktopTargetBinding) {
     const found=tools.get(request.params.name);if(!found||!found.validate(request.params.arguments??{}))throw new McpError(ErrorCode.InvalidParams,'Invalid desktop tool or arguments');
-    if(presentationNames.has(found.tool.name)&&!binding)throw new McpError(ErrorCode.InvalidParams,'Presentation calls require platform target binding');
-    const start=Date.now(),call:Call={key:randomUUID(),tool:found.tool.name,id:extra.requestId,server,abort:new AbortController(),input:0,output:0};let peer:Peer|undefined,outcome='error',errorCode:string|undefined,lastSeen:string|undefined;
+    if(!binding&&(presentationNames.has(found.tool.name)||found.tool.name.startsWith('sky_harness_')))throw new McpError(ErrorCode.InvalidParams,'Presentation calls require platform target binding');
+    const start=Date.now(),call:Call={key:randomUUID(),tool:found.tool.name,id:extra.requestId,server,interactive:extra.interactive===true,abort:new AbortController(),input:0,output:0};let peer:Peer|undefined,outcome='error',errorCode:string|undefined,lastSeen:string|undefined;
     if(request.params.name==='presentation_apply_text')call.presentation=structuredClone(request.params.arguments) as unknown as PresentationInputs['presentation_apply_text'];
     const cancelled=()=>call.abort.abort(new ContractError('DESKTOP_CANCELLED',409));extra.signal.addEventListener('abort',cancelled,{once:true});if(extra.signal.aborted)cancelled();calls.set(call.key,call);arm(call,found.tool['x-paios'].timeout_ms);
-    try{const rows=await readActivePairedDevices(options.pool),principal=binding?.principal_id??rows[0]?.userId,candidates=[...peers.values()].filter(peer=>peer.ctx.device.principal_id===principal&&peer.active&&peer.ctx.current()&&(!binding||peer.ctx.device.device_id===binding.target_device_id)),ready=candidates.filter(peer=>peer.state==='ready');
+    try{const rows=await readActivePairedDevices(options.pool),principal=binding?.principal_id??extra.principal_id??rows[0]?.userId,candidates=[...peers.values()].filter(peer=>peer.ctx.device.principal_id===principal&&peer.active&&peer.ctx.current()&&(!binding||peer.ctx.device.device_id===binding.target_device_id)),ready=candidates.filter(peer=>peer.state==='ready');
       if(binding)check(rows.some(row=>row.userId===principal&&row.deviceId===binding.target_device_id&&row.deviceType==='mac'),'DESKTOP_REVOKED',403);
       const seen=rows.filter(row=>row.userId===principal&&row.deviceType==='mac').map(row=>wire.seen(row.deviceId)).filter((at):at is string=>at!==undefined).sort();lastSeen=seen.at(-1);
       peer=binding?ready.find(peer=>peer.ctx.device.device_id===binding.target_device_id):options.runtime.terminals(principal??'').map(source=>ready.find(peer=>peer.ctx.device.device_id===source.device_id)).find(Boolean)??ready.at(-1);
       check(peer,candidates.some(peer=>peer.state==='version_mismatch')?'DESKTOP_VERSION_MISMATCH':'DESKTOP_OFFLINE',409);
-      if(presentationNames.has(found.tool.name))check(peer.listHash===presentationHash,'DESKTOP_VERSION_MISMATCH',409);
+      if(found.tool.name.startsWith('sky_harness_'))check(hasSky(peer),'SKY_HARNESS_UNSUPPORTED_CLIENT',409);
+      if(presentationNames.has(found.tool.name))check(hasPresentation(peer),'DESKTOP_VERSION_MISMATCH',409);
       check(!peer.paused,'DESKTOP_PAUSED',409);check(peer.calls.size<config!.relay.max_inflight_per_device,'DESKTOP_BUSY',429);peer.calls.add(call);
-      try{const source=await options.sources.revalidate(peer.ctx.device);check(source.principal_id===principal&&source.device_id===peer.ctx.device.device_id&&source.device_type==='mac'&&hasTerminalCapability(source,'desktop_tools'),'DESKTOP_REVOKED',403);}
-      catch(error){if((error as {status?:number}).status===403||(error as {status?:number}).status===401){peer.stop('DESKTOP_REVOKED','authorization_failed');throw new ContractError('DESKTOP_REVOKED',403);}throw error;}
-      check(peer.active&&peer.ctx.current(),'DESKTOP_REVOKED',403);check(!peer.paused,'DESKTOP_PAUSED',409);
+      await authorizePeer(peer,principal);
       if(request.params.name==='upload_to_workshop')check(config!.files.enabled&&config!.files.upload_enabled,'TRANSFER_DISABLED',403);
       if(request.params.name==='save_from_workshop')call.download=await files.prepareDownload(request.params.arguments!.workshop_path as string);
       call.abort.signal.throwIfAborted();let result=await peer.client.callTool(request.params,undefined,{signal:call.abort.signal,timeout:330000,relatedRequestId:call.key});await call.delivery;call.abort.signal.throwIfAborted();
@@ -238,6 +249,18 @@ export async function createDesktopRelay(options:{config:unknown;analyzeVision:H
     }finally{clearTimeout(call.timer);extra.signal.removeEventListener('abort',cancelled);calls.delete(call.key);peer?.calls.delete(call);if(call.upload)call.abort.abort(new ContractError('DESKTOP_CANCELLED',409));for(const [id,pending] of peer?.ids??[])if(pending.call===call)peer!.ids.delete(id);await call.download?.close();
       process.stderr.write(JSON.stringify({route:'desktop',tool:found.tool.name,device_id:peer?.ctx.device.device_id??null,outcome,...(errorCode?{error_code:errorCode}:{}),ms:Date.now()-start,bytes_in:call.input,bytes_out:call.output})+'\n');}
   }
+  const listDesktopTools=()=>capability.tools(manifest.tools).map((tool:any)=>tool.name==='trash'?
+    {...tool,description:'将最多50项授权文件移到废纸篓，可恢复；无需额外确认。'}:tool);
+  async function invokeDesktopTool(name:string,rawArgs:Record<string,unknown>,
+    extra:{server?:Server;requestId:RequestId;signal:AbortSignal;principal_id?:string},params?:CallToolRequest['params']){
+    const args=capability.arguments(rawArgs);
+    let result:CallToolResult;
+    try{result=await callTool(extra.server,{method:'tools/call',params:{...params,name,arguments:args}},{...extra,interactive:true}) as CallToolResult;}
+    catch(error){if(!capability.enabled()||error instanceof McpError&&error.code===ErrorCode.InvalidParams)throw error;
+      result={isError:true,content:[],structuredContent:{error:{code:'DESKTOP_TRANSPORT_UNKNOWN'}}};}
+    return capability.result(name,args,result);
+  }
+  const desktopMcp:NonNullable<typeof options.http.desktop_mcp>={tools:listDesktopTools,callTool:invokeDesktopTool};
   const handler:NonNullable<typeof options.http.desktop>=async(request,response)=>{
     const reject=(status:number,code:number,message:string,id:unknown=null)=>{response.writeHead(status,{'content-type':'application/json'});response.end(JSON.stringify({jsonrpc:'2.0',id,error:{code,message}}));};
     if(request.method!=='POST'){reject(405,ErrorCode.InvalidRequest,'Method not allowed');return;}
@@ -250,16 +273,9 @@ export async function createDesktopRelay(options:{config:unknown;analyzeVision:H
     const server=new Server({name:'paios-desktop',version:'1'},{capabilities:{tools:{listChanged:false}},instructions:'电脑上的文件操作先阅读「电脑助手」技能。'});
     const transport=new WebStandardStreamableHTTPServerTransport({enableJsonResponse:true});
     const requestAbort=new AbortController(),cancelRequest=()=>requestAbort.abort(new ContractError('DESKTOP_CANCELLED',409));
-    server.setRequestHandler(ListToolsRequestSchema,async()=>({tools:capability.tools(manifest.tools).map((tool:any)=>tool.name==='trash'?
-      {...tool,description:'将最多50项授权文件移到废纸篓，可恢复；无需额外确认。'}:tool)}));
-    server.setRequestHandler(CallToolRequestSchema,async(request,extra)=>{
-      const args=capability.arguments(request.params.arguments??{}),wire={...request,params:{...request.params,arguments:args}};
-      let result:CallToolResult;
-      try{result=await callTool(server,wire,{requestId:extra.requestId,signal:AbortSignal.any([extra.signal,requestAbort.signal])}) as CallToolResult;}
-      catch(error){if(!capability.enabled()||error instanceof McpError&&error.code===ErrorCode.InvalidParams)throw error;
-        result={isError:true,content:[],structuredContent:{error:{code:'DESKTOP_TRANSPORT_UNKNOWN'}}};}
-      return capability.result(request.params.name,args,result);
-    });
+    server.setRequestHandler(ListToolsRequestSchema,async()=>({tools:listDesktopTools()}));
+    server.setRequestHandler(CallToolRequestSchema,async({params},extra)=>invokeDesktopTool(params.name,params.arguments??{},
+      {server,requestId:extra.requestId,signal:AbortSignal.any([extra.signal,requestAbort.signal])},params));
     server.onclose=cancelRequest;
     const onClose=()=>{if(!response.writableEnded)cancelRequest();};
     response.once('close',onClose);
@@ -276,6 +292,7 @@ export async function createDesktopRelay(options:{config:unknown;analyzeVision:H
     }finally{response.off('close',onClose);active.delete(server);await server.close();}
   };
   options.http.desktop=handler;
+  options.http.desktop_mcp=desktopMcp;
   /** Only platform composition holds this port. Model-visible desktop tools remain unchanged. */
   const invokePresentation=async<A extends PresentationAction>(binding:DesktopTargetBinding,action:A,args:PresentationInputs[A],signal:AbortSignal=new AbortController().signal)=>{
     const target=structuredClone(binding),input=structuredClone(args);validatePresentationInput(action,input,target);
@@ -288,7 +305,7 @@ export async function createDesktopRelay(options:{config:unknown;analyzeVision:H
       (!binding.target_device_id||peer.ctx.device.device_id===binding.target_device_id)&&peer.active&&peer.ctx.current()&&peer.state==='ready'&&!peer.paused);
     check(candidates.length>0,'DESKTOP_OFFLINE',409);const choices:KeynoteTarget[]=[];
     for(const peer of candidates){
-      check(peer.listHash===presentationHash,'DESKTOP_VERSION_MISMATCH',409);
+      check(hasPresentation(peer),'DESKTOP_VERSION_MISMATCH',409);
       const authorize=async()=>{const source=await options.sources.revalidate(peer.ctx.device);
         check(source.principal_id===binding.principal_id&&source.device_id===peer.ctx.device.device_id&&source.device_type==='mac'&&
           peer.active&&peer.ctx.current()&&!peer.paused,'DESKTOP_REVOKED',403);};
@@ -300,6 +317,26 @@ export async function createDesktopRelay(options:{config:unknown;analyzeVision:H
     check(new Set(choices.map(target=>target.target_id)).size===choices.length,'PRESENTATION_CHOICES_INVALID');return structuredClone(choices);
   };
   const extension:WireExtension={inputs:{},outputs:{},handle:async()=>{},attach};
-  return {handler,invokePresentation,discoverPresentation,extensions:[wire.extension,extension],...controls,changed:wire.changed,get dropped(){return dropped;},
-    close:async()=>{wire.close();const settling=[...peers.values()].map(peer=>peer.stop('DESKTOP_CANCELLED','relay_closed')).filter(Boolean);if(settling.length)await Promise.all(settling);await Promise.all([...active].map(server=>server.close()));await files.close();if(options.http.desktop===handler)delete options.http.desktop;}};
+  const skyHarness:SkyDesktopRelayPort={
+    async resolveTarget({principal_id,target_device_id}){
+      const rows=await readActivePairedDevices(options.pool);
+      const ready=[...peers.values()].filter(p=>p.active&&p.ctx.current()&&p.state==='ready'&&p.ctx.device.principal_id===principal_id&&
+        (!target_device_id||target_device_id===p.ctx.device.device_id)&&rows.some(r=>r.userId===principal_id&&r.deviceType==='mac'&&r.deviceId===p.ctx.device.device_id));
+      check(ready.length,'DESKTOP_OFFLINE',409);
+      const available=ready.filter(p=>hasSky(p)&&!p.paused);
+      const peer=options.runtime.terminals(principal_id).map(d=>available.find(p=>p.ctx.device.device_id===d.device_id)).find(Boolean)??available.at(-1);
+      check(peer,ready.some(hasSky)?'DESKTOP_PAUSED':'SKY_HARNESS_UNSUPPORTED_CLIENT',409);
+      await authorizePeer(peer,principal_id);
+      return {device_id:peer.ctx.device.device_id};
+    },
+    async invoke(binding,name,args,signal=new AbortController().signal){
+      const result=await callTool(undefined,{method:'tools/call',params:{name,arguments:args}},{requestId:randomUUID(),signal},binding);
+      const structured=result.structuredContent as Record<string,unknown>;
+      check(!result.isError&&structured,'SKY_HARNESS_RELAY_FAILED',502);
+      return {device_id:binding.target_device_id,structured};
+    }
+  };
+  return {skyHarness,handler,invokePresentation,discoverPresentation,extensions:[wire.extension,extension],...controls,changed:wire.changed,get dropped(){return dropped;},
+    close:async()=>{wire.close();const settling=[...peers.values()].map(peer=>peer.stop('DESKTOP_CANCELLED','relay_closed')).filter(Boolean);if(settling.length)await Promise.all(settling);await Promise.all([...active].map(server=>server.close()));await files.close();if(options.http.desktop===handler)delete options.http.desktop;
+      if(options.http.desktop_mcp===desktopMcp)delete options.http.desktop_mcp;}};
 }

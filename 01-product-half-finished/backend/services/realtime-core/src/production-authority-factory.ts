@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: core
+ * responsibility: Compose production owner ports, the realtime session service and its public projection.
+ * invariants: The projection and current binding lookup share one service and readiness source.
+ * forbidden: Do not construct a second session authority for lookups.
+ * entry_usage: Call createProductionAuthorityFactory(options) and use its assertReady and close lifecycle.
+ */
 import type { CurrentBindingLookup, RealtimeCurrentBindingProjection } from "./types.ts";
 import { PublicControlProjection, type PublicControlProjectionPort } from "./public-control-projection.ts";
 import { RealtimeSessionService } from "./realtime-session-service.ts";

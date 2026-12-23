@@ -1,3 +1,4 @@
+import {scope,TEST_HANG_TIMEOUT_MS} from './support/harness.ts';
 import {waitForCondition} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -14,7 +15,7 @@ import { EVENT_SCHEMA,sha256 } from '../src/contracts.ts';
 import { policy } from './sealed-replay-check.ts';
 import type { NativeRun } from './native-source-fixture.ts';
 const now='2026-10-01T00:00:00.000Z';
-test('retired native run delivers once while receipt coverage is pending',{timeout:60000},async t=>{
+test('retired native run delivers once while receipt coverage is pending',{timeout:2*TEST_HANG_TIMEOUT_MS},async t=>{
   const root=await fs.mkdtemp(join(tmpdir(),'paios-retired-before-seal-')),storage=new PosixStorage(root);
   const bound=Promise.withResolvers<void>(),entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>(),delivered=Promise.withResolvers<void>();
   const run:NativeRun={run_id:'retired',session_id:'session',conversation_session_id:'session',status:'running',output:'original final reply'};
@@ -28,7 +29,7 @@ test('retired native run delivers once while receipt coverage is pending',{timeo
   // Explicit result finalization is supported without the optional automatic terminal owner.
   const runtime=new PersonalAIOSRuntime({storage,archive:new RawArchive(storage,8192),admission,native,output,devices,skill:'fixed',max_read_bytes:8192});
   let sealing:Promise<unknown>|undefined;const errors:unknown[]=[],received:string[]=[];
-  t.after(async()=>{release.resolve();await sealing;await runtime.close();await fs.rm(root,{recursive:true,force:true});});
+  scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{release.resolve();await sealing;await runtime.close();});
   const source=await runtime.authenticate('fixture'),{processed_event:d}=await runtime.submit({schema_version:EVENT_SCHEMA,event_id:'retired',
     device_id:'mac',device_type:'mac',captured_at:now,source:{channel:'text'},media_type:'text',mime:'text/plain;charset=utf-8',
     representation:'uploaded_original',payload:Buffer.from('request')},source,'session',true);
@@ -47,7 +48,7 @@ test('retired native run delivers once while receipt coverage is pending',{timeo
   assert.deepEqual(received,[run.output]);assert.deepEqual(errors,[]);
 });
 for(const kind of ['chat','errand','payment-disabled','publication-failure','close','result-hold'] as const)
-test(`bound admission snapshots precede fast formal result despite held transport: ${kind}`,{timeout:60000},async t=>{
+test(`bound admission snapshots precede fast formal result despite held transport: ${kind}`,{timeout:2*TEST_HANG_TIMEOUT_MS},async t=>{
   const root=await fs.mkdtemp(join(tmpdir(),'paios-admission-order-'));
   const storage=new PosixStorage(root),created=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
   const resultRelease=Promise.withResolvers<void>();
@@ -69,7 +70,7 @@ test(`bound admission snapshots precede fast formal result despite held transpor
   const errors:unknown[]=[],admission=new RunAdmission(storage,native,{...policy,max_pending_events:kind==='errand'?2:1});
   runtime=new PersonalAIOSRuntime({storage,archive:new RawArchive(storage,8192),admission,native,devices,skill:'fixed',max_read_bytes:8192,
     output:new OutputAuthority(storage,{listRunReceipts:async()=>({sources:[]})}),automatic_output:{onError:e=>errors.push(e)}});
-  t.after(async()=>{created.resolve();release.resolve();resultRelease.resolve();await runtime.close();await fs.rm(root,{recursive:true,force:true});});
+  scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{created.resolve();release.resolve();resultRelease.resolve();await runtime.close();});
   const source=await runtime.authenticate('fixture'),raw={schema_version:EVENT_SCHEMA,event_id:'first',device_id:'mac',device_type:'mac' as const,captured_at:now,
     source:{channel:'text'},media_type:kind==='errand'?'app_event' as const:'text' as const,mime:kind==='errand'?'application/json':'text/plain;charset=utf-8',representation:'uploaded_original' as const,
     payload:Buffer.from(kind==='errand'?JSON.stringify({kind:'errand_result',job_id:'job-0123456789ab',status:'completed',answer:'办好了'}):'request')};
@@ -93,7 +94,7 @@ test(`bound admission snapshots precede fast formal result despite held transpor
   if(kind==='close'){await runtime.close();await subscribing;assert.equal(packets.length,0);assert.deepEqual(errors,[]);return;}
   release.resolve();await done.promise;
   if(kind==='result-hold'){
-    const closing=runtime.close(),closed=await Promise.race([closing.then(()=>true),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),1000))]);
+    const closing=runtime.close(),closed=await Promise.race([closing.then(()=>true),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),TEST_HANG_TIMEOUT_MS).unref())]);
     resultRelease.resolve();await subscribing;await closing;assert.equal(closed,true,'runtime close must not join blocked result transport');
   }else await subscribing;
   if(kind==='publication-failure'){assert.deepEqual(packets.map(p=>p.state),['pending','accepted']);assert.match(String(errors[0]),/STATE_SEND_FAILED/);assert.equal(errors.length,1);return;}
@@ -104,7 +105,7 @@ test(`bound admission snapshots precede fast formal result despite held transpor
   if(process.env.PAIOS_ADMISSION_PUBLICATION_RECEIPTS)await fs.appendFile(process.env.PAIOS_ADMISSION_PUBLICATION_RECEIPTS,JSON.stringify({kind,evidence:'local POSIX admission/OUT and native protocol fixture; no staging/device',packets,polls,creates})+'\n');
 });
 test('terminal persists/releases native barrier before slow OUT TTS; output close joins actual hook without native rerun',async t=>{
-  const root=await fs.mkdtemp(join(tmpdir(),'paios-auto-barrier-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const root=await fs.mkdtemp(join(tmpdir(),'paios-auto-barrier-'));scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));
   const storage=new PosixStorage(root),ttsEntered=Promise.withResolvers<void>(),ttsRelease=Promise.withResolvers<void>(),secondCreated=Promise.withResolvers<void>(),firstObserved=Promise.withResolvers<void>();
   let creates=0,ttsCalls=0,synthesisSignal:AbortSignal|undefined;const runs=new Map<string,NativeRun>();
   const native={create:async()=>{const run={run_id:'run-'+ ++creates,session_id:'session',conversation_session_id:'session',status:'running',output:'one final text'};runs.set(run.run_id,run);if(creates===2)secondCreated.resolve();return {...run};},
@@ -135,7 +136,7 @@ test(`terminal-before-seal recovery automatically reports without native retenti
   const native={create:async()=>{creates++;return {...run};},status:async()=>{bound.resolve();return {...run};},cancel:async()=>({...run,status:'cancelled'})};
   const devices=[{principal_id:'owner',device_id:'mac',device_type:'mac' as const,channel:'text',consent_ref:'consent',route_version:'route',output_modes:['text'],token_sha256:sha256('fixture')}];
   const errors:unknown[]=[],admission=new RunAdmission(storage,native,{...policy,max_pending_events:1}),runtime=new PersonalAIOSRuntime({storage,archive:new RawArchive(storage,8192),admission,native,output:new OutputAuthority(storage,{listRunReceipts:async()=>({sources:[]})}),devices,skill:'fixed',max_read_bytes:8192,automatic_output:{onError:error=>errors.push(error)}});
-  t.after(async()=>{await runtime.close();await recoveredRuntime?.close();await fs.rm(root,{recursive:true,force:true});});
+  scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{await runtime.close();await recoveredRuntime?.close();});
   await runtime.configureTimeline({directory:join(root,'timeline')});
   const source=await runtime.authenticate('fixture'),{processed_event:d}=await runtime.submit({schema_version:EVENT_SCHEMA,event_id:'instant',device_id:'mac',device_type:'mac',captured_at:now,source:{channel:'text'},media_type:'text',mime:'text/plain;charset=utf-8',representation:'uploaded_original',payload:Buffer.from('original')},source,'session',true);
   await bound.promise;await runtime.tool('paios_open_reply',{context:{run_id:run.run_id,session_id:'session',tool_call_id:'open'},args:{reply_mode:'text'}});
@@ -163,7 +164,7 @@ test('formal result subscription emits first playable WAV while synthesis is pen
  const {inspectWav}=await import('../src/tts.ts');const b=Buffer.alloc(48);b.write('RIFF');b.writeUInt32LE(40,4);b.write('WAVE',8);b.write('fmt ',12);b.writeUInt32LE(16,16);b.writeUInt16LE(1,20);b.writeUInt16LE(1,22);b.writeUInt32LE(24000,24);b.writeUInt32LE(48000,28);b.writeUInt16LE(2,32);b.writeUInt16LE(16,34);b.write('data',36);b.writeUInt32LE(4,40);
  const errors:unknown[]=[],out=new OutputAuthority(storage,{listRunReceipts:async()=>({sources:[]}),tts:{synthesize:async()=>{throw Error('must stream');},stream:async function*(){yield inspectWav(b);await release.promise;yield inspectWav(b);}}});
  const runtime=new PersonalAIOSRuntime({storage,archive:new RawArchive(storage,8192),admission:new RunAdmission(storage,native,{...policy,max_pending_events:1}),native,output:out,devices,skill:'fixed',max_read_bytes:8192,automatic_output:{onError:e=>errors.push(e)}});
- t.after(async()=>{release.resolve();await runtime.close();await fs.rm(root,{recursive:true,force:true});});const source=await runtime.authenticate('fixture');
+ scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{release.resolve();await runtime.close();});const source=await runtime.authenticate('fixture');
  const {processed_event:d}=await runtime.submit({schema_version:EVENT_SCHEMA,event_id:'stream',device_id:'phone',device_type:'phone',captured_at:now,source:{channel:'text'},media_type:'text',mime:'text/plain;charset=utf-8',representation:'uploaded_original',payload:Buffer.from('request')},source,'session',true);
  await bound.promise;assert.deepEqual(await runtime.tool('paios_open_reply',{context:{run_id:'streamed',session_id:'session',tool_call_id:'open'},args:{reply_mode:'voice'}}),{status:'opened',error_code:null});
  const observed:number[]=[];
@@ -180,7 +181,7 @@ test('formal result subscription emits first playable WAV while synthesis is pen
 });
 
 for(const lifecycle of ['online','restart','close'] as const)
-test(`unavailable automatic outreach retains one admission obligation and resumes without native rerun: ${lifecycle}`,{timeout:60000},async t=>{
+test(`unavailable automatic outreach retains one admission obligation and resumes without native rerun: ${lifecycle}`,{timeout:2*TEST_HANG_TIMEOUT_MS},async t=>{
   const root=await fs.mkdtemp(join(tmpdir(),'paios-outreach-recovery-')),storage=new PosixStorage(root);
   const failed=Promise.withResolvers<void>(),bound=Promise.withResolvers<void>(),delivered=Promise.withResolvers<void>();
   let creates=0,attempts=0;
@@ -191,7 +192,7 @@ test(`unavailable automatic outreach retains one admission obligation and resume
   const errors:unknown[]=[],make=()=>new PersonalAIOSRuntime({storage,archive:new RawArchive(storage,8192),admission:(admission=new RunAdmission(storage,native,policy)),native,
     output:new OutputAuthority(storage,{listRunReceipts:async()=>({sources:[]})}),devices,skill:'fixed',max_read_bytes:8192,
     automatic_output:{onError:error=>{errors.push(error);failed.resolve();}}});
-  let runtime=make();t.after(async()=>{await runtime.close();await fs.rm(root,{recursive:true,force:true});});
+  let runtime=make();scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{await runtime.close();});
   await runtime.configureTimeline({directory:join(root,'timeline')});
   let outreachAttempts=0;const outreach=runtime.timeline!.outreach.bind(runtime.timeline);
   runtime.timeline!.outreach=(...args)=>{outreachAttempts++;return outreach(...args);};
@@ -239,7 +240,7 @@ test(`unavailable automatic outreach retains one admission obligation and resume
     native.status=async()=>{throw new Error('NATIVE_RETENTION_EXPIRED');};runtime=make();
     await runtime.configureTimeline({directory:join(root,'timeline')});
   }
-  t.after(await runtime.watchCare(await runtime.authenticate('fixture'),async()=>{attempts++;delivered.resolve();return true;}));
+  scope(t).defer(await runtime.watchCare(await runtime.authenticate('fixture'),async()=>{attempts++;delivered.resolve();return true;}));
   // Recovery must use the retained terminal/output, even when Hermes is no longer available.
   native.status=async()=>{throw new Error('NATIVE_RETENTION_EXPIRED');};
   if(lifecycle==='restart')await admission!.recover();

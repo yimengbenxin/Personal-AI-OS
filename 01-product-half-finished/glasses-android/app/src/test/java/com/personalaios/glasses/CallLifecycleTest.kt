@@ -387,4 +387,22 @@ class CallLifecycleTest {
         assertEquals(2, it.diagnostics.size) // Expiry and retry cannot reset deadline qualification.
         assertTrue(it.calls.receive(it.frame("closed"))); assertFalse(it.calls.hasPendingClose); it.ended()
     }
+
+    @Test fun rejectedCallCloseCompletesAwaitCloseAndReleasesCall() {
+        for (callIdField in listOf<Any?>(null, JSONObject.NULL, "call")) Fixture().use {
+            it.live(); it.calls.hangup()
+            assertTrue(it.calls.hasPendingClose); assertEquals("call", it.hud.value.callId)
+            val next = CoroutineScope(it.owner + Dispatchers.Unconfined).launch { it.calls.open("next") }
+            assertFalse(next.isCompleted)
+            val mismatch = JSONObject().put("request_operation", "call_close").put("call_id", "other").put("error_code", "CALL_NOT_FOUND")
+            assertFalse(it.calls.closeRejected(mismatch))
+            assertTrue(it.calls.hasPendingClose); assertFalse(next.isCompleted)
+            val rejected = JSONObject().put("request_operation", "call_close").put("error_code", "CALL_NOT_FOUND")
+            if (callIdField != null) rejected.put("call_id", callIdField)
+            assertTrue(it.calls.closeRejected(rejected))
+            assertFalse(it.calls.hasPendingClose); assertTrue(next.isCompleted)
+            assertEquals("next", it.hud.value.callId)
+            assertEquals("next", it.calls.openToSend()!!.getString("call_id"))
+        }
+    }
 }

@@ -15,7 +15,7 @@ const boundaries:{path:string;types:boolean;file?:boolean}[]=[
   {path:'capability/packages/desktop/server',types:false},
   {path:'capability/packages/ts-host/result.ts',types:false,file:true},
   ...['ts-delivery','ts-erasure','ts-health','ts-location','ts-memory','ts-model-settings',
-    'ts-personal','ts-personality','ts-schedule'].map(name=>({path:`capability/packages/${name}/server`,types:false})),
+    'ts-personal','ts-personality','ts-schedule', 'ts-sky-harness'].map(name=>({path:`capability/packages/${name}/server`,types:false})),
 ];
 function sources(directory:string):string[]{
   return readdirSync(directory,{withFileTypes:true}).flatMap(entry=>{
@@ -85,6 +85,10 @@ test('asynchronous tests do not judge wall-clock speed',()=>{
                   if(ts.isConditionalExpression(value)){pending.push(value.whenTrue,value.whenFalse);continue;}
                   if(ts.isIdentifier(value)&&value.text==='TEST_HANG_TIMEOUT_MS')continue;
                   if(ts.isNumericLiteral(value)&&Number(value.text.replaceAll('_',''))>=60000)continue;
+                  if(ts.isBinaryExpression(value)&&value.operatorToken.kind===ts.SyntaxKind.AsteriskToken){
+                    const [guard,factor]:[ts.Expression,ts.Expression]=ts.isIdentifier(value.left)?[value.left,value.right]:[value.right,value.left];
+                    if(ts.isIdentifier(guard)&&guard.text==='TEST_HANG_TIMEOUT_MS'&&ts.isNumericLiteral(factor)&&Number(factor.text.replaceAll('_',''))>=1)continue;
+                  }
                   if(frozen.some(entry=>file.endsWith('/'+entry.file)&&name.includes(entry.name)))continue;
                   violations.push(`${relative(root,file)}:${ast.getLineAndCharacterOfPosition(value.getStart(ast)).line+1}: short or unverifiable whole-test timeout`);
                 }

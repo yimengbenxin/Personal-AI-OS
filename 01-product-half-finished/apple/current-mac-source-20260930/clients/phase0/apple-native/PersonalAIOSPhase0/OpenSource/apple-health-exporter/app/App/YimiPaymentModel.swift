@@ -31,9 +31,11 @@ final class YimiPaymentModel: ObservableObject {
     private let authenticate: (LAContext, String, LAPolicy) async throws -> Void
     private var send: ((Data, String, TimeInterval) async throws -> CentralTextPacket)?
     private var sendPresence: ((String) async throws -> Void)?
+    private var reattach: (() async -> Void)?
     private var events: Task<Void, Never>?
     private var lockObservation: AnyCancellable?
     private var refreshing = false
+    private var reattaching = false
     private var registering = false
     private struct Authorization { let binding: CentralTransportBinding; let generation: UInt64 }
     private var authenticationContext: LAContext?
@@ -44,6 +46,7 @@ final class YimiPaymentModel: ObservableObject {
          timeout: TimeInterval? = nil,
          sender: ((Data, String, TimeInterval) async throws -> CentralTextPacket)? = nil,
          presence: ((String) async throws -> Void)? = nil,
+         reattach: (() async -> Void)? = nil,
          makeKeys: @escaping (String) -> any AssistantPaymentSigning = {
              AssistantPaymentKeys(deviceID: $0, storage: KeychainSecureEnclaveKeyStorage(deviceID: $0))
          },
@@ -55,6 +58,7 @@ final class YimiPaymentModel: ObservableObject {
         self.timeout = timeout
         self.send = sender
         self.sendPresence = presence
+        self.reattach = reattach
         self.makeKeys = makeKeys
         self.authenticate = authenticate
         lockObservation = self.appLock.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
@@ -69,6 +73,7 @@ final class YimiPaymentModel: ObservableObject {
         let channel = coordinator.paymentChannel
         send = { try await channel.request($0, id: $1, timeout: $2) }
         sendPresence = { try await channel.presence($0) }
+        reattach = { await coordinator.attachPaymentChannel() }
         events?.cancel()
         let (stream, continuation) = AsyncStream<AssistantPaymentEvent>.makeStream()
         events = Task { [weak self] in
@@ -199,13 +204,29 @@ final class YimiPaymentModel: ObservableObject {
         catch { self.error = "解锁状态未同步，重新连接后再试" }
     }
 
+    func refreshIfNeeded() async {
+        guard !wireUnsupported else { return }
+        if binding == nil { await reattachIfNeeded(); return }
+        guard settings == nil else { return }
+        await refresh()
+    }
+
     func refresh() async {
-        guard binding != nil, !refreshing else { return }
+        if binding == nil { await reattachIfNeeded(); return }
+        guard !refreshing else { return }
         refreshing = true
         defer { refreshing = false }
         await perform {
             _ = try await self.request("payment_settings_get", fields: [:], requestID: true)
         }
+    }
+
+    private func reattachIfNeeded() async {
+        guard binding == nil, !reattaching, let reattach else { return }
+        reattaching = true
+        defer { reattaching = false }
+        self.error = nil
+        await reattach()
     }
 
     func decide(_ card: CentralPaymentCard, decision: String) async {

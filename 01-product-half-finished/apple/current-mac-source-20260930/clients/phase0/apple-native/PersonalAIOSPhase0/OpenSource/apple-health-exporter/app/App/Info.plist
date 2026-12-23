@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>PAIOSBuildCommit</key>
+	<string>$(PAIOS_BUILD_COMMIT)</string>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
 		<string>ai.paios.personal.phase0.refresh</string>
@@ -42,6 +44,7 @@
 	<key>LSApplicationQueriesSchemes</key>
 	<array>
 		<string>shortcuts</string>
+		<string>iosamap</string>
 	</array>
 	<key>NSSupportsLiveActivities</key>
 	<true/>

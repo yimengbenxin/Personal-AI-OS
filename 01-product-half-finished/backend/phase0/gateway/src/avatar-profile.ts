@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: core
+ * responsibility: Manage versioned avatar profiles and asynchronous asset preparation.
+ * invariants: Changes are scoped to a principal and checked against profile versions.
+ * forbidden: Do not activate an unready generated avatar.
+ * entry_usage: Use createAvatarProfileService(input), submit change(input), and reconcilePending() on recovery.
+ */
 import type {Pool} from 'pg';
 import {ContractError,isIdentifier} from '../../../services/personal-aios-integration/src/contracts.ts';
 import {AvatarProfileRepository, type AvatarCommandRecord, type AvatarProfileRecord, type AvatarProfileTransaction} from '../../../services/platform-data/src/avatar-profile-entry.ts';

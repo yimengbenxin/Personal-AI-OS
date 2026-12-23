@@ -69,6 +69,48 @@
       }
     },
     {
+      "id": "nav-phone-started",
+      "tool": "paios_navigate",
+      "args": {
+        "destination": "公司",
+        "mode": "walking"
+      },
+      "raw": {
+        "nav_id": "nav",
+        "revision": 1,
+        "destination": "公司",
+        "mode": "walking",
+        "distance_m": 650,
+        "eta_s": 480,
+        "phone_status": "started",
+        "glasses_status": "route_sent"
+      },
+      "expected": {
+        "state": "succeeded"
+      }
+    },
+    {
+      "id": "nav-phone-requested",
+      "tool": "paios_navigate",
+      "args": {
+        "destination": "公司",
+        "mode": "walking"
+      },
+      "raw": {
+        "nav_id": "nav",
+        "revision": 1,
+        "destination": "公司",
+        "mode": "walking",
+        "distance_m": 650,
+        "eta_s": 480,
+        "phone_status": "requested",
+        "glasses_status": "route_sent"
+      },
+      "expected": {
+        "state": "partial"
+      }
+    },
+    {
       "id": "paios_senses",
       "tool": "paios_senses",
       "args": {

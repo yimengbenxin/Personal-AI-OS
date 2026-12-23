@@ -1,0 +1,9 @@
+{
+  "poll_seconds": 5,
+  "probe_timeout_seconds": 3,
+  "unhealthy_seconds": 126,
+  "restart_window_seconds": 126,
+  "restart_limit": 3,
+  "healthy_seconds": 42,
+  "rollback_timeout_seconds": 385
+}

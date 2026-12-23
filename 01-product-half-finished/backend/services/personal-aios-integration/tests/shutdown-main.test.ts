@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
@@ -42,11 +43,10 @@ test('actual process shutdown aborts in-flight create; durable unknown acceptanc
     processes.push({child,exited:exited.promise});
     return {child,exited:exited.promise,ready:Promise.race([ready.promise,exited.promise.then(()=>{throw new Error(output);})]),output:()=>output};
   }
-  t.after(async()=>{release.resolve();for(const {child,exited} of processes) {
+  scope(t).defer(()=>fs.rm(folder,{recursive:true,force:true}));scope(t).defer(async()=>{release.resolve();for(const {child,exited} of processes) {
       if(child.exitCode===null)child.kill('SIGKILL');await exited;
     }
-    native.closeAllConnections();await new Promise<void>(resolve=>native.close(()=>resolve()));
-    await fs.rm(folder,{recursive:true,force:true});});
+    native.closeAllConnections();await new Promise<void>(resolve=>native.close(()=>resolve()));});
   const first=start();await first.ready;
   const url=`http://127.0.0.1:${productAddress.port}`;
   const response=await fetch(`${url}/v1/prompts`,{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},
@@ -90,7 +90,7 @@ for(const failure of ['readiness','setup','exited','evidence'] as const)
 test(`dev voice runner reaps Hermes before reporting failure: ${failure}`,async t=>{
  const folder=await fs.mkdtemp(join(tmpdir(),'paios-dev-voice-')),pidFile=join(folder,'pid'),reaped=join(folder,'reaped'),loader=join(folder,'loader.cjs');
  let childPid:number|undefined;
- t.after(async()=>{await fs.chmod(folder,0o700);if(childPid!==undefined){try{process.kill(childPid,'SIGKILL');}catch(error){if((error as NodeJS.ErrnoException).code!=='ESRCH')throw error;}}await fs.rm(folder,{recursive:true,force:true});});
+ scope(t).defer(()=>fs.rm(folder,{recursive:true,force:true}));scope(t).defer(async()=>{await fs.chmod(folder,0o700);if(childPid!==undefined){try{process.kill(childPid,'SIGKILL');}catch(error){if((error as NodeJS.ErrnoException).code!=='ESRCH')throw error;}}});
  await fs.writeFile(loader,`const fs=require('node:fs');fs.writeFileSync(${JSON.stringify(pidFile)},String(process.pid));
  process.on('exit',()=>fs.writeFileSync(${JSON.stringify(reaped)},'joined'));process.on('SIGTERM',()=>process.exit(0));
  console.error('FIXTURE_HERMES_STARTED:'+process.pid);
@@ -124,7 +124,7 @@ test(`dev voice runner reaps Hermes before reporting failure: ${failure}`,async 
   if(started&&deadline===undefined){childPid=Number(started[1]);deadline=setTimeout(()=>child.kill('SIGTERM'),5000);}
  });
  const exited=new Promise<number|null>((resolve,reject)=>{child.once('error',reject);child.once('close',code=>{clearTimeout(deadline);resolve(code);});});
- t.after(async()=>{clearTimeout(deadline);if(child.exitCode===null&&child.signalCode===null)child.kill('SIGKILL');await exited;});
+ scope(t).defer(async()=>{clearTimeout(deadline);if(child.exitCode===null&&child.signalCode===null)child.kill('SIGKILL');await exited;});
  const code=await exited;
  assert.equal(code,1,output);childPid=Number(await fs.readFile(pidFile,'utf8'));assert.equal(await fs.readFile(reaped,'utf8'),'joined');
  assert.throws(()=>process.kill(childPid!,0),{code:'ESRCH'});

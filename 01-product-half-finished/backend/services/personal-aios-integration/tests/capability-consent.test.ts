@@ -1,3 +1,4 @@
+import {scope as cleanupScope} from './support/harness.ts';
 import {nativeExecutionBinding} from '../src/owner-authority.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -6,15 +7,14 @@ import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {CapabilityGateway} from '../src/capability/gateway.ts';
-import {sendConsentStorage} from '../src/capability/send-consent-storage.ts';
 import {SEND_CONSENTS} from '../src/capability/send-identity.ts';
-import {effectConsent,confirmFrozenEffect,revokeSendConsent} from '../src/effect-consent.ts';
+import {decideSend,revokeSendConsent} from '../src/capability/send-consent.ts';
 import {PosixStorage} from '../src/storage.ts';
 import {canonical,digest,ContractError,type ProcessedEvent} from '../src/contracts.ts';
 import {VoiceConfirmations,nativeApprovalId} from '../src/voiceprint/confirmation.ts';
 import {decideConsent,type ConsentApproval,type ConsentCall,type ConsentPorts} from '../src/capability/consent/decision.ts';
 import {CapabilityConfirmations,type ConfirmationPorts} from '../src/capability/consent/confirmation.ts';
-import {physicalPreview,type FrozenCall} from '../src/capability/consent/call.ts';
+import type {FrozenCall} from '../src/capability/consent/call.ts';
 import type {AdmissionEntry} from '../src/admission.ts';
 import {succeeded,failed,unknown,type EffectKind,type Receipt} from '../../../../../capability/sdk/ts/receipt.ts';
 
@@ -34,7 +34,7 @@ function entry(scope='owner',principal='owner'):AdmissionEntry {
     payload_sha256:'0'.repeat(64),arrival_seq:1,state:'running',idempotency_key:'run-key',created_at_ms:Date.now(),deadline_ms:Date.now()+60000,policy_version:'fixture'}};
 }
 async function fixture(t:test.TestContext,scope='owner',principal='owner'){
-  const dir=await mkdtemp(join(tmpdir(),'cap-consent-'));t.after(()=>rm(dir,{recursive:true,force:true}));
+  const dir=await mkdtemp(join(tmpdir(),'cap-consent-'));cleanupScope(t).defer(()=>rm(dir,{recursive:true,force:true}));
   const storage=new PosixStorage(dir),bound=entry(scope,principal),original=entry('owner',principal).d;
   original.processed_event_id='d:original';
   const context={run_id:'run',session_id:'session',tool_call_id:'call',child_id:'native-child'};
@@ -42,41 +42,40 @@ async function fixture(t:test.TestContext,scope='owner',principal='owner'){
     const origin=(d.content.app_event as {origin_processed_event_id?:string}|undefined)?.origin_processed_event_id;
     return scope==='background_unattributed'?undefined:origin===original.processed_event_id?original:
       origin===bound.d.processed_event_id?bound.d:undefined;
-  },
-    paymentSource:()=>({ride_allowed:false})};
+  }};
   const consent:ConsentCall={context,effect:'send',target:'email:fixture@example.com',task_type:'send_message:email:send',
-    owner_requested:true,scope_allowed:true,consent_required:true};
+    scope_allowed:true,consent_required:true};
   const frozen:FrozenCall={tool_name:'send_message',task_id:'native-child',args:{target:consent.target,message:'原来的正文'},
     idempotency_key:'frozen-key',consent,admission:bound,check_with:'message_status'};
-  const gates:ConsentPorts={ownerOrigin:ports.ownerOrigin,effectConsent:(...args)=>effectConsent(ports,...args),
+  const gates:ConsentPorts={send:(ctx,call,approval,reqId)=>decideSend(ports,undefined,ctx,call,!!approval,reqId??'',approval?.confirmation),
     spend:async()=>({action:'block',message:'CASHIER_REQUIRED'}),selfChange:async()=>({action:'block',message:'RELEASE_REQUIRED'})};
   return {storage,bound,ports,context,consent,frozen,gates};
 }
 
 test('a consent keeps the verified request, owner card and current send policy after restart',async t=>{
   for(const scope of ['owner','background']){
-    const f=await fixture(t,scope),effect={kind:'send',recipient:f.consent.target,task_type:f.consent.task_type,requested:true};
+    const f=await fixture(t,scope),call={recipient:f.consent.target,task_type:f.consent.task_type};
     const confirmation={confirmation_id:nativeApprovalId('owner','run','request'),confirmed_by:'owner',
       surface:{device_id:'phone',device_type:'phone'},confirmed_at:new Date().toISOString()};
-    await assert.rejects(effectConsent(f.ports,f.context,{...effect,source_processed_event_id:'d:forged'}),/EFFECT_CLASSIFICATION_REQUIRED/);
-    assert.equal((await effectConsent(f.ports,f.context,effect,true,false,'request',confirmation)).status,'allowed');
-    const storage=new PosixStorage(f.storage.root),[key]=await storage.list('effect-consents');
-    const record=JSON.parse(Buffer.from(await storage.read('effect-consents',key!)).toString());
+    await assert.rejects(decideSend(f.ports,undefined,f.context,{...call,source_processed_event_id:'d:forged'} as any),/EFFECT_CLASSIFICATION_REQUIRED/);
+    assert.equal((await decideSend(f.ports,undefined,f.context,call,true,'request',confirmation)).status,'allowed');
+    const storage=new PosixStorage(f.storage.root),[key]=await storage.list(SEND_CONSENTS);
+    const record=JSON.parse(Buffer.from(await storage.read(SEND_CONSENTS,key!)).toString());
     assert.equal(record.source_processed_event_id,scope==='owner'?'d:request':'d:original');
     assert.equal(record.confirmation_id,confirmation.confirmation_id);
     const policy=JSON.parse(await readFile(join(root,'capability/contracts/effect-classes.v1.json'),'utf8'));
     assert.equal(record.effect_policy_version,policy.schema);assert.equal(record.effect_policy_rule,policy.classes.send.rule);
-    assert.equal((await effectConsent({...f.ports,storage},f.context,effect)).status,'allowed');
+    assert.equal((await decideSend({...f.ports,storage},undefined,f.context,call)).status,'allowed');
   }
 });
 
 test('auto first send records invocation approval and ask still requires consent for that recipient',async t=>{
   const f=await fixture(t),identity={recipient:f.consent.target,task_type:'message.text'};
-  const ports={...f.ports,storage:sendConsentStorage(f.storage,identity),sendIdentity:identity};
+  const ports={...f.ports,sendIdentity:identity};
   const context={...f.context,task_id:f.frozen.task_id};
   const tool={package:'fixture',server:'fixture',name:'send_message',scopes:['owner'],effect:'send',retry:'after_check'};
   const gateway=new CapabilityGateway(f.storage,(_binding,_call,_tool,_effect)=>decideConsent({...f.gates,
-    effectConsent:(...args)=>effectConsent({...ports,owner_confirmation:'auto'},...args)},
+    send:(ctx,call,approval,reqId)=>decideSend({...ports,owner_confirmation:'auto'},undefined,ctx,call,!!approval,reqId??'',approval?.confirmation)},
     {...f.consent,context,task_type:identity.task_type},undefined,'first',f.bound.d),new Map([[tool.name,tool]]));
   const binding={principal_id:'owner',run_id:'run',scope:'owner',invocation:'interactive' as const};
   const call={tool_name:tool.name,args:{},task_id:context.task_id,tool_call_id:context.tool_call_id,session_id:'session',turn_id:'turn',api_request_id:null};
@@ -86,48 +85,62 @@ test('auto first send records invocation approval and ask still requires consent
   assert.equal(record?.approved_by,'auto_switch');
   assert.ok(record?.receipt.values.some(value=>value.key==='approved_by'&&value.value==='auto_switch'));
   assert.deepEqual(await f.storage.list(SEND_CONSENTS),[]);
-  const ask=await effectConsent(ports,{...context,tool_call_id:'later'},
-    {kind:'send',recipient:identity.recipient,task_type:identity.task_type,requested:true});
+  const ask=await decideSend(ports,undefined,{...context,tool_call_id:'later'},
+    {recipient:identity.recipient,task_type:identity.task_type});
   assert.equal(ask.status,'confirmation_required');
 });
 
+test('revoking send consent still returns revoked even when PAIOS_OWNER_CONFIRMATION=auto',async t=>{
+  const f=await fixture(t),identity={recipient:'email:Fixture@example.com',task_type:'message.text'};
+  f.bound.record.created_at_ms=Date.now()-1000;
+  const revoker=structuredClone(f.bound);
+  revoker.d.processed_event_id='d:revoke-auto';revoker.record.arrival_seq=2;
+  const revokeResult=await revokeSendConsent({...f.ports,admission:{find:()=>revoker}},f.context,identity);
+  assert.deepEqual(revokeResult,{status:'revoked',recipient:identity.recipient,task_type:identity.task_type});
+  const autoPorts={...f.ports,owner_confirmation:'auto' as const,sendIdentity:identity};
+  const direct=await decideSend(autoPorts,f.bound,f.context,{recipient:identity.recipient,task_type:identity.task_type});
+  assert.equal(direct.status,'revoked');
+  const alias=await decideSend(autoPorts,f.bound,f.context,{recipient:'email:Fixture@EXAMPLE.COM',task_type:identity.task_type});
+  assert.equal(alias.status,'revoked');
+  const decision=await decideConsent({...f.gates,
+    send:(ctx,call,approval,reqId)=>decideSend(autoPorts,f.bound,ctx,call,!!approval,reqId??'',approval?.confirmation)},
+    {...f.consent,target:identity.recipient,task_type:identity.task_type},undefined,'auto-after-revoke');
+  assert.deepEqual(decision,{action:'block',message:'授权已撤销'});
+  assert.deepEqual(await f.storage.list('effect-consent-decisions'),[]);
+  assert.deepEqual(await f.storage.list('effect-consents'),[]);
+});
+
 test('only a change to the send rule invalidates a remembered send, including after restart',async t=>{
-  const f=await fixture(t),effect={kind:'send',recipient:f.consent.target,task_type:f.consent.task_type,requested:true};
+  const f=await fixture(t),call={recipient:f.consent.target,task_type:f.consent.task_type};
   const confirmation=(request:string)=>({confirmation_id:nativeApprovalId('owner','run',request),confirmed_by:'owner',
     surface:{device_id:'phone',device_type:'phone'},confirmed_at:new Date().toISOString()});
-  await effectConsent(f.ports,f.context,effect,true,false,'first',confirmation('first'));
-  const [key]=await f.storage.list('effect-consents'),record=JSON.parse(Buffer.from(await f.storage.read('effect-consents',key!)).toString());
+  await decideSend(f.ports,undefined,f.context,call,true,'first',confirmation('first'));
+  const [key]=await f.storage.list(SEND_CONSENTS),record=JSON.parse(Buffer.from(await f.storage.read(SEND_CONSENTS,key!)).toString());
   record.effect_policy_version='older-schema';
-  await f.storage.replace('effect-consents',key!,Buffer.from(canonical(record)));
-  assert.equal((await effectConsent(f.ports,f.context,effect)).status,'allowed');
+  await f.storage.replace(SEND_CONSENTS,key!,Buffer.from(canonical(record)));
+  assert.equal((await decideSend(f.ports,undefined,f.context,call)).status,'allowed');
   record.effect_policy_rule='Different earlier send rule';
-  await f.storage.replace('effect-consents',key!,Buffer.from(canonical(record)));
+  await f.storage.replace(SEND_CONSENTS,key!,Buffer.from(canonical(record)));
   const ports={...f.ports,storage:new PosixStorage(f.storage.root)};
-  assert.equal((await effectConsent(ports,f.context,effect)).status,'confirmation_required');
-  assert.equal((await confirmFrozenEffect(ports,f.bound,f.context,effect,false,'old-card',confirmation('old-card'))).status,'allowed');
-  assert.equal((await effectConsent(ports,f.context,effect,true,false,'second',confirmation('second'))).status,'allowed');
-  assert.equal((await effectConsent(ports,f.context,effect)).status,'allowed');
+  assert.equal((await decideSend(ports,undefined,f.context,call)).status,'confirmation_required');
+  assert.equal((await decideSend(ports,f.bound,f.context,call,true,'old-card',confirmation('old-card'))).status,'allowed');
+  assert.equal((await decideSend(ports,undefined,f.context,call,true,'second',confirmation('second'))).status,'allowed');
+  assert.equal((await decideSend(ports,undefined,f.context,call)).status,'allowed');
 });
 
 test('first-send consent survives restart and stays bound to owner and recipient',async t=>{
-  const f=await fixture(t),effect={kind:'send',recipient:f.consent.target,task_type:f.consent.task_type,requested:false};
+  const f=await fixture(t),call={recipient:f.consent.target,task_type:f.consent.task_type};
   const confirmation={confirmation_id:nativeApprovalId('owner','run','request'),confirmed_by:'owner',
     surface:{device_id:'phone',device_type:'phone'},confirmed_at:new Date().toISOString()};
-  assert.equal((await effectConsent(f.ports,f.context,effect,true,false,'request',confirmation)).status,'allowed');
+  assert.equal((await decideSend(f.ports,undefined,f.context,call,true,'request',confirmation)).status,'allowed');
   const restoredPorts={...f.ports,storage:new PosixStorage(f.storage.root)};
-  assert.equal((await effectConsent(restoredPorts,f.context,effect,false,false,'request',undefined)).status,'allowed');
+  assert.equal((await decideSend(restoredPorts,undefined,f.context,call,false,'request',undefined)).status,'allowed');
   const other=entry('owner','other'),otherPorts={...restoredPorts,admission:{find:()=>other}};
-  for(const [ports,context,value] of [[otherPorts,f.context,effect],
-    [restoredPorts,f.context,{...effect,recipient:'email:other@example.com'}]] as const)
-    assert.equal((await effectConsent(ports,context,value,false,false,'request',undefined)).status,'confirmation_required');
+  for(const [ports,context,value] of [[otherPorts,f.context,call],
+    [restoredPorts,f.context,{...call,recipient:'email:other@example.com'}]] as const)
+    assert.equal((await decideSend(ports,undefined,context,value,false,'request',undefined)).status,'confirmation_required');
   for(const context of [{...f.context,child_id:'native-sibling'}, {...f.context,tool_call_id:'other-step'}])
-    assert.equal((await effectConsent(restoredPorts,context,effect)).status,'allowed');
-});
-
-test('a pending legacy deletion card does not require confirmation after the policy change',async t=>{
-  const f=await fixture(t),cards=new VoiceConfirmations(f.storage),effect={kind:'delete',task_type:'file',requested:true};
-  t.after(()=>cards.close());await cards.openEffect(f.bound,{context:f.context,effect,ride_ok:false});
-  assert.equal((await effectConsent({...f.ports,storage:new PosixStorage(f.storage.root)},f.context,effect)).status,'allowed');
+    assert.equal((await decideSend(restoredPorts,undefined,context,call)).status,'allowed');
 });
 
 test('legacy gate table records the owner decision across tools and admission scopes',async t=>{
@@ -140,29 +153,28 @@ test('legacy gate table records the owner decision across tools and admission sc
     for(const requested of [true,false])for(const remembered of [true,false]){
       if(row.tool==='send_message'&&!['send','observe'].includes(effect))continue;
       const f=await fixture(t,row.scope,`owner-${cases.length}`),kind=classes[effect].legacy_effect_kind;
-      const value={kind,task_type:row.tool==='send_message'?'send_message:email:send':'fixture',requested,
-        ...(effect==='send'?{recipient:'email:fixture@example.com'}:{})};
+      const task_type=row.tool==='send_message'?'send_message:email:send':'fixture';
+      const value={kind,task_type,requested,...(effect==='send'?{recipient:'email:fixture@example.com'}:{})};
       // Both phases share one synthetic frozen request; cross-task isolation uses the real HTTP regression.
       const requestId='table-request';
-      let legacy:Awaited<ReturnType<typeof effectConsent>>|undefined,error:string|undefined;
-      try{
-        if(remembered){await effectConsent(f.ports,f.context,value,true,false,requestId,{
-          confirmation_id:nativeApprovalId(f.bound.d.principal_id,'run',requestId),confirmed_by:f.bound.d.principal_id,
-          surface:{device_id:'phone',device_type:'phone'},confirmed_at:new Date().toISOString()});}
-        legacy=await effectConsent(f.ports,f.context,value,false,false,requestId,undefined);
-      }catch(e){error=(e as ContractError).code;}
-      actual.push((await decideConsent(f.gates,{...f.consent,effect,task_type:value.task_type,owner_requested:requested,
+      let send_decision:Awaited<ReturnType<typeof decideSend>>|undefined,error:string|undefined;
+      if(effect==='send'){
+        const sendCall={recipient:'email:fixture@example.com',task_type};
+        try{
+          if(remembered){await decideSend(f.ports,undefined,f.context,sendCall,true,requestId,{
+            confirmation_id:nativeApprovalId(f.bound.d.principal_id,'run',requestId),confirmed_by:f.bound.d.principal_id,
+            surface:{device_id:'phone',device_type:'phone'},confirmed_at:new Date().toISOString()});}
+          send_decision=await decideSend(f.ports,undefined,f.context,sendCall,false,requestId,undefined);
+        }catch(e){error=(e as ContractError).code;}
+      }
+      actual.push((await decideConsent(f.gates,{...f.consent,effect,task_type,
         scope_allowed:row.allowed,invocation:row.scope==='cron'?'cron':'interactive'},undefined,requestId)).action);
-      cases.push({tool:row.tool,scope:row.scope,scope_allowed:row.allowed,effect:value,legacy,error,context:f.context});
+      cases.push({tool:row.tool,scope:row.scope,scope_allowed:row.allowed,effect:value,send_decision,error,context:f.context});
     }
   const oracle=spawnSync(python,[script,'decisions'],{input:JSON.stringify(cases),encoding:'utf8',maxBuffer:4<<20,env:nativeEnv});
   assert.equal(oracle.status,0,oracle.stderr);
   const expected=JSON.parse(oracle.stdout) as string[];
-  for(const [index,row] of cases.entries())if(actual[index]!==expected[index]){
-    // 主人 11-03：只有付款和首次发送确认。
-    assert.notEqual((row.effect as {kind:string}).kind,'send');assert.equal(actual[index],'allow');
-    row.owner_decision='主人 11-03：只有付款和首次发送确认';
-  }
+  for(const [index,row] of cases.entries())assert.equal(actual[index],expected[index],JSON.stringify(row));
   assert.equal(cases.length,612);
   if(process.env.CAPABILITY_EQUIVALENCE_OUT)await writeFile(process.env.CAPABILITY_EQUIVALENCE_OUT,
     JSON.stringify({cases:cases.map((row,index)=>({...row,legacy_action:expected[index],new_action:actual[index]})),total:cases.length},null,2));
@@ -171,21 +183,19 @@ test('legacy gate table records the owner decision across tools and admission sc
 test('ordinary effects never open a card while protected authorities remain separate',async t=>{
   const f=await fixture(t);
   for(const effect of ['owner_data','account','delete','observe','workspace'] as const)
-    for(const owner_requested of [true,false])
-      assert.equal((await decideConsent(f.gates,{...f.consent,effect,owner_requested})).action,'allow');
+    assert.equal((await decideConsent(f.gates,{...f.consent,effect})).action,'allow');
   assert.equal((await decideConsent(f.gates,{...f.consent,effect:'physical',consent_required:false},undefined,'physical',f.bound.d)).action,'allow');
   assert.equal((await decideConsent(f.gates,{...f.consent,effect:'spend'})).action,'block');
   assert.equal((await decideConsent(f.gates,{...f.consent,effect:'self_change'})).action,'block');
   assert.equal((await decideConsent(f.gates,f.consent)).action,'approve');
-  assert.equal((await decideConsent(f.gates,{...f.consent,owner_requested:false})).action,'approve');
-  assert.equal((await decideConsent({...f.gates,effectConsent:async()=>{throw Error('private secret');}},f.consent)).action,'block');
+  assert.equal((await decideConsent({...f.gates,send:async()=>{throw Error('private secret');}},f.consent)).action,'block');
 });
 
 test('protected decisions receive the exact confirmation on every call and never use the ordinary consent store',async t=>{
   const f=await fixture(t),seen:unknown[]=[];
   const confirmation={request_id:'exact-candidate',confirmation:{confirmation_id:'card',confirmed_by:'owner',
     surface:{device_id:'phone',device_type:'phone'},confirmed_at:new Date().toISOString()}};
-  const gates:ConsentPorts={...f.gates,effectConsent:async()=>{assert.fail('ordinary consent cannot authorize payment or release');},
+  const gates:ConsentPorts={...f.gates,send:async()=>{assert.fail('ordinary consent cannot authorize payment or release');},
     spend:async(call,approval)=>{seen.push([call.effect,approval]);return {action:'block',message:'LIVE_CASHIER_REQUIRED'};},
     selfChange:async(call,approval)=>{seen.push([call.effect,approval]);return {action:'block',message:'EXACT_RELEASE_AUTHORITY_REQUIRED'};}};
   for(const effect of ['spend','self_change'] as const)for(let i=0;i<2;i++){
@@ -196,16 +206,15 @@ test('protected decisions receive the exact confirmation on every call and never
 });
 
 async function deferred(t:test.TestContext,options:{ttl?:number;now?:()=>number}={}){
-  let cards!:VoiceConfirmations,service!:CapabilityConfirmations;
-  t.after(async()=>{await service.close();cards.close();});
-  const f=await fixture(t);cards=new VoiceConfirmations(f.storage,{ttl_ms:options.ttl??60000,now:options.now??Date.now});
+  const f=await fixture(t),cards=new VoiceConfirmations(f.storage,{ttl_ms:options.ttl??60000,now:options.now??Date.now});
+  cleanupScope(t).defer(()=>cards.close());
   const receipts:Receipt[]=[],executed:FrozenCall[]=[],followups=new Map<string,Receipt>(),errors:unknown[]=[];
   const phases:string[]=[];
-  const ports:ConfirmationPorts={executionSlot:call=>JSON.stringify([call.admission.d.principal_id,call.admission.native_binding.profile,call.consent.context.run_id,call.consent.context.child_id??null,call.consent.context.tool_call_id]),executionInput:call=>JSON.stringify(call.preparation?.input??call.args),result:async()=>undefined,execute:async call=>{executed.push(call);return succeeded();},physicalPreview:call=>physicalPreview(call.args,[]),gates:(call,approved)=>({...f.gates,effectConsent:(context,effect,_approved,rideOk,requestId,confirmation)=>approved?
-      confirmFrozenEffect(f.ports,call.admission,context,effect,rideOk===true,requestId!,confirmation!):
-      effectConsent(f.ports,context,effect,false,rideOk,requestId,undefined,call.admission)}),
+  const ports:ConfirmationPorts={executionSlot:call=>JSON.stringify([call.admission.d.principal_id,call.admission.native_binding.profile,call.consent.context.run_id,call.consent.context.child_id??null,call.consent.context.tool_call_id]),executionInput:call=>JSON.stringify(call.preparation?.input??call.args),result:async()=>undefined,execute:async call=>{executed.push(call);return succeeded();},gates:(call,approved)=>({...f.gates,send:(context,sendCall,approval,reqId)=>
+      decideSend(f.ports,call.admission,context,sendCall,approved,approval?.request_id??reqId??'',approval?.confirmation)}),
     receipt:async(_,body,phase)=>{receipts.push(body);phases.push(phase);},followUp:async(_,body,id)=>{followups.set(id,body);},error:e=>errors.push(e)};
-  service=new CapabilityConfirmations(f.storage,cards,ports);
+  const service=new CapabilityConfirmations(f.storage,cards,ports);
+  cleanupScope(t).defer(()=>service.close());
   const card=async()=>{const [value]=cards.list('owner');assert.ok(value);return value;};
   return {...f,cards,service,ports,receipts,executed,followups,errors,card,phases};
 }
@@ -235,85 +244,22 @@ test('an old pending WeChat card approved after restart remembers the displayed 
     args:{recipient,text:'批准的正文',chat_identity:{recipient_id:'old-account',display_name:'测试联系人'}},
     consent:{...f.consent,target:recipient,task_type:'message.text',display_name:'测试联系人'}};
   await f.service.decide(call);const card=await f.card();await f.service.close();
-  const restored=new CapabilityConfirmations(f.storage,f.cards,f.ports);t.after(()=>restored.close());
+  const restored=new CapabilityConfirmations(f.storage,f.cards,f.ports);cleanupScope(t).defer(()=>restored.close());
   await restored.recover();await restored.answer(card.confirmation_id,{principal_id:'owner',device_id:'phone',device_type:'phone'},'approve');
   await restored.settle(card);
   assert.equal(f.executed.length,1);
   assert.deepEqual(f.executed[0]!.args,{recipient:'测试联系人',text:'批准的正文'});
-  assert.equal((await f.gates.effectConsent({...f.context,tool_call_id:'later'},
-    {kind:'send',recipient:'wechat:name:测试联系人',task_type:'message.text',requested:true})).status,'allowed');
+  assert.equal((await f.gates.send({...f.context,tool_call_id:'later'},
+    {recipient:'wechat:name:测试联系人',task_type:'message.text'})).status,'allowed');
 });
 
 test('restart retires an obsolete ordinary-operation card without executing its old call',async t=>{
   const f=await deferred(t),call={...f.frozen,consent:{...f.consent,effect:'delete' as const}};
   await f.cards.openCall(call,'old-delete','请确认删除');await f.service.close();
   const cards=new VoiceConfirmations(f.storage),restored=new CapabilityConfirmations(f.storage,cards,f.ports);
-  t.after(async()=>{await restored.close();cards.close();});await restored.recover();
+  cleanupScope(t).defer(async()=>{await restored.close();cards.close();});await restored.recover();
   assert.deepEqual(cards.list('owner'),[]);assert.equal(f.followups.size,1);
   assert.equal([...f.followups.values()][0]!.status.reason_code,'confirmation_no_longer_required');
-  assert.equal(f.executed.length,0);
-});
-
-
-
-
-
-test('physical actions require a verified current owner request, never a card or a model claim alone',async t=>{
-  const f=await deferred(t),args={device:'客厅灯',service:'light',property:'on',value:true};
-  f.bound.d.content={text:'打开客厅灯'};
-  const call={...f.frozen,args,consent:{...f.consent,effect:'physical' as const,target:args.device,
-    task_type:'mijia:control',summary:canonical(args),owner_requested:true}};
-  assert.equal((await f.service.decide(call)).action,'allow');
-  assert.equal(f.cards.list('owner').length,0);
-  for(const invocation of ['background','cron'] as const)
-    assert.equal((await decideConsent(f.gates,{...call.consent,invocation},undefined,undefined,f.bound.d)).action,'block');
-  assert.equal((await decideConsent(f.gates,{...call.consent,owner_requested:false},undefined,undefined,f.bound.d)).action,'block');
-  f.bound.d.origin='device_observation';f.bound.d.media_type='app_event';
-  f.bound.d.content={app_event:{kind:'errand_result'}};
-  assert.equal((await decideConsent(f.gates,call.consent,undefined,undefined,f.bound.d)).action,'block');
-  f.bound.d.media_type='audio';f.bound.d.segment_basis='speech_candidate';f.bound.d.processing.path_id='voice_frontend_local_voiceprint';
-  f.bound.d.content={transcript:'开灯'};f.bound.d.speakers=[{identity_scope:'local_voiceprint',voiceprint:'owner',score:0.9,speech_ms:1200,segments:1}];
-  assert.equal((await decideConsent(f.gates,call.consent,undefined,undefined,f.bound.d)).action,'allow');
-  f.bound.d.intent_class='observation';
-  assert.equal((await decideConsent(f.gates,call.consent,undefined,undefined,f.bound.d)).action,'block');
-  f.bound.d.intent_class='explicit_request';
-  f.bound.d.origin='explicit_user_prompt';f.bound.d.media_type='text';f.bound.d.content={text:'开灯'};
-  f.bound.d.user_identity='unknown';
-  assert.equal((await decideConsent(f.gates,{...call.consent,consent_required:false,owner_requested:true},undefined,undefined,f.bound.d)).action,'block');
-  assert.equal(f.cards.list('owner').length,0);
-});
-
-test('a physical request in a continuation uses its verified owner origin',async t=>{
-  const f=await fixture(t),source={...f.bound.d,processed_event_id:'d:continuation',origin:'device_observation',
-    media_type:'app_event',source:{channel:'background_scheduled'},
-    content:{app_event:{kind:'capability_result',origin_processed_event_id:f.bound.d.processed_event_id}}} as ProcessedEvent;
-  const call={...f.consent,effect:'physical' as const,task_type:'ride',invocation:'interactive' as const};
-  const gates={...f.gates,ownerOrigin:async()=>f.bound.d,effectConsent:async()=>({status:'allowed'})};
-  assert.equal((await decideConsent(gates,call,undefined,undefined,source)).action,'allow');
-  for(const original of [undefined,{...f.bound.d,principal_id:'other'}])
-    assert.equal((await decideConsent({...gates,ownerOrigin:async()=>original},call,undefined,undefined,source)).action,'block');
-  assert.equal((await decideConsent(gates,{...call,invocation:'cron'},undefined,undefined,source)).action,'block');
-});
-
-test('care and location events cannot use a ride claim to authorize physical actions',async t=>{
-  for(const kind of ['proactive_care','place_transition']){
-    const f=await fixture(t);f.bound.d.content={app_event:{kind}};f.ports.paymentSource=()=>({ride_allowed:true});
-    assert.equal((await decideConsent(f.gates,{...f.consent,effect:'physical',ride_ok:true},undefined,'physical',f.bound.d)).action,'block');
-  }
-});
-
-test('a physical approval never dispatches and an old card without exact preview cannot continue',async t=>{
-  const f=await deferred(t),args={device:'灯',service:'light',property:'on',value:true};
-  const call={...f.frozen,args,consent:{...f.consent,effect:'physical' as const,target:'灯',summary:canonical(args)}};
-  const card=await f.cards.openCall(call,'old-request-with-preview','旧的单步确认');
-  await f.cards.decide(card.confirmation_id,{principal_id:'owner',device_id:'phone',device_type:'phone'},'approve');
-  assert.equal((await f.service.settle(card)).status.reason_code,'physical_confirmation_obsolete');
-  await f.service.recover();assert.equal(f.executed.length,0);
-  const {summary:_,...oldConsent}=call.consent;
-  const old={...call,idempotency_key:'old',consent:{...oldConsent,context:{...f.context,tool_call_id:'old'}}};
-  const oldCard=await f.cards.openCall(old,'old-request','旧的整串确认');
-  await f.cards.decide(oldCard.confirmation_id,{principal_id:'owner',device_id:'phone',device_type:'phone'},'approve');
-  assert.equal((await f.service.settle(oldCard)).status.reason_code,'physical_confirmation_obsolete');
   assert.equal(f.executed.length,0);
 });
 
@@ -412,7 +358,7 @@ test('restart recovers an approval and an interrupted execution becomes unknown 
   const f=await deferred(t),waiting=await f.service.decide(f.frozen);const card=await f.card();
   await f.cards.decide(card.confirmation_id,{principal_id:'owner',device_id:'phone',device_type:'phone'},'approve');
   await f.storage.publish('capability-call-executions',card.confirmation_id,Buffer.from('{"token":"interrupted"}'));
-  f.service.close();const restored=new CapabilityConfirmations(f.storage,f.cards,f.ports);t.after(()=>restored.close());
+  f.service.close();const restored=new CapabilityConfirmations(f.storage,f.cards,f.ports);cleanupScope(t).defer(()=>restored.close());
   assert.deepEqual(await restored.decide(f.frozen),waiting);
   await assert.rejects(restored.decide({...f.frozen,args:{message:'changed'}}),/FROZEN_CALL_CONFLICT/);
   await restored.recover();assert.equal(f.executed.length,0);assert.equal(f.followups.size,1);
@@ -425,8 +371,8 @@ test('a started execution stays uncertain when its original authorization is gon
   await f.cards.decide(card.confirmation_id,{principal_id:'owner',device_id:'phone',device_type:'phone'},'approve');
   await f.storage.publish('capability-call-executions',card.confirmation_id,Buffer.from('{"token":"interrupted"}'));
   const restored=new CapabilityConfirmations(f.storage,f.cards,{...f.ports,
-    gates:()=>({...f.gates,effectConsent:async()=>{throw new ContractError('SCHEDULE_OWNER_REQUIRED',403);}}),
-    followUp:async()=>{throw new ContractError('SCHEDULE_DEVICE_REQUIRED',403);}});t.after(()=>restored.close());
+    gates:()=>({...f.gates,send:async()=>{throw new ContractError('SCHEDULE_OWNER_REQUIRED',403);}}),
+    followUp:async()=>{throw new ContractError('SCHEDULE_DEVICE_REQUIRED',403);}});cleanupScope(t).defer(()=>restored.close());
   await restored.recover();assert.equal(f.executed.length,0);
   const result=f.receipts.at(-1)!;assert.equal(result.status.state,'unknown');
   assert.equal(result.status.reason_code,'EXECUTION_RECOVERY_CHECK_REQUIRED');assert.equal(result.next.retry,'after_check');
@@ -457,10 +403,10 @@ test('delivery recovery replays the result to a new run without executing again'
   const failing=new CapabilityConfirmations(f.storage,f.cards,{...f.ports,followUp:async()=>{throw Error('offline');}});
   await assert.rejects(failing.settle(card),/offline/);await failing.close();
   assert.equal(f.executed.length,1);
-  const restored=new CapabilityConfirmations(f.storage,f.cards,f.ports);t.after(()=>restored.close());
+  const restored=new CapabilityConfirmations(f.storage,f.cards,f.ports);cleanupScope(t).defer(()=>restored.close());
   await restored.recover();assert.equal(f.executed.length,1);assert.equal(f.followups.size,1);
   let repeated=0;
-  const again=new CapabilityConfirmations(f.storage,f.cards,{...f.ports,followUp:async()=>{repeated++;}});t.after(()=>again.close());
+  const again=new CapabilityConfirmations(f.storage,f.cards,{...f.ports,followUp:async()=>{repeated++;}});cleanupScope(t).defer(()=>again.close());
   await again.recover();assert.equal(repeated,0);assert.equal(f.executed.length,1);
   assert.deepEqual(JSON.parse(Buffer.from(await f.storage.read('capability-call-notifications',card.confirmation_id)).toString()),{state:'admitted'});
 });
@@ -477,7 +423,7 @@ test(`notification authorization ${reason} is terminal per record and later reco
     notifications++;
     if(call.idempotency_key==='frozen-key')throw new ContractError(reason,403);
     await f.ports.followUp(call,body,id);
-  }});t.after(()=>restored.close());
+  }});cleanupScope(t).defer(()=>restored.close());
   await restored.recover();await restored.recover();
   assert.equal(notifications,2);assert.equal(f.followups.size,1);assert.equal(f.executed.length,0);
   assert.deepEqual(JSON.parse(Buffer.from(await f.storage.read('capability-call-notifications',first.confirmation_id)).toString()),
@@ -514,7 +460,7 @@ test('unexecuted prepared attachments are finalized for approval denial and canc
   await f.service.decide(f.frozen);const card=await f.card();
   await f.cards.decide(card.confirmation_id,{principal_id:'owner',device_id:'phone',device_type:'phone'},'deny');
   await assert.rejects(f.service.settle(card),/release disconnected/);
-  const restored=new CapabilityConfirmations(f.storage,f.cards,f.ports);t.after(()=>restored.close());
+  const restored=new CapabilityConfirmations(f.storage,f.cards,f.ports);cleanupScope(t).defer(()=>restored.close());
   await restored.recover();assert.equal(attempts,2);assert.equal(f.executed.length,0);
   assert.equal(f.followups.size,1);
 });
@@ -527,13 +473,13 @@ test('resource disposal does not request an extra card',async t=>{
 test('a later file send without a new card keeps its prepared resource bound and never replays after restart',async t=>{
   const f=await deferred(t);f.frozen.package='fixture';
   f.frozen.preparation={input:structuredClone(f.frozen.args),resource:{snapshot:'copy'}};
-  f.ports.gates=()=>({...f.gates,effectConsent:async()=>({status:'allowed'})});
+  f.ports.gates=()=>({...f.gates,send:async()=>({status:'allowed'})});
   assert.equal((await f.service.decide(f.frozen)).action,'allow');assert.equal(f.cards.list('owner').length,0);
   const id=f.service.preparationId('owner',f.context,f.frozen.task_id,f.frozen.idempotency_key);
   await assert.rejects(f.service.originalCall('owner','fixture',id),/NOT_SETTLED/);
   await assert.rejects(f.service.originalCall('other','fixture',id),/ORIGINAL_CALL_REQUIRED/);
   f.ports.result=async()=>succeeded();
-  await f.service.close();const restored=new CapabilityConfirmations(f.storage,f.cards,f.ports);t.after(()=>restored.close());
+  await f.service.close();const restored=new CapabilityConfirmations(f.storage,f.cards,f.ports);cleanupScope(t).defer(()=>restored.close());
   assert.deepEqual((await restored.originalCall('owner','fixture',id)).args,f.frozen.args);
   const replay=await restored.replayPreparation('owner',f.context,f.frozen.task_id,f.frozen.idempotency_key,f.frozen.tool_name,f.frozen.preparation.input);
   assert.equal(replay?.action,'block');
@@ -542,10 +488,9 @@ test('a later file send without a new card keeps its prepared resource bound and
 test('workspace actions do not turn one-shot flags into approvals',async t=>{
   const f=await fixture(t),release={...f.consent,effect:'workspace' as const,task_type:'attachment_release',target:'ref-1,ref-2'};
   const seen:Record<string,unknown>[]=[];
-  const gates:ConsentPorts={...f.gates,effectConsent:(context,effect,...rest)=>{seen.push(effect);return f.gates.effectConsent(context,effect,...rest);}};
+  const gates:ConsentPorts={...f.gates,send:(context,call,...rest)=>{seen.push(call as unknown as Record<string,unknown>);return f.gates.send(context,call,...rest);}};
   assert.equal((await decideConsent(gates,{...f.consent,effect:'workspace'})).action,'allow');
   assert.equal(seen.length,0);
-  assert.equal((await decideConsent(gates,{...release,owner_requested:false})).action,'allow');
   assert.equal((await decideConsent(gates,release,undefined,'release-request')).action,'allow');
   assert.equal((await decideConsent(gates,{...f.consent,effect:'spend'})).action,'block');
   assert.equal((await decideConsent(gates,{...f.consent,effect:'self_change'})).action,'block');
@@ -598,7 +543,7 @@ for(const legacy of [false,true])test(`one execution slot cannot open a differen
   const f=await deferred(t);
   if(legacy)await f.cards.openCall(f.frozen,digest({key:f.frozen.idempotency_key,context:f.frozen.consent.context,task_id:f.frozen.task_id}),'pending');
   else await f.service.decide(f.frozen);
-  await f.service.close();const restored=new CapabilityConfirmations(f.storage,f.cards,f.ports);t.after(()=>restored.close());
+  await f.service.close();const restored=new CapabilityConfirmations(f.storage,f.cards,f.ports);cleanupScope(t).defer(()=>restored.close());
   const slot=(await f.ports.executionSlot(f.frozen))!,input=f.ports.executionInput(f.frozen);
   if(!legacy){
     const saved=Buffer.from(await f.storage.read('capability-confirmation-slots',digest(slot))).toString();
@@ -617,8 +562,8 @@ for(const recoverOnStart of [false,true])test(`an interrupted card publication r
   f.cards.openCall=async(...args)=>{if(fail){fail=false;throw new Error('CARD_PUBLICATION_INTERRUPTED');}return open(...args);};
   await assert.rejects(f.service.decide(f.frozen),/CARD_PUBLICATION_INTERRUPTED/);
   assert.equal(f.cards.list('owner').length,0);assert.equal(f.receipts.length,0);await f.service.close();
-  const cards=new VoiceConfirmations(new PosixStorage(f.storage.root));t.after(()=>cards.close());
-  const restored=new CapabilityConfirmations(f.storage,cards,f.ports);t.after(()=>restored.close());
+  const cards=new VoiceConfirmations(new PosixStorage(f.storage.root));cleanupScope(t).defer(()=>cards.close());
+  const restored=new CapabilityConfirmations(f.storage,cards,f.ports);cleanupScope(t).defer(()=>restored.close());
   if(recoverOnStart)await restored.recover();
   const slot=(await f.ports.executionSlot(f.frozen))!,input=f.ports.executionInput(f.frozen);
   await assert.rejects(restored.assertExecutionSlot('owner',slot,'other_tool',input,f.context),/CAPABILITY_FROZEN_CALL_CONFLICT/);
@@ -637,7 +582,7 @@ test('a held-slot retry repairs a lost initial waiting receipt after restart',as
   f.ports.receipt=async(...args)=>{if(fail){fail=false;throw new Error('WAITING_RECEIPT_WRITE_LOST');}await receipt(...args);};
   await assert.rejects(f.service.decide(f.frozen),/WAITING_RECEIPT_WRITE_LOST/);
   assert.equal(f.receipts.length,0);const card=await f.card();await f.service.close();
-  const restored=new CapabilityConfirmations(f.storage,f.cards,f.ports);t.after(()=>restored.close());
+  const restored=new CapabilityConfirmations(f.storage,f.cards,f.ports);cleanupScope(t).defer(()=>restored.close());
   const replay=await restored.assertExecutionSlot('owner',(await f.ports.executionSlot(f.frozen))!,f.frozen.tool_name,
     f.ports.executionInput(f.frozen),f.context);
   assert.equal(replay?.action,'block');assert.deepEqual(f.phases,['waiting']);
@@ -664,22 +609,6 @@ test('active frozen ownership isolates siblings sharing the same run session and
   assert.equal(f.service.executing(first),undefined);
 });
 
-
-for(const persistent of [false,true])test(`an original effect card stays blocked after approval and restart, persistent=${persistent}`,async t=>{
-  const f=await fixture(t),cards=new VoiceConfirmations(f.storage);t.after(()=>cards.close());
-  const effect={kind:'send',recipient:f.consent.target,task_type:f.consent.task_type,requested:persistent};
-  const {record}=await cards.openEffect(f.bound,{context:f.context,effect,ride_ok:false});
-  const {decision}=await cards.decide(record.confirmation_id,{principal_id:'owner',device_id:'phone',device_type:'phone'},'approve');
-  assert.equal((await confirmFrozenEffect(f.ports,f.bound,f.context,effect,false,record.approval_request_id!,
-    decision.confirmation!)).status,'allowed');
-  for(const storage of [f.storage,new PosixStorage(f.storage.root)]){
-    const replay=await effectConsent({...f.ports,storage},f.context,effect);
-    assert.equal(replay.status,'confirmation_required');
-    assert.equal((replay as {confirmation_id?:string}).confirmation_id,record.confirmation_id);
-    assert.equal((await effectConsent({...f.ports,storage},{...f.context,tool_call_id:'independent'},effect)).status,'allowed');
-  }
-});
-
 test('restorePending restores only unexpired undecided capability_call cards without touching ports, propagates storage errors, and recover leaves pending cards to startup',async t=>{
   let now=1000;
   const f=await deferred(t,{now:()=>now});
@@ -693,24 +622,24 @@ test('restorePending restores only unexpired undecided capability_call cards wit
   now=1500;
   const noHermesPorts:ConfirmationPorts={
     executionSlot:()=>{throw Error('UNEXPECTED_PORT_CALL');},executionInput:()=>{throw Error('UNEXPECTED_PORT_CALL');},
-    physicalPreview:()=>{throw Error('UNEXPECTED_PORT_CALL');},gates:()=>{throw Error('UNEXPECTED_PORT_CALL');},
+    gates:()=>{throw Error('UNEXPECTED_PORT_CALL');},
     execute:async()=>{throw Error('UNEXPECTED_PORT_CALL');},result:async()=>{throw Error('UNEXPECTED_PORT_CALL');},
     receipt:async()=>{throw Error('UNEXPECTED_PORT_CALL');},followUp:async()=>{throw Error('UNEXPECTED_PORT_CALL');},
     error:e=>{throw e;}
   };
-  const cards=new VoiceConfirmations(f.storage,{now:()=>now});t.after(()=>cards.close());
-  const service=new CapabilityConfirmations(f.storage,cards,noHermesPorts);t.after(()=>service.close());
+  const cards=new VoiceConfirmations(f.storage,{now:()=>now});cleanupScope(t).defer(()=>cards.close());
+  const service=new CapabilityConfirmations(f.storage,cards,noHermesPorts);cleanupScope(t).defer(()=>service.close());
   assert.deepEqual(await service.restorePending(),{restored:1});
   assert.deepEqual(cards.list('owner').map(row=>row.confirmation_id),[live.confirmation_id]);
   assert.deepEqual(await service.restorePending(),{restored:0},'repeat restorePending is idempotent');
   // recover() alone does not restore pending undecided cards into a fresh VoiceConfirmations.
-  const cards2=new VoiceConfirmations(f.storage,{now:()=>now});t.after(()=>cards2.close());
-  const service2=new CapabilityConfirmations(f.storage,cards2,f.ports);t.after(()=>service2.close());
+  const cards2=new VoiceConfirmations(f.storage,{now:()=>now});cleanupScope(t).defer(()=>cards2.close());
+  const service2=new CapabilityConfirmations(f.storage,cards2,f.ports);cleanupScope(t).defer(()=>service2.close());
   await service2.recover();
   assert.deepEqual(cards2.list('owner'),[],'recover settles decided/expired cards without restoring pending ones');
   // Storage read failure propagates out of restorePending instead of being swallowed.
   const brokenStorage={...f.storage,list:f.storage.list.bind(f.storage),read:async()=>{throw Object.assign(new Error('STORAGE_EIO'),{code:'EIO'});}};
-  const cards3=new VoiceConfirmations(f.storage,{now:()=>now});t.after(()=>cards3.close());
-  const service3=new CapabilityConfirmations(brokenStorage as never,cards3,noHermesPorts);t.after(()=>service3.close());
+  const cards3=new VoiceConfirmations(f.storage,{now:()=>now});cleanupScope(t).defer(()=>cards3.close());
+  const service3=new CapabilityConfirmations(brokenStorage as never,cards3,noHermesPorts);cleanupScope(t).defer(()=>service3.close());
   await assert.rejects(service3.restorePending(),/STORAGE_EIO/);
 });

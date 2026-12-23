@@ -1412,6 +1412,7 @@ actor ProductionRealtimePublicControlProvider:
     static let maximumCanonicalBodyBytes = 131_072
     private static let maximumResponseBytes = 131_072
 
+    private let buildCommit: String
     private let settingsStore: any SettingsStoring
     private let credentialStore: any CredentialStoring
     private let canonicalBodyProvider: any RealtimeCanonicalRequestBodyProviding
@@ -1481,6 +1482,7 @@ actor ProductionRealtimePublicControlProvider:
         credentialStore: any CredentialStoring,
         canonicalBodyProvider: any RealtimeCanonicalRequestBodyProviding,
         session: URLSession? = nil,
+        buildCommit: String = Bundle.main.object(forInfoDictionaryKey: "PAIOSBuildCommit") as? String ?? "",
         bootstrapRecoveryWindow: Duration = .seconds(60),
         originProbeNow: @escaping @Sendable () -> Date = { Date() },
         pendingStopDatabase: AssistantLocalOperationDatabase? = nil,
@@ -1489,6 +1491,7 @@ actor ProductionRealtimePublicControlProvider:
         recipientKeyStore: any E2EERecipientKeyStoring =
             KeychainE2EERecipientKeyStore()
     ) {
+        self.buildCommit = buildCommit
         self.pendingStopDatabase = pendingStopDatabase
         self.requiresDurableStop = requiresDurableStop
         self.settingsStore = settingsStore
@@ -1762,8 +1765,12 @@ actor ProductionRealtimePublicControlProvider:
                         RealtimePublicControlAdapterError.responseTooLarge,
                         RealtimePublicControlAdapterError.malformedFixture,
                         RealtimePublicControlAdapterError.invalidConnectionDetails,
+                        RealtimePublicControlAdapterError.missingBearerCredential,
+                        RealtimePublicControlAdapterError.invalidPublicOrigin,
+                        RealtimePublicControlAdapterError.staleBinding,
+                        RealtimeDevicePairingError.unavailable,
                         AssistantBootstrapError.remoteStopUnconfirmed {
-                    // A remote unknown is not damaged local storage. Keep its durable duty until accepted Start.
+                    // A remote or lock-screen credential unknown is not damaged local storage. Keep its durable duty until accepted Start.
                     pendingStopRestored = true
                     return pendingStop?.context
                 }
@@ -1813,6 +1820,7 @@ actor ProductionRealtimePublicControlProvider:
             context: RealtimeCanonicalRequestContext(operation: .bootstrap, localBinding: intent.operationID),
             preservedBody: intent.requestBody, replayOrigin: intent.origin ?? pairedOrigin())
         request.url = request.url?.deletingLastPathComponent().appendingPathComponent("bootstrap/reconcile")
+        request.setValue(nil, forHTTPHeaderField: "X-Client-Commit")
         defer { request.httpBody = nil; request.setValue(nil, forHTTPHeaderField: "Authorization") }
         let reply = try await sendOnce(request)
         let data = reply.data
@@ -2421,6 +2429,9 @@ actor ProductionRealtimePublicControlProvider:
             "Bearer \(token)",
             forHTTPHeaderField: "Authorization"
         )
+        if operation == .bootstrap, buildCommit.range(of: #"\A[0-9a-f]{40}\z"#, options: .regularExpression) != nil {
+            request.setValue(buildCommit, forHTTPHeaderField: "X-Client-Commit")
+        }
         request.setValue(nil, forHTTPHeaderField: "Transfer-Encoding")
         request.setValue(nil, forHTTPHeaderField: "Idempotency-Key")
         return request
@@ -2528,6 +2539,7 @@ actor ProductionRealtimePublicControlProvider:
         guard originProbe == nil, originProbeNow() >= nextOriginProbeAt else { return }
         var proof = reply.request
         proof.url = URL(string: RealtimeAPIOriginMigration.canonicalOrigin + "/v1/realtime/bootstrap/reconcile")!
+        proof.setValue(nil, forHTTPHeaderField: "X-Client-Commit")
         proof.timeoutInterval = 5
         let transport = session, adapter = adapter, proofRequest = proof
         originProbe = Task.detached { [weak self] in

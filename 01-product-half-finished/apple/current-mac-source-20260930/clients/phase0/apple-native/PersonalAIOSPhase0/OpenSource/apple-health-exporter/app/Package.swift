@@ -19,7 +19,7 @@ let package = Package(
         ),
         .package(
             url: "https://github.com/livekit/client-sdk-swift.git",
-            exact: "2.17.0"
+            exact: "2.18.0"
         )
     ],
     targets: [

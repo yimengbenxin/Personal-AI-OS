@@ -1,8 +1,16 @@
 import {check} from '../contracts.ts';
+import type {PlatformOperation} from '../platform-operation.ts';
 import {HEALTH_METRICS,metricByKey,SLEEP_NAMES,workoutName,type HealthMetricSpec} from './metrics.ts';
 import {type HealthStore,type HealthDay,type StoredSample} from './store.ts';
 import {boundary,localDay,nextDay,validDay} from './calendar.ts';
 import {aggregateNumber,duration,type WorkoutValue} from './summary.ts';
+
+export function operations({health, time_zone}: {health: HealthStore | undefined; time_zone: string}): PlatformOperation[] {
+  return [{id: 'platform:health_query', async run(args, {principal_id}) {
+    check(health, 'HEALTH_NOT_CONFIGURED', 503);
+    return queryHealth(health, principal_id, args, Date.now(), time_zone);
+  }}];
+}
 
 /** Owner-only `paios_health_query`. One metric, reporting days or bounded start-time sample pages. */
 export const HEALTH_QUERY_METRICS=['overview',...HEALTH_METRICS.map(spec=>spec.key)] as const;

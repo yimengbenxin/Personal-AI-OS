@@ -1,6 +1,6 @@
 import type { Pool, PoolClient, QueryResultRow } from "pg";
 
-import { withTransaction } from "./transaction.ts";
+import { isManagedTransactionClient, withTransaction } from "./transaction.ts";
 
 export type CredentialFenceAdmissionClient = PoolClient;
 
@@ -169,7 +169,11 @@ export interface CredentialFencePort {
   /** A read-only replay/verification seam for callers that retry admission. */
   readonly replay: (tuple: CredentialFenceTuple) => Promise<CredentialFenceSnapshot>;
   /** Holds the tuple lock through the bounded credential/participant admission callback. */
-  readonly withAdmission: <T>(tuple: CredentialFenceTuple, callback: (client?: PoolClient) => Promise<T>) => Promise<T>;
+  readonly withAdmission: <T>(
+    tuple: CredentialFenceTuple,
+    callback: (client?: PoolClient) => Promise<T>,
+    client?: PoolClient,
+  ) => Promise<T>;
   readonly close: () => Promise<void>;
 }
 
@@ -243,15 +247,24 @@ export class RealtimeCredentialFence implements CredentialFencePort {
     return this.verify(tuple);
   }
 
-  async withAdmission<T>(tupleInput: CredentialFenceTuple, callback: (client?: PoolClient) => Promise<T>): Promise<T> {
+  async withAdmission<T>(
+    tupleInput: CredentialFenceTuple,
+    callback: (client?: PoolClient) => Promise<T>,
+    client?: PoolClient,
+  ): Promise<T> {
     this.#assertOpen();
     const tuple = normalizeCredentialFenceTuple(tupleInput);
-    return withTransaction(this.#pool, async (client) => {
-      await this.lock(client, tuple);
-      const active = await this.#readActive(client, tuple);
+    const run = async (txClient: PoolClient): Promise<T> => {
+      await this.lock(txClient, tuple);
+      const active = await this.#readActive(txClient, tuple);
       if (active.active) throw new CredentialFenceError("CREDENTIAL_FENCE_ACTIVE");
-      return callback(client);
-    });
+      return callback(txClient);
+    };
+    if (client !== undefined) {
+      if (!isManagedTransactionClient(client)) throw new TypeError("managed transaction client is required");
+      return run(client);
+    }
+    return withTransaction(this.#pool, run);
   }
 
   async close(): Promise<void> {

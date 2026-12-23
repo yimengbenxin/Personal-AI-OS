@@ -12,6 +12,12 @@ struct WatchInstallationIdentityContextDiagnostic: Equatable, Sendable {
 #if os(iOS)
 /// Owns installation identity verification and pairing epochs, not transport publication.
 final class WatchIdentityHandler: @unchecked Sendable {
+    private static let allowedContextKeys: Set<String> = [
+        "payload",
+        WatchCyclingMetricEnvelope.contextKey,
+        WatchCyclingWorkoutSnapshot.contextKey,
+        "yimi_appearance_receipt"
+    ]
     private let sender: any WatchPhoneConnectivitySending
     private let physicalExportLock = NSLock()
     private var physicalReachabilityContinuation:
@@ -197,7 +203,7 @@ final class WatchIdentityHandler: @unchecked Sendable {
             )
             return .absent
         }
-        guard Set(context.keys) == Set(["payload"]),
+        guard Set(context.keys).isSubset(of: Self.allowedContextKeys),
               let observation = try?
                 WatchInstallationIdentityObservation.decodeStrict(payload)
         else {

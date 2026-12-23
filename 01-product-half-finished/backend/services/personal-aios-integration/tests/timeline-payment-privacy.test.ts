@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -26,7 +27,7 @@ async function fixture(t:test.TestContext){
     await runtime.configureTimeline({directory:join(root,'timeline')});
     return {runtime,payment,source:await runtime.authenticate('phone')};
   }
-  let current=await start();t.after(async()=>{await current.runtime.close();await rm(root,{recursive:true,force:true});});
+  let current=await start();scope(t).defer(()=>rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{await current.runtime.close();});
   async function submit(event:string,session:string,payload:string|object,call=false){
     const {runtime,source}=current,raw:RawEvent={schema_version:EVENT_SCHEMA,event_id:event,device_id:source.device_id,device_type:source.device_type,captured_at:new Date().toISOString(),source:{channel:'fixture'},
       media_type:typeof payload==='string'?'text':'app_event',mime:typeof payload==='string'?'text/plain;charset=utf-8':'application/json',representation:'uploaded_original',payload:Buffer.from(typeof payload==='string'?payload:JSON.stringify(payload))};
@@ -74,7 +75,7 @@ for(const rendered of [true,'pending'] as const)test(`private scheduled final st
   const f=await fixture(t),session='scheduled-private';let shown='';
   t.mock.method(console,'warn',()=>{});
   f.current.payment.recordReplySource('owner',session,{kind:'payment_context'});
-  const stop=await f.current.runtime.watchCare(f.current.source,async(_id,text,_reminder,privacy)=>{assert.equal(privacy?.private,'payment');shown=text;return rendered;});t.after(stop);
+  const stop=await f.current.runtime.watchCare(f.current.source,async(_id,text,_reminder,privacy)=>{assert.equal(privacy?.private,'payment');shown=text;return rendered;});scope(t).defer(stop);
   const scheduled=await f.submit('private-scheduled',session,{kind:'scheduled_task',task:'办理后续工作'});
   await f.finish(scheduled,session,'付款后续结果');
   await until(()=>shown,text=>text==='付款后续结果');

@@ -37,9 +37,9 @@ import org.json.JSONObject
 internal fun formalPacket(bytes: ByteArray, sessionId: String): JSONObject {
     return JSONObject(String(bytes, Charsets.UTF_8)).also {
         require(it.getString("schema_version") == "paios.central.text-envelope.v1" && it.getString("session_id") == sessionId)
-        if (it.getString("operation") == "ready") {
-            require(it.keys().asSequence().toSet().all { key -> key in setOf("schema_version", "session_id", "operation", "history_epoch") })
-            if (it.has("history_epoch")) require(it.getString("history_epoch").matches(Regex("^[a-f0-9]{32}$")))
+        if (it.getString("operation") == "ready" && it.has("history_epoch")) {
+            require(!it.isNull("history_epoch") && it.get("history_epoch") is String &&
+                it.getString("history_epoch").matches(Regex("^[a-f0-9]{32}$")))
         }
     }
 }
@@ -58,8 +58,42 @@ class LiveSession(private val context: Context, private val scope: CoroutineScop
     private val onPlayback: (Boolean) -> Unit = {}) {
     @Volatile private var room: Room? = null
     private var engine: Room? = null
-    private var localMicrophone: LocalAudioTrack? = null
+    @Volatile private var localMicrophone: LocalAudioTrack? = null
     private var localWake = false
+    private val evidenceLock = Any()
+    private val sessionStartedNs = android.os.SystemClock.elapsedRealtimeNanos()
+    private var audioSequence = 0L
+    private var audioSamples = 0L
+    private var audioLastCallbackNs = 0L
+    private var audioStopGeneration = 0L
+    private var audioStopSequence = 0L
+    private var audioStoppedAtNs = 0L
+    private val microphoneEvidenceSink = object : AudioTrackSink {
+        override fun onData(audio: java.nio.ByteBuffer, bits: Int, rate: Int, channels: Int, frames: Int, capturedMs: Long) {
+            val nowNs = android.os.SystemClock.elapsedRealtimeNanos()
+            synchronized(evidenceLock) {
+                audioSequence++
+                audioSamples += frames.coerceAtLeast(0).toLong()
+                audioLastCallbackNs = nowNs
+            }
+        }
+    }
+    fun microphoneCaptureEvidence(): JSONObject {
+        val publishedTracks = if (room?.localParticipant?.getTrackPublication(Track.Source.MICROPHONE) != null) 1 else 0
+        val released = localMicrophone == null && publishedTracks == 0
+        return synchronized(evidenceLock) {
+            JSONObject()
+                .put("session_started_ns", sessionStartedNs)
+                .put("sequence", audioSequence)
+                .put("samples", audioSamples)
+                .put("last_callback_ns", audioLastCallbackNs)
+                .put("tracks", publishedTracks)
+                .put("stop_generation", audioStopGeneration)
+                .put("stop_sequence", audioStopSequence)
+                .put("stopped_at_ns", audioStoppedAtNs)
+                .put("released", released)
+        }
+    }
     private val speakers = mutableMapOf<RemoteAudioTrack, AudioTrackSink>()
     private val audioFocus by lazy { AudioFocusHandler(context) }
     @Volatile private var playbackEnabled = false
@@ -69,12 +103,36 @@ class LiveSession(private val context: Context, private val scope: CoroutineScop
         }
         playbackEnabled = enabled
         speakers.keys.forEach { it.setVolume(if (enabled) 1.0 else 0.0) }
-        if (!enabled) { playbackExpiry?.cancel(); onPlayback(false) }
+        if (!enabled) { lastPlaybackAt = 0L; playbackExpiry?.cancel(); playbackExpiry = null; onPlayback(false) }
+    }
+    private fun markCallPlayback(activeScope: CoroutineScope, candidate: Room) {
+        val tick = android.os.SystemClock.elapsedRealtime()
+        if (tick - lastPlaybackAt < 100) return
+        lastPlaybackAt = tick
+        activeScope.launch playback@{
+            if (room !== candidate || !playbackEnabled) return@playback
+            onPlayback(true); playbackExpiry?.cancel()
+            playbackExpiry = activeScope.launch { delay(250); onPlayback(false) }
+        }
+    }
+    internal fun externalCallPlayback(active: Boolean) {
+        val activeScope = roomScope ?: return
+        val candidate = room ?: return
+        if (!active) {
+            lastPlaybackAt = 0L
+            activeScope.launch {
+                if (room !== candidate) return@launch
+                playbackExpiry?.cancel(); playbackExpiry = null; onPlayback(false)
+            }
+            return
+        }
+        if (!playbackEnabled) return
+        markCallPlayback(activeScope, candidate)
     }
     private var playbackExpiry: Job? = null
     @Volatile private var lastPlaybackAt = 0L
     private var binding: GatewayClient.Connection? = null
-    private var roomScope: CoroutineScope? = null
+    @Volatile private var roomScope: CoroutineScope? = null
     private var cleanup: Deferred<Unit>? = null
     private val gatewayReady = ConnectionLoop()
     private val cameraReceipt = CameraFrameReceipt()
@@ -97,7 +155,8 @@ class LiveSession(private val context: Context, private val scope: CoroutineScop
         candidate.registerTextStreamHandler("paios.central.sealed-text.v1") { receiver, sender ->
             if (!trusted(candidate, sender.value, receiver.info.encryptionType)) return@registerTextStreamHandler
             activeScope.launch {
-                boundary(candidate) {
+                try {
+                    if (room !== candidate) return@launch
                     val bytes = java.io.ByteArrayOutputStream()
                     receiver.flow.collect { chunk ->
                         val encoded = chunk.toByteArray(Charsets.UTF_8)
@@ -108,6 +167,11 @@ class LiveSession(private val context: Context, private val scope: CoroutineScop
                     require(room === candidate && value.getString("operation") == "ready")
                     onMessage(value)
                     gatewayReady.connected()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    Log.w("Yimi", "ready_failed ${error.javaClass.simpleName}: ${error.message}")
+                    fail(candidate, error)
                 }
             }
         }
@@ -145,14 +209,7 @@ class LiveSession(private val context: Context, private val scope: CoroutineScop
                                 if (!playbackEnabled || bits != 16) return
                                 val samples = data.duplicate().order(java.nio.ByteOrder.LITTLE_ENDIAN).asShortBuffer()
                                 if ((0 until samples.remaining()).none { kotlin.math.abs(samples.get(it).toInt()) > 32 }) return
-                                val tick = android.os.SystemClock.elapsedRealtime()
-                                if (tick - lastPlaybackAt < 100) return
-                                lastPlaybackAt = tick
-                                activeScope.launch playback@{
-                                    if (room !== candidate || !playbackEnabled) return@playback
-                                    onPlayback(true); playbackExpiry?.cancel()
-                                    playbackExpiry = activeScope.launch { delay(250); onPlayback(false) }
-                                }
+                                markCallPlayback(activeScope, candidate)
                             }
                         }
                         track.setVolume(if (playbackEnabled) 1.0 else 0.0)
@@ -204,13 +261,24 @@ class LiveSession(private val context: Context, private val scope: CoroutineScop
         gatewayReady.failed(java.io.IOException("Gateway participant disconnected"))
         cameraReceipt.disconnected(java.io.IOException("Gateway participant disconnected"))
         room = null; binding = null; roomScope?.cancel(); roomScope = null
-        localMicrophone?.let { candidate.localParticipant.unpublishTrack(it, stopOnUnpublish = false) }
-        candidate.disconnect()
-        candidate.unregisterTextStreamHandler("paios.central.sealed-text.v1")
-        candidate.unregisterByteStreamHandler("paios.central.voice.v1")
-        // dispose() is idempotent, including when the SDK already disposed a published track on disconnect.
-        releaseLocalCapture()
-        if (localWake) refreshLocalCapture()
+        try {
+            try { localMicrophone?.let { candidate.localParticipant.unpublishTrack(it, stopOnUnpublish = false) } }
+            catch (error: Exception) { Log.w("Yimi", "retire_unpublish_failed ${error.javaClass.simpleName}: ${error.message}") }
+            finally {
+                try { candidate.disconnect() }
+                catch (error: Exception) { Log.w("Yimi", "retire_disconnect_failed ${error.javaClass.simpleName}: ${error.message}") }
+                try {
+                    candidate.unregisterTextStreamHandler("paios.central.sealed-text.v1")
+                    candidate.unregisterByteStreamHandler("paios.central.voice.v1")
+                } catch (error: Exception) { Log.w("Yimi", "retire_unregister_failed ${error.javaClass.simpleName}: ${error.message}") }
+            }
+        } finally {
+            // dispose() is idempotent, including when the SDK already disposed a published track on disconnect.
+            releaseLocalCapture()
+        }
+        if (localWake) try { refreshLocalCapture() } catch (error: Exception) {
+            Log.w("Yimi", "retire_wake_refresh_failed ${error.javaClass.simpleName}: ${error.message}")
+        }
     }
     private fun localEngine(): Room = engine ?: run {
         LiveKit.init(context.applicationContext)
@@ -222,16 +290,30 @@ class LiveSession(private val context: Context, private val scope: CoroutineScop
     }
     private fun refreshLocalCapture(): LocalAudioTrack {
         val track = localMicrophone ?: localEngine().localParticipant.createAudioTrack().also {
-            localMicrophone = it; listener?.let(it::addSink)
+            localMicrophone = it; it.addSink(microphoneEvidenceSink); listener?.let(it::addSink)
         }
         if (localWake) track.prewarm()
         return track
     }
-    private fun releaseLocalCapture() {
-        localMicrophone?.let { track ->
-            track.stopPrewarm(); track.stop(); track.dispose()
-            localMicrophone = null
+    private fun disposeLocalCapture(track: LocalAudioTrack) {
+        try {
+            runCatching { track.removeSink(microphoneEvidenceSink) }
+            runCatching { track.stopPrewarm() }
+            runCatching { track.stop() }
+        } finally {
+            runCatching { track.dispose() }.onFailure { Log.w("Yimi", "mic_dispose_failed ${it.javaClass.simpleName}: ${it.message}") }
+            val nowNs = android.os.SystemClock.elapsedRealtimeNanos()
+            synchronized(evidenceLock) {
+                audioStopGeneration++
+                audioStopSequence = audioSequence
+                audioStoppedAtNs = nowNs
+            }
         }
+    }
+    private fun releaseLocalCapture() {
+        val track = localMicrophone ?: return
+        localMicrophone = null
+        disposeLocalCapture(track)
     }
     /** Local-only capture uses the SDK's recorder, including while the transport is disconnected. */
     fun localWake(on: Boolean) {
@@ -255,6 +337,10 @@ class LiveSession(private val context: Context, private val scope: CoroutineScop
         val active = room?.takeIf { it.state == Room.State.CONNECTED } ?: return false
         val participant = active.localParticipant
         val publication = participant.getTrackPublication(Track.Source.MICROPHONE)
+        if (value == Microphone.Off && publication == null && localMicrophone == null) {
+            Log.i("Yimi", "microphone off")
+            return room === active && active.state == Room.State.CONNECTED
+        }
         val track = refreshLocalCapture()
         try {
             when {
@@ -265,8 +351,8 @@ class LiveSession(private val context: Context, private val scope: CoroutineScop
                 }
                 value == Microphone.Muted -> publication?.muted = true
                 else -> {
-                    participant.unpublishTrack(track, stopOnUnpublish = false)
-                    if (!localWake) releaseLocalCapture()
+                    try { participant.unpublishTrack(track, stopOnUnpublish = false) }
+                    finally { if (!localWake) releaseLocalCapture() }
                 }
             }
         }
@@ -313,8 +399,15 @@ class LiveSession(private val context: Context, private val scope: CoroutineScop
         localWake = false; room?.let(::retire)
         val track = localMicrophone; localMicrophone = null
         val retired = engine; engine = null
-        microphoneDisabled = scope.async(NonCancellable + Dispatchers.IO) { track?.stopPrewarm(); track?.stop(); track?.dispose() }
-        cleanup = scope.async(NonCancellable + Dispatchers.IO) { microphoneDisabled.await(); retired?.release() }
+        microphoneDisabled = scope.async(NonCancellable + Dispatchers.IO) {
+            track?.let(::disposeLocalCapture)
+        }
+        cleanup = scope.async(NonCancellable + Dispatchers.IO) {
+            microphoneDisabled.await()
+            try { retired?.release() } catch (error: Exception) {
+                Log.w("Yimi", "engine_release_failed ${error.javaClass.simpleName}: ${error.message}")
+            }
+        }
         return cleanup
     }
 }

@@ -1,11 +1,26 @@
 """Capture the still-running model consumers before the release can stop them."""
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 from pathlib import Path
-import shutil
 import subprocess
-import tempfile
+import uuid
+
+
+@contextmanager
+def _reader_mount(host, release: Path) -> Iterator[list[str]]:
+    """Yield Docker mount arguments for the release's reader tree. Propagate Docker command errors."""
+    image = host.definition(release)['services']['gateway' + host.suffix]['image']
+    volume = 'paios-previous-' + uuid.uuid4().hex
+    subprocess.run(['docker', 'volume', 'create', volume], check=True, capture_output=True)
+    try:
+        subprocess.run(['docker', 'run', '--rm', '--network', 'none', '--pull', 'never',
+                        '-v', volume + ':/opt/paios', '--entrypoint', '/bin/true', image],
+                       check=True, capture_output=True)
+        yield ['-v', volume + ':/opt/paios-previous:ro']
+    finally:
+        subprocess.run(['docker', 'volume', 'rm', volume], check=True, capture_output=True)
 
 
 def _result(run, command, *, payload):
@@ -34,13 +49,11 @@ def prepare(host, current, candidate, receipt):
     old = host.runner(current)
     prefix = ['exec', '-T', '--user', '10000', '--workdir', '/tmp']
     source = candidate / 'deploy/cloud'
-    # A release without this declaration runs consumers (phone YAML, runtime.json voice) that do not read the authority.
-    legacy = not (Path(current) / 'deploy/cloud/model-settings-migrate.ts').is_file()
 
     def capture():
         observed = _result(old, prefix + ['gateway' + host.suffix, 'node', '--input-type=module'],
                            payload=(source / 'model-settings-observe.ts').read_text())
-        if legacy:
+        if observed['consumers'] == 'legacy':
             observed.update(_result(old, prefix + ['hermes' + host.suffix, '/opt/paios-phone/bin/python', '-'],
                                     payload=(source / 'model-settings-observe.py').read_text()))
         return observed
@@ -55,14 +68,7 @@ def prepare(host, current, candidate, receipt):
         if value:
             keys.add(value['key_file'])
     with ExitStack() as resources:
-        integration = '01-product-half-finished/backend/services/personal-aios-integration'
-        previous = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix='paios-previous-source-'))) / 'integration'
-        shutil.copytree(Path(current) / integration, previous, symlinks=True)
-        gateway = old(['ps', '-q', 'gateway' + host.suffix], capture_output=True, text=True).stdout.strip()
-        subprocess.run(['docker', 'cp', gateway + ':/opt/paios/' + integration + '/node_modules',
-                        str(previous / 'node_modules')], check=True, capture_output=True)
-        bindings = ['-v', str(current) + ':/opt/paios-previous:ro',
-                    '-v', str(previous) + ':/opt/paios-previous/' + integration + ':ro']
+        bindings = resources.enter_context(_reader_mount(host, current))
         for key in sorted(keys):
             choices = [mount for mount in mounts if mount['type'] == 'bind'
                        and (key == mount['target'] or key.startswith(mount['target'].rstrip('/') + '/'))]
@@ -77,7 +83,7 @@ def prepare(host, current, candidate, receipt):
         run = host.runner(candidate)
         payload = json.dumps(running)
         receipt['model_settings_preflight'] = _result(run, command, payload=payload)
-        if legacy:
+        if running['consumers'] == 'legacy':
             # A later rollback to this release restores these consumers; its receipt lists them against the saved choices.
             consumers = {'previous_release': str(current), **{key: running[key] for key in ('phone', 'ocr', 'config') if key in running}}
             consumers_record(candidate).write_text(json.dumps(consumers, sort_keys=True))
@@ -105,15 +111,16 @@ def check_rollback(host, source, target, receipt):
     source, target = Path(source), Path(target)
     if not (source / 'deploy/cloud/model-settings-migrate.ts').is_file():
         return []
-    command = ['run', '--rm', '--no-deps', '-T', '--pull', 'never', '-v', str(target) + ':/opt/paios-previous:ro',
-               'gateway' + host.suffix, 'node', 'deploy/cloud/model-settings-migrate.ts',
-               '--config', '/etc/paios/cloud.json', '--legacy-root', '/opt/paios-previous', '--verify-only']
+    reader = ['gateway' + host.suffix, 'node', 'deploy/cloud/model-settings-migrate.ts',
+              '--config', '/etc/paios/cloud.json', '--legacy-root', '/opt/paios-previous', '--verify-only']
     record = json.loads(consumers_record(source).read_text()) if consumers_record(source).is_file() else None
     payload = ''
     if record and record['previous_release'] == str(target):
-        command.append('--consumers-stdin')
+        reader.append('--consumers-stdin')
         payload = json.dumps({key: value for key, value in record.items() if key != 'previous_release'})
-    receipt['model_settings_rollback'] = _result(host.runner(source), command, payload=payload)
+    with _reader_mount(host, target) as bindings:
+        command = ['run', '--rm', '--no-deps', '-T', '--pull', 'never', *bindings, *reader]
+        receipt['model_settings_rollback'] = _result(host.runner(source), command, payload=payload)
     return receipt['model_settings_rollback'].get('differences', [])
 
 

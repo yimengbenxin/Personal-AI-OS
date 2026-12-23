@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
@@ -36,7 +37,7 @@ async function fixture(t:any,deadline=60000){
   await writeFile(join(root,'password'),'secret\n');
   const config={url:`http://127.0.0.1:${(server.address() as any).port}`,username:'scoped',password_file:join(root,'password')};
   const cold=new ColdStorage(join(root,'hot'),config,deadline);
-  t.after(async()=>{await cold.close();server.closeAllConnections();await new Promise<void>(done=>server.close(()=>done()));await rm(root,{recursive:true,force:true});});
+  scope(t).defer(()=>rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{await cold.close();server.closeAllConnections();await new Promise<void>(done=>server.close(()=>done()));});
   return {cold,objects,requests,state,root,config};
 }
 const record=(text:string)=>({namespace:'raw',key:sha256(Buffer.from(text)),bytes:Buffer.from(text)});
@@ -52,7 +53,7 @@ test('successful uploads do not require a follow-up read',async t=>{
 
 test('WebDAV PUT failure preserves the hot original until a successful retry',async t=>{
   const f=await fixture(t),storage=new PosixStorage(join(f.root,'capture'),{cold:{...f.config,url:`${f.config.url}/dav`}});
-  t.after(()=>storage.close());
+  scope(t).defer(()=>storage.close());
   const bytes=Buffer.from('original during PUT outage'),key=sha256(bytes),r={namespace:'objects',key,bytes};
   await storage.publish(r.namespace,key,bytes);f.state.putStatus=503;
   await assert.rejects(storage.moveCold([r]),/COLD_HTTP_FAILED/);
@@ -150,7 +151,7 @@ test('backup folder creation rejects forbidden MKCOL before uploading; URL query
 
 test('tiering removes the hot copy only after the remote copy matches',async t=>{
   const f=await fixture(t),storage=new PosixStorage(join(f.root,'capture'),{cold:f.config,layout:'files'}),archive=new RawArchive(storage,65536);
-  t.after(async()=>{await archive.close();await storage.close();});
+  scope(t).defer(async()=>{await archive.close();await storage.close();});
   await storage.prepareCapture();const r={...record('tiered original'),namespace:'objects'};
   await storage.publish(r.namespace,r.key,r.bytes);await storage.moveCold([r]);
   const old=new Date(Date.now()-3*86400000);await utimes(join(storage.root,'objects',r.key),old,old);
@@ -171,7 +172,7 @@ test('tiering removes the hot copy only after the remote copy matches',async t=>
 
 for(const uploaded of [false,true])test(`tiering moves an overdue ${uploaded?'copied':'new'} record while foreground cold reads fill the queue`,async t=>{
   const f=await fixture(t),storage=new PosixStorage(join(f.root,'capture'),{cold:f.config,layout:'files'}),archive=new RawArchive(storage,65536);
-  t.after(async()=>{await archive.close();await storage.close();});
+  scope(t).defer(async()=>{await archive.close();await storage.close();});
   archive.setSessionFolding(false);await storage.prepareCapture();const cold=storage.cold!,packs:string[]=[];
   for(let n=0;n<8;n++)packs.push((await cold.move([record(`foreground ${n}`)])).pack);
   const r={...record('overdue original'),namespace:'objects'};
@@ -225,7 +226,7 @@ fs.appendFileSync(process.env.PAIOS_TEST_CODEC_PIDS,process.pid+'\\n');
 process.stdin.resume();process.stdin.on('end',()=>{process.stderr.write('controlled failure');process.exitCode=1;});
 `,{mode:0o700});
   process.env.PATH=bin+':'+savedPath;process.env.PAIOS_TEST_CODEC_PIDS=pidFile;
-  t.after(()=>{process.env.PATH=savedPath;if(savedPid===undefined)delete process.env.PAIOS_TEST_CODEC_PIDS;else process.env.PAIOS_TEST_CODEC_PIDS=savedPid;});
+  scope(t).defer(()=>{process.env.PATH=savedPath;if(savedPid===undefined)delete process.env.PAIOS_TEST_CODEC_PIDS;else process.env.PAIOS_TEST_CODEC_PIDS=savedPid;});
   const bytes=Buffer.alloc(320),r={namespace:'objects',key:sha256(bytes),bytes,format:'pcm_s16le:16000:1'};
   await assert.rejects(f.cold.move([r]),/COLD_FLAC_FAILED/);
   const pids=(await readFile(pidFile,'utf8')).trim().split('\n').map(Number);assert.equal(pids.length,1);
@@ -249,11 +250,61 @@ test('pack listings probe locations by pack per row instead of scanning every lo
     assert.deepEqual((await f.cold.packs(true,referenced[0]!,1)).map(p=>p.key),[referenced[1]]);
     assert.deepEqual((await f.cold.packs('unreferenced')).map(p=>p.key),unreferenced);
   }finally{DatabaseSync.prototype.prepare=prepare;}
-  const db=new DatabaseSync(join(f.root,'hot','cold.sqlite'),{readOnly:true});t.after(()=>db.close());
+  const db=new DatabaseSync(join(f.root,'hot','cold.sqlite'),{readOnly:true});scope(t).defer(()=>db.close());
   const listings=seen.filter(sql=>/FROM packs/u.test(sql));assert.equal(listings.length,3);
   for(const sql of listings){
     const plan=db.prepare('EXPLAIN QUERY PLAN '+sql).all('',8).map(row=>String(row.detail));
     assert.ok(!plan.some(step=>/^SCAN l(ocations)?\b|LIST SUBQUERY/u.test(step)),`${sql}: ${plan.join(' | ')}`);
     assert.ok(plan.some(step=>/^SEARCH l(ocations)?\b.*\(pack=\?\)|FOR IN-OPERATOR/u.test(step)),`${sql}: ${plan.join(' | ')}`);
   }
+});
+
+test('uploadBackup queues behind in-flight foreground cold reads and serializes with concurrent maintenance',async t=>{
+  const f=await fixture(t),storage=new PosixStorage(join(f.root,'capture'),{cold:f.config,layout:'files'}),archive=new RawArchive(storage,65536);
+  scope(t).defer(async()=>{await archive.close();await storage.close();});
+  archive.setSessionFolding(false);await storage.prepareCapture();const cold=storage.cold!;
+  const a={...record('overdue pack one'),namespace:'objects'},b={...record('overdue pack two'),namespace:'objects'};
+  await storage.publish(a.namespace,a.key,a.bytes);await storage.publish(b.namespace,b.key,b.bytes);
+  const packA=(await storage.moveCold([a])).pack,packB=(await storage.moveCold([b])).pack;
+  const old=new Date(Date.now()-3*86400000);
+  await utimes(join(storage.root,a.namespace,a.key),old,old);await utimes(join(storage.root,b.namespace,b.key),old,old);
+
+  let release!:()=>void,entered!:()=>void;
+  f.state.getGate=new Promise<void>(done=>{release=done;});
+  const readStarted=new Promise<void>(done=>{entered=done;});f.state.onGet=entered;
+  const reads=[cold.records(packA),cold.records(packB)];
+  const payload1=Buffer.from('encrypted-backup-during-read');
+  let receipt1:{name:string;size:number;sha256:string};
+  try{
+    await readStarted;
+    assert.equal(cold.snapshot().active,1);assert.equal(cold.snapshot().queued,1);
+    const upload1=archive.uploadBackup('during-read.age',payload1);
+    await until(()=>cold.snapshot().queued===2);
+    release();f.state.getGate=undefined;
+    [receipt1]=await Promise.all([upload1,...reads]);
+  }finally{release();f.state.getGate=undefined;}
+  assert.deepEqual(receipt1,{name:'during-read.age',size:payload1.length,sha256:sha256(payload1)});
+  assert.deepEqual(await archive.downloadBackup('during-read.age'),payload1);
+
+  f.state.targets.length=0;
+  f.state.getGate=new Promise<void>(done=>{release=done;});
+  const maintStarted=new Promise<void>(done=>{entered=done;});f.state.onGet=entered;
+  const maint=archive.maintenance(1,Date.now(),{budget_ms:5000});
+  const payload2=Buffer.from('encrypted-backup-during-maintenance');
+  let receipt2:{name:string;size:number;sha256:string};
+  try{
+    await maintStarted;
+    const upload2=archive.uploadBackup('during-maintenance.age',payload2);
+    await new Promise<void>(done=>setImmediate(done));
+    assert.equal(cold.snapshot().queued,0);
+    release();f.state.getGate=undefined;
+    [,receipt2]=await Promise.all([maint,upload2]);
+  }finally{release();f.state.getGate=undefined;}
+  assert.deepEqual(receipt2,{name:'during-maintenance.age',size:payload2.length,sha256:sha256(payload2)});
+  const putAt=f.state.targets.findIndex(target=>target.method==='PUT'&&target.path==='/backups/during-maintenance.age');
+  const getIndices=f.state.targets.map((target,index)=>target.method==='GET'&&target.path.endsWith('.l5pack')?index:-1).filter(index=>index>=0);
+  assert.equal(getIndices.length,2);assert.ok(putAt>Math.max(...getIndices));
+  assert.deepEqual(await archive.downloadBackup('during-maintenance.age'),payload2);
+  await assert.rejects(storage.readHot(a.namespace,a.key),{code:'ENOENT'});
+  await assert.rejects(storage.readHot(b.namespace,b.key),{code:'ENOENT'});
 });

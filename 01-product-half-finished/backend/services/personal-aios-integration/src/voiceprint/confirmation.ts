@@ -3,7 +3,6 @@ import type {TerminalCapability} from '../source-authority.ts';
 import type { StoragePort } from '../memory/storage-entry.ts';
 import type {NativeApproval,NativeApprovalResult,OwnerConfirmation} from '../hermes-client-entry.ts';
 import type {FrozenCall} from '../capability/capability-entry.ts';
-import type {AdmissionEntry} from '../runtime-entry.ts';
 import type {ToolCall} from '../runtime-entry.ts';
 
 export interface EffectConfirmation {
@@ -189,18 +188,16 @@ export class VoiceConfirmations {
     this.prune(this.now());
     return [...this.pending.values()].filter(record => record.principal_id === principal).map(record => ({...record}));
   }
-  private async approvalRecord(d:ProcessedEvent,session:string,runId:string,approval:NativeApproval,call?:FrozenCall,
-    effectConsent?:EffectConfirmation):Promise<VoiceConfirmation> {
+  private async approvalRecord(d:ProcessedEvent,session:string,runId:string,approval:NativeApproval,call?:FrozenCall):Promise<VoiceConfirmation> {
     const confirmation_id=nativeApprovalId(d.principal_id,runId,approval.request_id);
     const proposed:VoiceConfirmation={schema:'paios.voice-confirmation.v1',confirmation_id,principal_id:d.principal_id,
       session_id:session,processed_event_id:d.processed_event_id,source_device_id:d.device_id,created_at_ms:this.now(),
-      expires_at_ms:approval.expires_at_ms,kind:call?'capability_call':effectConsent?'effect_consent':'native_approval',native_run_id:runId,approval_request_id:approval.request_id,text:approval.question,
-      ...(call?{capability_call:call}:{}),...(effectConsent?{effect_consent:effectConsent}:{})};
+      expires_at_ms:approval.expires_at_ms,kind:call?'capability_call':'native_approval',native_run_id:runId,approval_request_id:approval.request_id,text:approval.question,
+      ...(call?{capability_call:call}:{})};
     const record=JSON.parse(Buffer.from(await this.storage.publish('voice-confirmations',confirmation_id,Buffer.from(canonical(proposed)))).toString('utf8')) as VoiceConfirmation;
     check(record.kind===proposed.kind&&record.native_run_id===runId&&record.approval_request_id===approval.request_id&&record.principal_id===d.principal_id&&
       record.processed_event_id===d.processed_event_id&&record.session_id===session&&record.text===approval.question&&
-      record.expires_at_ms===approval.expires_at_ms&&(!call||canonical(record.capability_call)===canonical(call))&&
-      (!effectConsent||canonical(record.effect_consent)===canonical(effectConsent)),'VOICE_CONFIRMATION_CONFLICT',409);
+      record.expires_at_ms===approval.expires_at_ms&&(!call||canonical(record.capability_call)===canonical(call)),'VOICE_CONFIRMATION_CONFLICT',409);
     return record;
   }
   async openApproval(d:ProcessedEvent,session:string,runId:string,approval:NativeApproval):Promise<boolean> {
@@ -221,22 +218,6 @@ export class VoiceConfirmations {
     }
     return record;
   }
-  async openEffect(admission:AdmissionEntry,input:EffectConfirmation):Promise<{record:VoiceConfirmation;decision?:VoiceConfirmationDecision}> {
-    input=JSON.parse(JSON.stringify(input)) as EffectConfirmation;
-    const {context,effect}=input,requestId=digest(context);
-    const key=nativeApprovalId(admission.d.principal_id,context.run_id,requestId);
-    const prior=await this.read<VoiceConfirmation>('voice-confirmations',key);
-    if(prior)check(prior.kind==='effect_consent'&&canonical(prior.effect_consent?.context)===canonical(context)&&
-      canonical(prior.effect_consent?.effect)===canonical(effect)&&prior.effect_consent?.ride_ok===input.ride_ok,
-      'VOICE_CONFIRMATION_CONFLICT',409);
-    const kind=({send:'发送内容',login:'登录',delete:'删除',external:'外部操作',read:'读取',file_edit:'修改文件'} as Record<string,string>)[String(effect.kind)];
-    const question=`请确认：${kind}；任务：${effect.task_type}${effect.recipient?`；收件人：${effect.recipient}`:''}`+
-      (effect.summary?`\n内容预览：${String(effect.summary).replace(/\s+/gu,' ').slice(0,80)}`:'');
-    const record=await this.approvalRecord(admission.d,context.session_id,context.run_id,
-      {request_id:requestId,question,expires_at_ms:prior?.expires_at_ms??(effect.kind==='send'?this.callDeadline():this.now()+this.ttlMs)},undefined,prior?.effect_consent??input);
-    const decision=await this.restoreEffect(record);
-    return {record,...(decision?{decision}:{})};
-  }
   restorePending(record:VoiceConfirmation):boolean {
     const key=record.confirmation_id;
     if(record.expires_at_ms<=this.now()||this.pending.has(key))return false;
@@ -245,11 +226,6 @@ export class VoiceConfirmations {
   }
   removePending(record:VoiceConfirmation):void {
     if(this.pending.delete(record.confirmation_id)){this.changed(record.principal_id);this.schedule();}
-  }
-  async restoreEffect(record:VoiceConfirmation):Promise<VoiceConfirmationDecision|undefined>{
-    const key=record.confirmation_id,decision=await this.read<VoiceConfirmationDecision>('voice-confirmation-decisions',key);
-    if(!decision)this.restorePending(record);
-    return decision;
   }
   async expireCall(record:VoiceConfirmation):Promise<VoiceConfirmationDecision> {
     check(record.kind==='capability_call'&&record.expires_at_ms<=this.now(),'VOICE_CONFIRMATION_NOT_EXPIRED',409);
@@ -319,7 +295,7 @@ export class VoiceConfirmations {
   async decide(confirmationId: unknown, device: {principal_id: string; device_id: string;device_type?:string},choice:'approve'|'deny'='approve'):
     Promise<{record: VoiceConfirmation; decision: VoiceConfirmationDecision}> {
     const record = await this.record(confirmationId,device.principal_id);
-    check(!record.kind||record.kind==='capability_upgrade'||record.kind==='capability_call'||record.kind==='effect_consent','VOICE_CONFIRMATION_KIND_INVALID');
+    check(!record.kind||record.kind==='capability_upgrade'||record.kind==='capability_call','VOICE_CONFIRMATION_KIND_INVALID');
     const key=record.confirmation_id;
     let decision = await this.read<VoiceConfirmationDecision>('voice-confirmation-decisions', key);
     if (!decision) {
@@ -335,7 +311,7 @@ export class VoiceConfirmations {
       }
       const proposed: VoiceConfirmationDecision = {schema: 'paios.voice-confirmation-decision.v1', confirmation_id: key,
         device_id: device.device_id, confirmed_at: new Date(at).toISOString(),...(choice==='deny'?{choice:'deny' as const}:{}),
-        ...(['capability_call','effect_consent'].includes(record.kind??'')?{confirmation:{confirmation_id:key,confirmed_by:device.principal_id,
+        ...(record.kind==='capability_call'?{confirmation:{confirmation_id:key,confirmed_by:device.principal_id,
           surface:{device_id:device.device_id,device_type:device.device_type!},confirmed_at:new Date(at).toISOString()}}:{})};
       decision = await this.commitDecision(record,proposed);
     }

@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: core
+ * responsibility: Store normalized avatar JPEG uploads and serve image routes.
+ * invariants: Uploads are authenticated and size limited, and look resolution is owner-scoped.
+ * forbidden: Do not use public image access as proof of ownership.
+ * entry_usage: Route matching requests to createAppearanceImages(input).handle(request, response).
+ */
 import {randomUUID} from 'node:crypto';
 import {mkdir,readFile,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';

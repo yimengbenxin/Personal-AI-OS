@@ -2,6 +2,7 @@ import Ajv2020Module from 'ajv/dist/2020.js';
 import {readFileSync} from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
 import {canonical, check, checkLocation, digest, utc, type CaptureLocation} from './contracts.ts';
+import type {PlatformOperation} from './platform-operation.ts';
 import {inTransaction, openOwnerDatabase} from './memory/owner-db-entry.ts';
 import {localDay} from './health/calendar.ts';
 
@@ -173,4 +174,18 @@ export class DeviceLocations {
     const deleted=Number(this.db.prepare('DELETE FROM places WHERE principal=?').run(principal).changes);
     return {status:'forgotten',deleted_events:deleted};
   }
+}
+
+export function operations(locations: DeviceLocations): PlatformOperation[] {
+  return [{
+    id: 'platform:place_history', invalid_code: 'PLACE_TOOL_INVALID',
+    run: async (args, {principal_id}) => locations.query(principal_id, args)
+  }, {
+    id: 'platform:geofences', invalid_code: 'PLACE_TOOL_INVALID',
+    run: async (args, {principal_id}) => locations.geofences(principal_id, args)
+  }, {
+    id: 'platform:place_forget', invalid_code: 'PLACE_TOOL_INVALID',
+    owner_request: () => true, gesture_denied: () => true,
+    run: async (_args, {principal_id}) => locations.forget(principal_id)
+  }];
 }

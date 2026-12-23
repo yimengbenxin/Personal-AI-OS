@@ -41,15 +41,69 @@ func frame(_ element: AXUIElement) -> [String: Double] {
     if let value = attr(element, kAXSizeAttribute) { AXValueGetValue(value as! AXValue, .cgSize, &size) }
     return ["x": point.x, "y": point.y, "width": size.width, "height": size.height]
 }
-// One WeChat window read on-device: the chat header (right of the chat list, within the top 70 points)
-// and the latest visible message lines. Shared by the passive read and the send/read transaction's title check.
+// Match the exact AXWindow corresponding to one CGWindow (title + frame within 2pt, unique); nil fails closed to OCR.
+func matchedAXWindow(_ window: [String: Any]) -> AXUIElement? {
+    guard let bounds = window[kCGWindowBounds as String] as? [String: CGFloat],
+          let x = bounds["X"], let y = bounds["Y"], let width = bounds["Width"], let height = bounds["Height"],
+          let app = try? wechat(), let candidates = try? axWindows(app) else { return nil }
+    let title = window[kCGWindowName as String] as? String ?? ""
+    let matches = candidates.filter { win in
+        guard string(win, kAXTitleAttribute) == title else { return false }
+        let box = frame(win)
+        guard let ax = box["x"], let ay = box["y"], let aw = box["width"], let ah = box["height"] else { return false }
+        return abs(ax - Double(x)) <= 2 && abs(ay - Double(y)) <= 2 &&
+               abs(aw - Double(width)) <= 2 && abs(ah - Double(height)) <= 2
+    }
+    return matches.count == 1 ? matches[0] : nil
+}
+// Unique non-search chat input AXTextArea inside one matched WeChat AXWindow (e.g. WeChat 4.0.3.80).
+func chatTextArea(in axWindow: AXUIElement) -> AXUIElement? {
+    let inputs = descendants(axWindow).filter {
+        let title = string($0, kAXTitleAttribute)
+        return string($0, kAXRoleAttribute) == kAXTextAreaRole && !title.isEmpty && title != "搜索"
+    }
+    return inputs.count == 1 ? inputs[0] : nil
+}
+private func axMessageText(_ row: AXUIElement) -> String? {
+    if let direct = [string(row, kAXTitleAttribute), string(row, kAXValueAttribute)]
+        .map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) }).first(where: { !$0.isEmpty }) {
+        return direct
+    }
+    let nested = descendants(row).dropFirst().compactMap { node in
+        [string(node, kAXTitleAttribute), string(node, kAXValueAttribute)]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty }
+    }.joined(separator: " ")
+    return nested.isEmpty ? nil : nested
+}
+private func axChatObservation(_ axWindow: AXUIElement, _ window: [String: Any],
+                               _ bounds: [String: CGFloat], _ width: CGFloat, _ height: CGFloat) -> [String: Any]? {
+    guard let input = chatTextArea(in: axWindow) else { return nil }
+    let chatTitle = string(input, kAXTitleAttribute)
+    let list = descendants(axWindow).first { string($0, kAXRoleAttribute) == "AXList" && string($0, kAXTitleAttribute) == "消息" }
+    let rows = list.flatMap { attr($0, kAXChildrenAttribute) as? [AXUIElement] } ?? []
+    let messages = rows.compactMap(axMessageText)
+    return ["title": window[kCGWindowName as String] ?? "",
+            "frame": ["x": bounds["X"] ?? 0, "y": bounds["Y"] ?? 0, "width": width, "height": height],
+            "content_exposed": true, "chat_titles": [chatTitle],
+            "recent_visible_messages": Array(messages.suffix(10))]
+}
+// One WeChat window read on-device: prefer the exact matched AX window (WeChat 4.0.x), falling back to Vision OCR
+// (WeChat 4.1.15+ or read-only views without AXTextArea). Shared by passive read and send/read title verification.
 func chatObservation(_ window: [String: Any]) throws -> [String: Any] {
     guard let id = window[kCGWindowNumber as String] as? CGWindowID,
           let bounds = window[kCGWindowBounds as String] as? [String: CGFloat],
           let width = bounds["Width"], let height = bounds["Height"] else {
         throw Failure.message("WECHAT_WINDOW_NOT_VISIBLE")
     }
-    let lines = try recognizedWindowText(id).filter { $0.box.minX * width > width * 0.3 }
+    let axWindow = matchedAXWindow(window)
+    if let axWindow, let observed = axChatObservation(axWindow, window, bounds, width, height) {
+        return observed
+    }
+    let paneLeft = axWindow.flatMap { win in
+        descendants(win).first { string($0, kAXRoleAttribute) == "AXList" && string($0, kAXTitleAttribute) == "消息" }
+    }.flatMap { frame($0)["x"] }.map { CGFloat($0) - (bounds["X"] ?? 0) - 4 }
+    let minX = max(width * 0.3, paneLeft ?? 0)
+    let lines = try recognizedWindowText(id).filter { $0.box.minX * width > minX }
     // The chat name is the topmost row right of the chat list (leftmost on that row). A chat-list time or a time
     // divider can sit lower in the same band, left of the name; it must not become the title (RQ-312).
     let band = lines.filter { (1 - $0.box.maxY) * height < 70 }

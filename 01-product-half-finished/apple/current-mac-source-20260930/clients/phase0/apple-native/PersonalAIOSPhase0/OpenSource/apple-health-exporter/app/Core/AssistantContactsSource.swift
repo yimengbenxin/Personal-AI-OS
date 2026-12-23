@@ -1,5 +1,6 @@
 import Contacts
 import Foundation
+import os
 
 struct AssistantContact: Codable, Equatable, Sendable {
     struct Phone: Codable, Equatable, Sendable { let number: String; let label: String }
@@ -59,9 +60,12 @@ actor SystemAssistantContactsSource: AssistantContactsReading {
         try store.enumerateContacts(with: request) { contact, stop in
             do {
                 try Task.checkCancellation()
-                let card = AssistantContact(id: contact.identifier, name: CNContactFormatter.string(from: contact, style: .fullName) ?? "",
+                guard let card = Self.sanitize(
+                    id: contact.identifier,
+                    name: CNContactFormatter.string(from: contact, style: .fullName) ?? "",
                     phones: contact.phoneNumbers.map { .init(number: $0.value.stringValue, label: Self.label($0.label)) },
-                    relations: contact.contactRelations.map { .init(label: Self.label($0.label, relation: true), name: $0.value.name) })
+                    relations: contact.contactRelations.map { .init(label: Self.label($0.label, relation: true), name: $0.value.name) }
+                ) else { return }
                 try card.validate(); cards.append(card)
             } catch { failure = error; stop.pointee = true }
         }
@@ -70,6 +74,41 @@ actor SystemAssistantContactsSource: AssistantContactsReading {
         guard CNContactStore.authorizationStatus(for: .contacts) == access else { throw AssistantContactsFailure.permission }
         return AssistantContactsSnapshot(contacts: cards, limited: access != .authorized)
     }
+    private static func capScalars(_ value: String, max: Int) -> String {
+        guard value.unicodeScalars.count > max else { return value }
+        return String(String.UnicodeScalarView(value.unicodeScalars.prefix(max)))
+    }
+
+    static func sanitize(id: String, name: String, phones: [AssistantContact.Phone],
+                         relations: [AssistantContact.Relation]) -> AssistantContact? {
+        guard !id.isEmpty, id.unicodeScalars.count <= 256 else {
+            Logger(subsystem: "ai.paios.personal.phase0", category: "contacts")
+                .warning("Skipped contact with invalid identifier length=\(id.unicodeScalars.count)")
+            return nil
+        }
+        let cleanPhones = phones.compactMap { phone -> AssistantContact.Phone? in
+            guard !phone.number.isEmpty else { return nil }
+            return AssistantContact.Phone(
+                number: capScalars(phone.number, max: 80),
+                label: capScalars(phone.label, max: 80)
+            )
+        }.prefix(16)
+        let cleanRelations = relations.compactMap { relation -> AssistantContact.Relation? in
+            guard !relation.name.isEmpty else { return nil }
+            let rawLabel = relation.label.isEmpty ? "相关人" : relation.label
+            return AssistantContact.Relation(
+                label: capScalars(rawLabel, max: 80),
+                name: capScalars(relation.name, max: 160)
+            )
+        }.prefix(16)
+        return AssistantContact(
+            id: id,
+            name: capScalars(name, max: 160),
+            phones: Array(cleanPhones),
+            relations: Array(cleanRelations)
+        )
+    }
+
     static func label(_ value: String?, relation: Bool = false) -> String {
         guard let value, !value.isEmpty else { return relation ? "相关人" : "" }
         let chinese = [CNLabelContactRelationMother: "妈妈", CNLabelContactRelationFather: "爸爸",

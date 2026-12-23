@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -26,7 +27,7 @@ async function fixture(t:test.TestContext,withPayment=false){
   const native={create:async(body:{session_id:string;input:string})=>{created.push(JSON.parse(body.input));const run={run_id:`run-${created.length}`,conversation_session_id:body.session_id,session_id:body.session_id,status:'running'};runs.set(run.run_id,run);return run;},status:async(id:string)=>runs.get(id)!,cancel:async(id:string)=>({...runs.get(id)!,status:'cancelled'})};
   let admission!:RunAdmission;
   const open=async()=>{admission=new RunAdmission(storage,native,policy);const runtime=new PersonalAIOSRuntime({...(withPayment?{payment:PaymentAuthority.open(join(root,'payments'),{config:{...DEFAULT_PAYMENT_CONFIG,enabled:false}})}:{}),storage,archive:new RawArchive(storage,8192),admission,native,output:new OutputAuthority(storage,{listRunReceipts:async()=>({sources:[]})}),sourceAuthority,skill:'fixed',max_read_bytes:8192});await runtime.configureTimeline({directory:join(root,'timeline')});return runtime;};
-  let runtime=await open();t.after(async()=>{await runtime.close();await rm(root,{recursive:true,force:true});});
+  let runtime=await open();scope(t).defer(()=>rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{await runtime.close();});
   const reopen=async()=>{await runtime.close();runtime=await open();return runtime;};
   const raw=(source:RegisteredDevice,id:string):RawEvent=>({schema_version:EVENT_SCHEMA,event_id:id,device_id:source.device_id,device_type:source.device_type,captured_at:new Date().toISOString(),source:{channel:'text'},media_type:'text',mime:'text/plain;charset=utf-8',representation:'uploaded_original',payload:Buffer.from('owner request')});
   const interrupt=async()=>{
@@ -53,7 +54,7 @@ test('queue recovery never admits revoked or unavailable persisted source under 
 test('queue recovery reuses valid current source, freezes event identity, and records the actual source',async t=>{
   const f=await fixture(t),{row}=await f.interrupt(),runtime=await f.reopen();
   const current=await runtime.authenticate('mac-old');
-  const stop=await runtime.watchCare(current,async()=>false);t.after(stop);
+  const stop=await runtime.watchCare(current,async()=>false);scope(t).defer(stop);
   await runtime.desktopReady(await runtime.authenticate('mac-new'));await until(()=>f.created.length===1);
   assert.equal(f.created[0].device_id,'mac-old');assert.equal(f.created[0].content.app_event.queue_id,row.queue_id);
   assert.deepEqual(f.queueRow(row.queue_id),{admitted_device_id:'mac-old',state:'admitted'});
@@ -87,7 +88,7 @@ test('native queue tool replay is idempotent before and after cancellation, admi
 });
 
 test('cancellation and TTL expiry while current-source authorization yields prevent queue admission',async t=>{
-  const root=await mkdtemp(join(tmpdir(),'queue-await-'));t.after(()=>rm(root,{recursive:true,force:true}));
+  const root=await mkdtemp(join(tmpdir(),'queue-await-'));scope(t).defer(()=>rm(root,{recursive:true,force:true}));
   const source=sourceSnapshot({principal_id:'owner',device_id:'mac',device_type:'mac',capabilities:MAC_CAPABILITIES,channel:'text',consent_ref:'consent',route_version:'route',output_modes:['text']});
   for(const action of ['cancel','expire']){
     let now=Date.now(),submissions=0;const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
@@ -101,7 +102,7 @@ test('cancellation and TTL expiry while current-source authorization yields prev
 });
 
 test('queue receipts share the bounded seen lifecycle and compacted native calls cannot recreate work after restart',async t=>{
-  const root=await mkdtemp(join(tmpdir(),'queue-replay-'));t.after(()=>rm(root,{recursive:true,force:true}));
+  const root=await mkdtemp(join(tmpdir(),'queue-replay-'));scope(t).defer(()=>rm(root,{recursive:true,force:true}));
   let now=Date.now();const options={directory:join(root,'timeline'),now:()=>now,replay_window_ms:1000},storage=new PosixStorage(root);
   const submit=async()=>{},admission={readOnly:async()=>undefined},identity={run_id:'native-run',session_id:'native-session',tool_call_id:'native-call',source_at_ms:now};
   let store=new Timeline(options,storage,submit,admission);
@@ -109,7 +110,7 @@ test('queue receipts share the bounded seen lifecycle and compacted native calls
   store.queue('owner','origin',{action:'cancel',queue_id:row.queue_id});now+=1001;store.purge();await store.close();
   const db=new DatabaseSync(join(root,'timeline/timeline.sqlite'),{readOnly:true});
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM meta WHERE key LIKE 'queue-call:%'").get()?.n,0);db.close();
-  store=new Timeline(options,storage,submit,admission);t.after(()=>store.close());
+  store=new Timeline(options,storage,submit,admission);scope(t).defer(()=>store.close());
   assert.throws(()=>store.queue('owner','origin',args,identity),/DESKTOP_QUEUE_REPLAY_EXPIRED/);
   const fresh=store.queue('owner','fresh-origin',args,{...identity,tool_call_id:'fresh-call',source_at_ms:now}) as {queue_id:string};
   assert.notEqual(fresh.queue_id,row.queue_id);assert.equal((store.queue('owner','unused',{action:'list'}) as {items:unknown[]}).items.length,1);

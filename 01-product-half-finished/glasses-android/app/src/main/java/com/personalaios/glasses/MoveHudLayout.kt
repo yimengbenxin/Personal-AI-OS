@@ -78,7 +78,7 @@ fun moveHudLayout(state: HudState, page: Int = 0, largeText: Boolean = false, me
         }
         line("navigation", distance(nav.getDouble("distance_to_maneuver_m")), 94, 304, 326, 64, 44)
         val road = nav.optString("road").takeIf { it.isNotEmpty() }?.let { " · $it" }.orEmpty()
-        line("navigation_road", verbs.getValue(nav.getString("maneuver")) + road, 30, 376, 390, 32, 20)
+        line("navigation_road", (verbs[nav.optString("maneuver")] ?: "直行") + road, 30, 376, 390, 32, 20)
         line("navigation_detail", "剩${distance(nav.getDouble("remaining_m"))} · 约${(nav.getDouble("remaining_s") / 60).roundToInt().coerceAtLeast(1)}分",
             30, 414, 390, 30, 16)
         // The whole horizontal ribbon lane clears the map, including large distance text at its right edge.

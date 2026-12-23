@@ -20,7 +20,7 @@
     "deploy/cloud/Dockerfile.gateway": "356469bff9a8222672406e0aa221a83fc75e1f0d",
     "deploy/cloud/Dockerfile.hermes": "af54e1a535efa1c9310f3d05f915ec2d0e275a42",
     "deploy/cloud/Dockerfile.workshop": "8f69e27432089f71e214b70be6263f5b80f61890",
-    "deploy/cloud/Dockerfile.watchdog": "93a6ff8c83f1ae775158fa9ed91dfbba085fbc4b",
+    "deploy/cloud/Dockerfile.watchdog": "190b51c3658b9b296c610f38e705f6c341c53e74",
     "deploy/cloud/hermes.requirements.lock.txt": "c3c326c1e9ab61a303bcd2d8838dbc3814a5ef8a",
     "deploy/cloud/mijia.requirements.lock.txt": "bda1ff2fd74df9fb9dbd7538667e7c8493fa3254",
     "integrations/connectors/phone_executor/requirements.lock.txt": "f13e93aecb0bcd087a1d82381da1aff7054f939c",
@@ -35,6 +35,7 @@
     "capability/packages/flyai/package-lock.json": "4591a547262dadb6a1278f8cd117b8a189851eca"
   },
   "integration_lock": "dfb63d4bfae54fe695050ebf32ceea681e2a7980",
+  "integration_package": "33d96c85ebda7fd7e0540301efb6d04ccbf197cc",
   "producer": {
     "upstream": {
       "repository": "https://github.com/NousResearch/hermes-agent.git",
@@ -198,7 +199,7 @@
     "rule": "A Dockerfile pin stays valid only if every change since the parent was built comes after the layers the parent holds, or is a COPY that build_images.overlay() re-applies on the parent. Each role records the source commit used to construct its parent; overlay removal uses that same commit.",
     "deploy/cloud/Dockerfile.gateway": "N15 07846c83 -> N16: only COPY lines were added (model-settings route, adopt, migrate, n16-approval, two kws manifests). No FROM, ENV, ADD or RUN line changed, so the parent layers are unchanged. The overlay copies every non-stage COPY and re-runs the install RUN when package locks changed.",
     "deploy/cloud/Dockerfile.hermes": "The verified 07846c83 parent was overlaid with all current COPY and native producer inputs, with the official FlyAI npm install RUN executed immediately after the capability COPY. The resulting parent at 2320466f includes the lockfile-bound CLI and the current PYTHONPATH; npm ls and the installed CLI version were verified in an isolated container.",
-    "deploy/cloud/Dockerfile.watchdog": "N15 07846c83 -> N16: the one COPY line gained release_model_settings.py. The base image and apk layer are unchanged; the overlay re-applies the COPY.",
+    "deploy/cloud/Dockerfile.watchdog": "Since N15 07846c83, the one COPY line gained release_model_settings.py and readonly_sqlite.py. The base image and apk layer are unchanged; the overlay re-applies the COPY.",
     "01-product-half-finished/backend/phase0/gateway/package.json": "N15 07846c83 -> 5ef2ed09: only two test scripts were removed; runtime and development dependencies and the lockfile are unchanged."
   }
 }

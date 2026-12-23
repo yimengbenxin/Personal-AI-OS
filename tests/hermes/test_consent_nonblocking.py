@@ -66,12 +66,13 @@ def consent(monkeypatch, tmp_path, request, schemas, native_runtime):
                 'session_id': body['session_id'], 'tool_call_id': body['tool_call_id']}}
         if path.endswith('/effect-consent'):
             checks.append(json.loads(json.dumps(body)))
+            if body.get('action') != 'revoke':
+                raise HTTPError('http://fixture/effect-consent', 400, 'action', {},
+                                BytesIO(b'{"error_code":"EFFECT_ACTION_INVALID"}'))
             if set(body['effect']) - {'kind', 'recipient', 'task_type', 'requested', 'summary'}:
                 raise HTTPError('http://fixture/effect-consent', 400, 'classification', {},
                                 BytesIO(b'{"error_code":"EFFECT_CLASSIFICATION_REQUIRED"}'))
-            if body['effect']['kind'] == 'read':
-                return {'status': 'allowed'}
-            return {'status': 'send_via_capability'}
+            return {'status': 'revoked', 'recipient': body['effect']['recipient'], 'task_type': body['effect']['task_type']}
         assert path.endswith('/phone-task-context') or path.endswith('/schedule-context')
         return {'principal_id': 'owner', 'job_id': 'job-fixture', 'origin_processed_event_id': 'origin-fixture'}
 
@@ -200,11 +201,11 @@ def test_execute_code_terminal_returns_through_native_chain(consent, monkeypatch
 
 @pytest.mark.parametrize('consent', ['general-first', 'memory-first'], indirect=True)
 def test_send_check_defers_to_the_capability_and_other_work_can_continue(consent):
-    effect = {'kind': 'send', 'recipient': 'email:fixture@example.com', 'task_type': 'send_file', 'requested': True}
-    result = consent.call('paios_effect_check', {'effect': effect})
-    assert result == {'allowed': False, 'reason': '请直接调用发送能力包，首次发送时平台会确认。'}
+    result = consent.call('paios_effect_check', {'recipient': 'email:fixture@example.com', 'task_type': 'message.file'})
+    assert result == {'revoked': True, 'recipient': 'email:fixture@example.com', 'task_type': 'message.file'}
     assert consent.call('read_file', {'path': 'fixture'}, call_id='read-next') == {'status': 'ok'}
     assert consent.cards.empty() and not consent.records
+    assert consent.checks[-1]['action'] == 'revoke'
     assert not any(body.get('approved') for body in consent.checks)
 
 

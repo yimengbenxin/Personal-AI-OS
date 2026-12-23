@@ -73,12 +73,25 @@ func require(_ condition: Bool, _ message: String) throws {
         self.assertEqual(other['result']['not_executed'], 'WECHAT_MAIN_WINDOW_NOT_FRONT')
         self.assertEqual(other['actions'], ['activate'])
 
+    def test_ax_matched_window_prefers_ax_title_and_focuses_only_after_title_match(self):
+        cases = self.probe()
+        matched = cases['ax_matched_send']
+        self.assertEqual(matched['result']['outcome'], 'sent')
+        self.assertIn('focus', matched['actions'])
+        self.assertLess(matched['actions'].index('focus'), matched['actions'].index('write'))
+        mismatch = cases['ax_matched_mismatch']
+        self.assertEqual(mismatch['result']['not_executed'], 'WECHAT_CHAT_TITLE_MISMATCH')
+        self.assertEqual(mismatch['result']['observed_title'], 'B')
+        self.assertNotIn('focus', mismatch['actions'])
+        self.assertNotIn('write', mismatch['actions'])
+        self.assertNotIn('send', mismatch['actions'])
+
     def test_attachment_snapshot_lifecycle_is_independent_of_blocked_input(self):
         lifecycle = self.probe()['lifecycle']
         self.assertEqual(lifecycle['changed_before_send'], 'changed before send')
         self.assertEqual(lifecycle['delayed_read']['bytes'], 'approved')
         self.assertFalse(lifecycle['delayed_read']['uses_source_path'])
-        for check in ('sealed', 'write_refused', 'replace_refused', 'unlink_refused'):
+        for check in ('sealed', 'file_not_immutable', 'write_refused', 'replace_refused', 'unlink_refused'):
             self.assertTrue(lifecycle['delayed_read'][check])
         self.assertEqual(lifecycle['quota']['reason'], 'WECHAT_ATTACHMENT_SNAPSHOT_LIMIT')
         self.assertEqual(lifecycle['released']['remaining'], ['.lock'])

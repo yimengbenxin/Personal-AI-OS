@@ -18,14 +18,15 @@ const command = (source: string, root: string, overrides: Partial<LocalMediaComm
 async function fixture(t: test.TestContext, slots = 1) {
     const root = await fs.mkdtemp(join(tmpdir(), 'media-owner-'));
     const owner = await LocalMediaExecution.create({ runtime: root, slots });
-    t.after(async () => { await owner.close(); await fs.rm(root, { recursive: true, force: true }); });
-    return { root, owner };
+    const cleanups: (() => unknown)[] = [() => owner.close()];
+    t.after(async () => { for (const fn of cleanups.reverse()) await fn(); await fs.rm(root, { recursive: true, force: true }); });
+    return { root, owner, cleanup: (fn: () => unknown) => { cleanups.push(fn); } };
 }
 
 test('shared decode/audio admission and canonical legacy audio exclusion, no automatic stale cleanup', async t => {
-    const { root, owner } = await fixture(t);
+    const { root, owner, cleanup } = await fixture(t);
     const second = await LocalMediaExecution.create({ runtime: root, slots: 1 });
-    t.after(() => second.close());
+    cleanup(() => second.close());
     await assert.rejects(LocalMediaExecution.create({ runtime: root, slots: 2 }), /LOCAL_MEDIA_CONFIG_CONFLICT/);
     const held = await owner.reserve('decode', signal(), 2000);
     await assert.rejects(second.reserve('audio', signal(), 2000), /LOCAL_AUDIO_BUSY/);
@@ -169,7 +170,8 @@ test('close fences pending acquisition and idle reservations with a stable join 
 
 test('close reports owned cleanup failure only after every reserved child joins', async t => {
     const root=await fs.mkdtemp(join(tmpdir(),'media-owner-cleanup-'));
-    t.after(()=>fs.rm(root,{recursive:true,force:true}));
+    const joinGate=Promise.withResolvers<void>();
+    t.after(async()=>{joinGate.resolve();await fs.rm(root,{recursive:true,force:true});});
     const owner=await LocalMediaExecution.create({runtime:root,slots:2});
     timeoutClock(t);t.mock.method(performance,'now',()=>0);
     const audio=await owner.reserve('audio',signal(),3000);
@@ -181,7 +183,7 @@ test('close reports owned cleanup failure only after every reserved child joins'
     const pid=await child.ready;
     // Delay the second release's observable join; close must not reject at the first failed cleanup.
     const release=decode.release.bind(decode);
-    let joined=false,settled=false;const joining=Promise.withResolvers<void>(),joinGate=Promise.withResolvers<void>();t.after(()=>joinGate.resolve());
+    let joined=false,settled=false;const joining=Promise.withResolvers<void>();
     decode.release=async()=>{await release();joining.resolve();await joinGate.promise;joined=true;};
     const closing=owner.close();
     void closing.then(()=>{settled=true;},()=>{settled=true;});

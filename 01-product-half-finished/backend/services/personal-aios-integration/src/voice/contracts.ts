@@ -3,21 +3,54 @@ import type {RegisteredDevice} from '../source-authority.ts';
 import type {MediaProcessRequest} from '../media/service.ts';
 export interface VoiceIdentity {connectionId:string;connectionEpoch:number}
 export type VoiceConversationMode='chat'|'thinking';
+export interface BrainNote {
+  id:string;
+  kind:'progress'|'result';
+  text:string;
+  task?:string;
+  behind?:true;
+}
+export type CallFrontErrorCode='FRONT_NOT_READY'|'FRONT_NOTE_REJECTED'|'FRONT_ACK_TIMEOUT'|'FRONT_CONNECTION_CLOSED'|'FRONT_AUDIO_INVALID'|'FRONT_OUTPUT_TIMEOUT';
+export type CallFrontError=Error&{code:CallFrontErrorCode};
+export type BrainNoteError=CallFrontError;
+export interface FrontTranscript {text:string;start_ms:number;end_ms:number}
+export interface FrontHandoff {delegation_id:string;offset_ms?:number;pending_transcript?:FrontTranscript}
+export type CallFrontEvent=
+  |(Record<string,unknown>&{type:'voice.input_transcript.delta';delta:string;start_ms:number;end_ms:number})
+  |(Record<string,unknown>&{type:'response.audio_transcript.delta';delta:string;start_ms?:number})
+  |(Record<string,unknown>&{type:string});
+export interface CallFrontInit {
+  instructions:string;conversation_mode?:VoiceConversationMode;reader_instructions?:string|undefined;
+  delegationEnabled?:boolean;expressive?:boolean;tools?:unknown[];
+  instructionsFor?:(vision:boolean,duplex?:boolean)=>string;
+  onInputTranscript?:(input:FrontTranscript)=>void;onHandoff?:(handoff:FrontHandoff)=>void;
+  onTool?:(name:string,args:unknown)=>unknown;onEvent(event:CallFrontEvent):void;
+  onError?:(error:unknown)=>void;onClose?:()=>void;
+}
+export type VoiceInputDiagnostic =
+  |{type:'voice.input_audio_drop';phase:'start'|'end';dropped_ms:number}
+  |{type:'voice.input_audio_rate_limit';code:'input_audio_rate_limit_exceeded'};
 /** The platform voice provider ABI. Call permission and playback owners consume it. */
-export interface VoiceCallFrontend {
-  readonly soundVoice?:{model:string;voice:string};
-  connect():Promise<unknown>;appendAudio(base64:string,context?:{source_turn:number}):void|number;appendImage?(jpegBase64:string):void;
-  continuous?:boolean;vision?:boolean;instructionsMutable?:boolean;replaceOnModeChange?:boolean;bindDelegation?(id:string,turn:number):void;outputDrained?(turn:number,played:boolean,outputId?:string):void;
+export interface CallFront {
+  readonly soundVoice:{model:string;voice:string};
+  readonly inputAudioBurstMs?:number;
+  connect():Promise<{model?:string|undefined}>;appendAudio(base64:string,context?:{source_turn:number}):void|number;appendImage?(jpegBase64:string):void;
+  continuous:boolean;vision:boolean;instructionsMutable:boolean;replaceOnModeChange:boolean;bindDelegation?(id:string,turn:number):void;outputDrained?(turn:number,played:boolean,outputId?:string):void;
   respond(text:string,isCurrent?:()=>boolean,context?:{source_turn?:number;message_id?:string}):Promise<unknown>;
-  context(text:string):Promise<unknown>;close():void;cancel?():void|Promise<void>;
-  hear?(input:string|{audio:string}):Promise<unknown>;discardReply?(responseId:string):void;
-  setInstructions?(instructions:string,options?:{tools?:unknown[];conversation_mode?:VoiceConversationMode}):Promise<void>;
+  /** Resolves on context acceptance. Rejects with a BrainNoteError. */
+  note(note:BrainNote):Promise<void>;
+  heard(cut:{prefix?:string;rest?:string}):Promise<void>;
+  context(text:string):Promise<unknown>;close():void;cancel():void|Promise<void>;
+  hear(input:string|{audio:string}):Promise<unknown>;discardReply?(responseId:string):void;
+  setInstructions(instructions:string,options?:{tools?:unknown[];conversation_mode?:VoiceConversationMode}):Promise<void>;
   setOutputPaused?(paused:boolean):void;clearInput?():void;commitInput?():unknown;requestReply?(isCurrent?:()=>boolean):Promise<unknown>;
   /** Transport readiness and local upload drain; neither proves remote acceptance. */
-  ready?():boolean;audioSent?():Promise<unknown>;
-  /** Optional pickup greeting. The call owner supplies its scoped event and delivery. */
-  greet?(event:string,delivery:string):Promise<unknown>;
+  ready():boolean;audioSent():Promise<unknown>;
+  /** Pickup greeting. The call owner supplies its scoped event and delivery. */
+  greet(event:string,delivery:string):Promise<unknown>;
 }
+/** Existing playback consumers and isolated call fixtures may implement only the methods they use. */
+export type VoiceCallFrontend=Pick<CallFront,'appendAudio'|'respond'|'context'|'close'> & Omit<Partial<CallFront>,'connect'> & {connect():Promise<unknown>};
 export interface ThinkingModeConfiguration {
   enabled:boolean;
   reader_instructions:string;

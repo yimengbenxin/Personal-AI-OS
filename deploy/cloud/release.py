@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+# AI_NATIVE_SPEC
+# role: core
+# responsibility: Serve as the single release lifecycle CLI for candidate source prep, build, suites, staging, switch, ship, and rollback.
+# invariants: Maintains atomic <root>/current and <root>/previous release pointers, durable switch intents, and shared release.lock mutual exclusion (exit 75 when busy).
+# forbidden: Do not auto-switch operator candidates without explicit command, bypass release.lock on mutations, or violate rollback eligibility.
+# entry_usage: Executed directly as deploy/cloud/release.py by operators, systemd units, and automated repair shipping workflows.
 """The one release entry point for people and for 依米: candidate source, build, suites, staging, switch, rollback.
 
 Each host owns exactly one pair of pointers, `<root>/current` and `<root>/previous`, naming release directories under
@@ -16,7 +22,7 @@ held exits 75 (BUSY); the agent request runner queues behind it.
 """
 import argparse
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -27,6 +33,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import time
 import uuid
 
@@ -40,6 +47,7 @@ import release_notice
 import release_identity
 import release_parity
 import release_source
+import release_images
 import release_transfer
 import release_migrations
 import release_model_settings
@@ -90,21 +98,22 @@ class Host:
         mount = next(m for m in gateway['volumes'] if m['target'] == gateway['environment']['PAIOS_MODEL_ROOT'])
         return definition['volumes'][mount['source']]['name'] if mount['type'] == 'volume' else mount['source']
 
-    def lock_path(self):
+    def lock_path(self, *, read_only=False):
         if not hasattr(self, 'state'):
             watchdog = self.definition(self.release('current'))['services']['release-watchdog' + self.suffix]
             self.state = Path(next(m['source'] for m in watchdog['volumes'] if m['target'] == '/watchdog'))
-            self.state.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if not read_only:
+                self.state.mkdir(parents=True, exist_ok=True, mode=0o700)
         return self.state / 'release.lock'
 
     @contextmanager
-    def locked(self, wait=False, *, pointer_recovery=False):
-        path = self.lock_path()
-        with path.open('a') as lock:
+    def locked(self, wait=False, *, pointer_recovery=False, read_only=False):
+        path = self.lock_path(read_only=True) if read_only else self.lock_path()
+        with path.open('r' if read_only else 'a') as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
             except BlockingIOError:
-                print(json.dumps({'event': 'release_busy', 'lock': str(path)}))
+                print(json.dumps({'failed': 'BUSY'} if read_only else {'event': 'release_busy', 'lock': str(path)}))
                 raise SystemExit(BUSY)
             if not pointer_recovery and pointer_intent(self.root):
                 raise PointerTransitionError('RELEASE_POINTER_PAIR_PENDING')
@@ -159,6 +168,20 @@ def env_value(lines, key):
     return next((line.split('=', 1)[1] for line in lines if line.startswith(key + '=')), None)
 
 
+def parse_env(lines):
+    result = {}
+    for line in lines:
+        if '=' in line and not line.lstrip().startswith('#'):
+            key, value = line.split('=', 1)
+            result[key] = value
+    return result
+
+
+def release_env(release):
+    path = Path(release_files(release)['env_file'])
+    return parse_env(read_env(path)) if path.is_file() else {}
+
+
 def render(host, release):
     """Render the selected release's config with its own env, as every deployment and rollback requires."""
     guard_front_attempt(release)
@@ -170,11 +193,7 @@ def render(host, release):
            or ((build / name).exists() and any((build / name).samefile(source) for source in sources.values()))
            for name in outputs):
         raise ValueError('FRONT_RENDER_LIVE_BIND: use rollback for the release which owns the live front mounts')
-    env = release_build.clean_env()
-    for line in read_env(release_files(release)['env_file']):
-        if '=' in line and not line.lstrip().startswith('#'):
-            key, value = line.split('=', 1)
-            env[key] = value
+    env = {**release_build.clean_env(), **parse_env(read_env(release_files(release)['env_file']))}
     subprocess.run([sys.executable, str(release / 'deploy/cloud/prepare-build.py'), '--config-only'], check=True, env=env,
                    cwd=release / 'deploy/cloud', capture_output=True)
 
@@ -217,33 +236,35 @@ def activate_records(host, release, run, receipt):
         raise RuntimeError('RECORDS_ACTIVATION_POSTCHECK_FAILED')
 
 
-def validate_config(config, contract):
-    required = set(contract.get('required_capability_packages', []))
-    if (required or 'storage_layout' in config) and config.get('session_folding') is not False:
+def validate_config(config, contract, env=None):
+    required = set(contract.get('required_capability_packages', [])) - release_migrations.conditional_off(contract, env or {})
+    if (contract.get('required_capability_packages') or 'storage_layout' in config) and config.get('session_folding') is not False:
         raise ValueError('N16_FOLDING_GATE_NOT_PASSED')
     if required and (any(required - set(config['capability_packages'][field]) for field in ('enabled', 'gateway'))
                      or 'owner-mac' in required and config['desktop']['enabled'] is not True):
         raise ValueError('CAPABILITY_PACKAGE_SELECTION_REQUIRED')
 
 
-def start(host, release, run, receipt, before_services=None):
+def start(host, release, run, receipt, before_services=None, migrate=False):
     release_data_reset.guard_start(host)
-    config_path = release / 'deploy/cloud/.build' / ('staging.json' if host.suffix else 'production.json')
-    config = json.loads(config_path.read_text())
+    config = json.loads((release / 'deploy/cloud/.build' / ('staging.json' if host.suffix else 'production.json')).read_text())
     contract = release_migrations.release_contract(release)
-    validate_config(config, contract)
-    hooks = release / 'deploy/cloud/release-hooks.json'
-    send_after_native = hooks.exists() and json.loads(hooks.read_text()).get('send_consents_after_native') is True
+    env = release_env(release)
+    validate_config(config, contract, env)
     s, up = host.suffix, ['up', '-d', '--no-deps', '--no-build', '--pull', 'never']
     run(up + ['--wait', 'postgres' + s], capture_output=True)
-    # The candidate's ledgered migrator is the schema authority; its result is recorded, not re-derived here.
-    release_migrations.recorded(run, ['run', '--rm', '--no-deps', '--pull', 'never', 'gateway' + s, 'node',
-         '01-product-half-finished/backend/phase0/gateway/tools/mac-product-provision.ts',
-         'migrate-offline' if send_after_native else 'migrate', '--config', '/etc/paios/cloud.json', '--root', '/var/lib/paios'], receipt, 'migration')
+    if migrate:
+        # The candidate's ledgered migrator is the schema authority; its result is recorded, not re-derived here.
+        release_migrations.recorded(run, ['run', '--rm', '--no-deps', '--pull', 'never', 'gateway' + s, 'node',
+             '01-product-half-finished/backend/phase0/gateway/tools/mac-product-provision.ts',
+             'migrate', '--config', '/etc/paios/cloud.json', '--root', '/var/lib/paios'], receipt, 'migration')
+    else:
+        receipt['migration'] = {'skipped': 'NOT_FORWARD_SWITCH'}
     if before_services:
         before_services()
     release_data_reset.guard_start(host)
     services = host.definition(release)['services']
+    units = list(release_migrations.unit_roles(release, services, suffix=s))
     # The release's own Compose graph orders Gateway and Hermes: a Hermes that depends on Gateway (its model
     # settings authority) starts only after Gateway is healthy; an older Hermes-first release keeps its order.
     gateway_first = 'gateway' + s in services['hermes' + s].get('depends_on', {})
@@ -254,32 +275,32 @@ def start(host, release, run, receipt, before_services=None):
     receipt['native_ready'] = release_checks.native_ready(run, s)
     if not receipt['native_ready']['official_native_ready']:
         raise RuntimeError('NATIVE_NOT_READY')
-    run(up + ['livekit' + s], capture_output=True)
+    run(up + ['--wait', 'livekit' + s], capture_output=True)
     if not gateway_first:
         run(up + ['gateway' + s], capture_output=True)
         receipt.update(release_checks.wait_health(run, s))
     if contract.get('required_capability_packages'):
-        receipt['capabilities'] = release_checks.capabilities(run, contract['required_capability_packages'], s)
+        receipt['capabilities'] = release_checks.capabilities(run, contract, s, env)
         if not receipt['capabilities']['passed']:
             raise RuntimeError('CAPABILITY_REGISTRATION_CHECK_FAILED')
-    if send_after_native:
-        release_migrations.recorded(run, ['run', '--rm', '--no-deps', '--pull', 'never', 'gateway' + s, 'node',
-             '01-product-half-finished/backend/phase0/gateway/tools/mac-product-provision.ts',
-             'send-consents', '--config', '/etc/paios/cloud.json', '--root', '/var/lib/paios'], receipt.setdefault('migration', {}), 'send_consents')
     receipt['core_postcheck'] = release_checks.postcheck(run, s, core_only=True)
     if not receipt['core_postcheck']['passed']:
         raise RuntimeError('CORE_POSTCHECK_FAILED')
     activate_records(host, release, run, receipt)
-    if 'task-watchdog' + s in services:
+    started = {'gateway' + s, 'hermes' + s}
+    if 'task-watchdog' + s in units:
         run(['run', '--rm', '--no-deps', '-T', '--pull', 'never', 'task-watchdog-token' + s], capture_output=True)
         run(up + ['--force-recreate', 'task-watchdog' + s], capture_output=True)
         receipt['task_watchdog'] = release_checks.task_watchdog(run, s)
         if not receipt['task_watchdog']['passed']:
             raise RuntimeError('TASK_WATCHDOG_CHECK_FAILED')
+        started.add('task-watchdog' + s)
     relay = [name for name in ('owner-mac-relay', 'owner-mac-visitor') if host.stage == 'production' and name in services]
     if relay:
         run(up + relay, capture_output=True)
-    run(up + ['--wait', 'workshop' + s, 'workshop-link' + s], capture_output=True)
+    rest = [name for name in units if name not in started]
+    if rest:
+        run(up + ['--wait', *rest], capture_output=True)
     if 'edge-forward' in host.config['profiles']:
         run(up + ['frpc'], capture_output=True)
 
@@ -332,10 +353,9 @@ def watchdog_record(host, lock, mode, release_id, candidate, previous):
     command = [sys.executable, str(candidate / 'deploy/cloud/watchdog-record.py'), '--mode', mode, '--lock-fd', str(lock.fileno()),
                '--state-dir', str(host.lock_path().parent), '--release-id', release_id, '--project', host.config['project'],
                '--profile', host.stage, '--root', str(host.root), '--candidate-release', str(candidate),
-               '--previous-release', str(previous), '--timing', host.config['timing'],
-               '--principal-id', host.config['owner']['principal_id'], '--device-id', host.config['owner']['device_id']]
-    for unit in host.config['units']:
-        command += ['--unit', unit]
+               '--previous-release', str(previous), '--timing', host.config['timing']]
+    if owner := host.config.get('owner'):
+        command += ['--principal-id', owner['principal_id'], '--device-id', owner['device_id']]
     for profile in host.config['profiles']:
         command += ['--compose-profile', profile]
     subprocess.run(command, check=True, pass_fds=(lock.fileno(),), env=release_build.clean_env(), cwd=candidate / 'deploy/cloud')
@@ -365,15 +385,35 @@ def cmd_source(host, args):
     print(json.dumps({'release': str(target), **{k: receipt[k] for k in ('commit', 'tree', 'docker_inputs', 'build_inputs_equal')}}))
 
 
-def candidate_env(host, release, images, copy_secrets=False):
+def image_roles(host, release):
+    return tuple(host.config['image_roles']) if 'image_roles' in host.config else release_migrations.image_roles(release, host.suffix)
+
+
+def candidate_env(host, release, images, copy_secrets=False, env_changes=None, secrets=None):
     """The candidate's stage env is the current one with its accepted immutable images (and optionally fresh secrets)."""
     current = host.release('current')
     lines = read_env(release_files(current)['env_file'])
-    changes = {f'PAIOS_{role.upper()}_IMAGE': images[role] for role in host.config.get('image_roles', ('gateway', 'hermes', 'workshop', 'watchdog'))}
+    changes = {**(env_changes or {}), 'PAIOS_RELEASE_ROOT': str(host.root),
+               **{release_migrations.image_variable(role): images[role] for role in image_roles(host, release)}}
     if copy_secrets:
         old = env_value(lines, 'PAIOS_SECRETS_DIR')
         new = str(host.root / f'production-secrets-{release.name}')
+        if secrets is not None:
+            for path in (new, new + '-capability'):
+                if os.path.lexists(path):
+                    raise ValueError('IMAGES_MODE_SECRET_DIRECTORY_EXISTS: ' + Path(path).name)
         subprocess.run(['cp', '-a', old, new], check=True)
+        if secrets is not None:
+            capability = Path(new + '-capability')
+            subprocess.run(['cp', '-a', old + '-capability', capability], check=True)
+            for name, content in secrets.items():
+                try:
+                    fd = os.open(capability / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                except FileExistsError:
+                    raise ValueError('IMAGES_MODE_SECRET_EXISTS: ' + name) from None
+                with os.fdopen(fd, 'wb') as stream:
+                    os.fchown(fd, 10000, 10000)
+                    stream.write(content)
         changes['PAIOS_SECRETS_DIR'] = new
         if (cold := env_value(lines, 'PAIOS_COLD_CONFIG_DIR')) and cold.startswith(old):
             changes['PAIOS_COLD_CONFIG_DIR'] = new + cold[len(old):]
@@ -389,9 +429,10 @@ def cmd_build(host, args):
 
 def cmd_suites(host, args):
     with host.locked():
-        baseline = host.release('current') / '.release/suites.json'
-        result = release_build.suites(host.config, host.release(args.release), baseline if baseline.exists() else None,
-                                      model_source=host.model_source())
+        target = host.release(args.release)
+        model_source = host.model_source()
+        baseline = release_build.baseline(host.config, host.release('current'), target, model_source=model_source)
+        result = release_build.suites(host.config, target, baseline, model_source=model_source)
     print(json.dumps({'passed': result['passed'], **{k: v['new_failures'] for k, v in result['suites'].items()}}))
     return 0 if result['passed'] else 1
 
@@ -436,6 +477,14 @@ def cmd_stage(host, args):
     print(json.dumps(accepted))
 
 
+def cmd_accept(host, args):
+    if host.config.get('snapshot_settings'):
+        raise ValueError('ACCEPT_REQUIRES_STAGING')
+    with host.locked():
+        accepted = release_build.accept(host.release(args.release))
+    print(json.dumps(accepted))
+
+
 OWNER_HOLD_SCHEMA = 'paios.owner-no-auto-rollback.v1'
 OWNER_HOLD_MAX_AGE = 24 * 3600
 
@@ -469,7 +518,8 @@ def owner_hold(path, commit):
             'authorization_sha256': hashlib.sha256(raw).hexdigest()}
 
 
-def switch(host, release, lock, front_sha=None, copy_secrets=False, owner_authorization=None):
+def switch(host, release, lock, front_sha=None, copy_secrets=False, owner_authorization=None,
+           env_changes=None, secrets=None):
     # An unfinished history deletion owns the stopped stack; no switch may drain, render or start around it.
     release_data_reset.guard_start(host)
     accepted = json.loads((release / '.release/accepted.json').read_text())
@@ -492,7 +542,7 @@ def switch(host, release, lock, front_sha=None, copy_secrets=False, owner_author
     boundary = release_migrations.boundary_transition(current, release, release_migrations.accepted_commit(current))
     # Validated before anything changes: a refused authorization leaves services, pointers and front untouched.
     hold = owner_hold(owner_authorization, accepted['commit']) if owner_authorization else None
-    for role in host.config.get('image_roles', ('gateway', 'hermes', 'workshop', 'watchdog')):
+    for role in image_roles(host, release):
         if release_build.image_id(accepted['images'][role]) != accepted['images'][role]:
             raise ValueError('CANDIDATE_IMAGE_NOT_LOADED: ' + role)
     if current == release:
@@ -511,11 +561,11 @@ def switch(host, release, lock, front_sha=None, copy_secrets=False, owner_author
     receipt['drain'] = release_checks.drain(old_run, host.suffix)
     if not receipt['drain']['passed']:
         raise RuntimeError('DRAIN_FAILED: ' + json.dumps(receipt['drain']))
-    candidate_env(host, release, accepted['images'], copy_secrets)
+    candidate_env(host, release, accepted['images'], copy_secrets, env_changes, secrets)
     render(host, release)
     if contract.get('required_capability_packages'):
         config_path = release / 'deploy/cloud/.build' / ('staging.json' if host.suffix else 'production.json')
-        validate_config(json.loads(config_path.read_text()), contract)
+        validate_config(json.loads(config_path.read_text()), contract, release_env(release))
     if contract.get('task_watchdog') == 'required' and 'task-watchdog' + host.suffix not in host.definition(release)['services']:
         raise RuntimeError('TASK_WATCHDOG_SERVICE_REQUIRED')
     model_migration = release_model_settings.prepare(host, current, release, receipt)
@@ -592,12 +642,15 @@ def finish_switch(host, release, lock, accepted, receipt):
     """The same immutable candidate startup and gates serve the first attempt and forward recovery."""
     release_id = receipt['release_id']
     run = host.runner(release)
-    start(host, release, run, receipt)
-    expected = expected_images(accepted, host.suffix)
-    if 'task-watchdog' + host.suffix in host.definition(release)['services']:
-        expected['task-watchdog' + host.suffix] = accepted['images']['gateway']
+    start(host, release, run, receipt, migrate=True)
+    services = host.definition(release)['services']
+    retired = release_compose.retire_removed_units(host, Path(receipt['previous']), release, target_services=services)
+    if retired:
+        receipt['retired_units'] = retired
+    expected = expected_images(accepted, release, services, host.suffix)
     receipt['postcheck'] = release_checks.postcheck(run, host.suffix, expected=expected,
-                                                   edge_forward='edge-forward' in host.config['profiles'])
+                                                   edge_forward='edge-forward' in host.config['profiles'],
+                                                   release=release, services=services)
     if not receipt['postcheck']['passed']:
         raise RuntimeError('POSTCHECK_FAILED')
     if (not receipt.get('owner_no_auto_rollback') and not receipt.get('timeline_forward_only')
@@ -628,10 +681,9 @@ def record_switch(host, release, accepted, receipt):
     return receipt
 
 
-def expected_images(accepted, suffix):
+def expected_images(accepted, release, services, suffix=None):
     images = accepted['images']
-    return {'gateway' + suffix: images['gateway'], 'hermes' + suffix: images['hermes'],
-            'workshop' + suffix: images['workshop'], 'workshop-link' + suffix: images['workshop']}
+    return {service: images[role] for service, role in release_migrations.unit_roles(release, services, suffix=suffix).items()}
 
 
 def rollback(host, reason, receipt=None, front_attempt=None, model_differences_ok=None):
@@ -639,42 +691,58 @@ def rollback(host, reason, receipt=None, front_attempt=None, model_differences_o
 
     Model differences never block an automatic or emergency rollback; they are recorded and sent to the owner.
     A manual non-emergency rollback first shows them and needs the owner's OK (their digest)."""
-    if pointer_intent(host.root):
-        raise PointerTransitionError('RELEASE_POINTER_PAIR_PENDING')
-    failed, target = host.release('current'), host.release('previous')
+    pending = pointer_intent(host.root)
+    if pending:
+        op = (pending.get('context') or {}).get('operation')
+        after = pending.get('after') or []
+        if op not in ('watchdog', 'rollback') or len(after) != 2 or not after[0] or not after[1]:
+            raise PointerTransitionError('RELEASE_POINTER_PAIR_PENDING')
+        target = Path(after[0]).resolve(strict=True)
+        failed = Path(after[1]).resolve(strict=True)
+        move_context, move_generation = pending['context'], pending['generation']
+        already_swapped = (host.root / 'current').is_symlink() and (host.root / 'current').resolve(strict=True) == target
+    else:
+        failed, target = host.release('current'), host.release('previous')
+        move_context, move_generation, already_swapped = {'operation': 'rollback', 'reason': reason}, None, False
     release_migrations.boundary_transition(failed, target, release_migrations.accepted_commit(failed))
     front_record(failed, front_attempt)
     receipt = {} if receipt is None else receipt
     receipt.update({'from': str(failed), 'to': str(target)})
     release_data_reset.guard_start(host)
+    release_compose.check_rollback_images(target, host.definition(target)['services'], suffix=host.suffix)
     timeline = release_migrations.timeline_transition(host, failed, target)
     differences = release_model_settings.check_rollback(host, failed, target, receipt)
     if differences and reason == 'manual' and model_differences_ok != release_model_settings.differences_digest(differences):
         raise RuntimeError('MODEL_SETTINGS_ROLLBACK_OWNER_OK_REQUIRED: ' + json.dumps(
             {'differences': differences, 'digest': release_model_settings.differences_digest(differences)}, ensure_ascii=False))
-    retired_watchdog = release_compose.retire_watchdog(host, host.runner(failed)) if timeline and timeline['upgrade'] else None
-    # The newer image understands its L3 facts. Project before moving pointers or starting any older writer.
-    try:
-        stop_writers(host, host.runner(failed))
-        release_migrations.backup_timeline(host, failed, target, timeline, receipt)
-        release_migrations.project_rollback(host, failed, target, receipt)
-    except BaseException:
+    if not already_swapped:
+        retired_watchdog = release_compose.retire_watchdog(host, host.runner(failed)) if timeline and timeline['upgrade'] else None
+        # The newer image understands its L3 facts. Project before moving pointers or starting any older writer.
         try:
-            if timeline and timeline['source_upgrades']:
-                release_compose.retire_watchdog(host, host.runner(failed))
-            if not (timeline and timeline['source_upgrades'] and not receipt.get('timeline_backup')):
-                start(host, failed, host.runner(failed), receipt.setdefault('restart', {}))
-                if retired_watchdog is not None and not (timeline and timeline['source_upgrades']):
-                    release_compose.restore_watchdog(host, host.runner(failed), retired_watchdog)
-        finally:
-            release_build.write(failed / '.release/rollback-failed.json', receipt)
-        raise
+            stop_writers(host, host.runner(failed))
+            release_migrations.backup_timeline(host, failed, target, timeline, receipt)
+            release_migrations.project_rollback(host, failed, target, receipt)
+        except BaseException:
+            try:
+                if timeline and timeline['source_upgrades']:
+                    release_compose.retire_watchdog(host, host.runner(failed))
+                if not (timeline and timeline['source_upgrades'] and not receipt.get('timeline_backup')):
+                    start(host, failed, host.runner(failed), receipt.setdefault('restart', {}))
+                    if retired_watchdog is not None and not (timeline and timeline['source_upgrades']):
+                        release_compose.restore_watchdog(host, host.runner(failed), retired_watchdog)
+            finally:
+                release_build.write(failed / '.release/rollback-failed.json', receipt)
+            raise
     restored_front = restore_front(failed, front_attempt) if front_attempt is not None else restore_front(failed)
-    move_pair(host.root, [target, failed], context={'operation': 'rollback', 'reason': reason})
+    pair = move_pair(host.root, [target, failed], context=move_context, generation=move_generation)
     # The previous release keeps the config it was rendered with; re-rendering could rewrite a live front mount.
     receipt['front_restored'] = restored_front
+    retired = release_compose.retire_removed_units(host, failed, target)
+    if retired:
+        receipt['retired_units'] = retired
     receipt['transport_retired'] = retire_newer_transport(host.runner(target), target, failed, ['hermes' + host.suffix])
     start(host, target, host.runner(target), receipt)
+    finish_pair(host.root, pair['generation'])
     host.event('rollback_passed', reason=reason, **{k: receipt[k] for k in ('from', 'to')})
     release_build.write(failed / '.release/rollback.json', receipt)
     if differences:
@@ -696,8 +764,139 @@ def cmd_switch(host, args):
     print(json.dumps({k: receipt[k] for k in ('release_id', 'commit', 'watchdog')}))
 
 
+def images_secrets(names, stream):
+    """Return capability-secret bytes by basename from a regular-file-only tar, or refuse the entire input."""
+    if len(set(names)) != len(names) or any(not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', n) for n in names):
+        raise ValueError('IMAGES_MODE_SECRET_MISMATCH')
+    contents = {}
+    if names:
+        try:
+            with tarfile.open(fileobj=stream, mode='r|') as archive:
+                for entry in archive:
+                    if not entry.isfile() or entry.name not in names or entry.name in contents or not entry.size:
+                        raise ValueError('IMAGES_MODE_SECRET_MISMATCH')
+                    contents[entry.name] = archive.extractfile(entry).read()
+        except (tarfile.TarError, EOFError):
+            raise ValueError('IMAGES_MODE_SECRET_MISMATCH') from None
+    if contents.keys() != set(names):
+        raise ValueError('IMAGES_MODE_SECRET_MISMATCH')
+    return contents
+
+
+def cmd_images(host, args):
+    """Validate a PC1-rehearsed bundle and hand its accepted release to the normal pointer transaction."""
+    try:
+        if not args.image:
+            raise ValueError('IMAGES_MODE_NO_IMAGE')
+        if not re.fullmatch(r'[0-9a-f]{40}', args.commit):
+            raise ValueError('IMAGES_MODE_INVALID_COMMIT')
+        roles = image_roles(host, host.release('current'))
+        keys = {role: release_migrations.image_variable(role) for role in roles}
+        changed, env = {}, {}
+        for entry in args.image:
+            role, sep, image = entry.partition('=')
+            if not sep or role not in keys or role in changed or not re.fullmatch(r'sha256:[0-9a-f]{64}', image):
+                raise ValueError('IMAGES_MODE_INVALID_IMAGE')
+            changed[role] = image
+        for entry in args.env:
+            name, sep, value = entry.partition('=')
+            if (not sep or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name) or name in env
+                    or name in {*keys.values(), 'PAIOS_SECRETS_DIR', 'PAIOS_COLD_CONFIG_DIR'}
+                    or any(c in value for c in '\r\n\0')):
+                raise ValueError('IMAGES_MODE_INVALID_ENV')
+            env[name] = value
+        secrets = images_secrets(args.secret, sys.stdin.buffer) if args.secret else None
+        with host.locked(read_only=True) as lock:
+            current = host.release('current')
+            base = host.commit(current)
+            target = host.releases / args.commit[:8]
+            if target.resolve() == current:
+                raise PointerTransitionError('RELEASE_ALREADY_CURRENT')
+            lines = read_env(release_files(current)['env_file'])
+            inherited = sorted(set(roles) - changed.keys())
+            images = {**{role: env_value(lines, keys[role]) for role in inherited}, **changed}
+            for role, image in images.items():
+                try:
+                    loaded = image and release_build.image_id(image) == image
+                except subprocess.CalledProcessError:
+                    loaded = False
+                if not loaded:
+                    raise ValueError('CANDIDATE_IMAGE_NOT_LOADED: ' + role)
+            if secrets:
+                old = Path(env_value(lines, 'PAIOS_SECRETS_DIR'))
+                new = host.root / f'production-secrets-{target.name}'
+                for path in (old, Path(str(old) + '-capability')):
+                    if not path.is_dir() or path.is_symlink():
+                        raise ValueError('IMAGES_MODE_SECRET_DIRECTORY_REQUIRED')
+                for path in (new, Path(str(new) + '-capability')):
+                    if os.path.lexists(path):
+                        raise ValueError('IMAGES_MODE_SECRET_DIRECTORY_EXISTS: ' + path.name)
+                for name in secrets:
+                    if os.path.lexists(Path(str(old) + '-capability') / name):
+                        raise ValueError('IMAGES_MODE_SECRET_EXISTS: ' + name)
+
+            def compose(source, *, raw=True, candidate_env_file=None):
+                files = release_files(current)
+                path = files['compose']
+                command = ['-' if arg == path else arg for arg in host.compose(current)]
+                command[2:2] = ['--project-directory', str(Path(path).parent)]
+                if candidate_env_file is not None and env:
+                    write_env(candidate_env_file, lines, env)
+                    command = [str(candidate_env_file) if arg == files['env_file'] else arg for arg in command]
+                flags = ['--no-interpolate', '--no-normalize', '--no-path-resolution'] if raw else []
+                result = subprocess.run([*command, '--profile', '*', 'config', *flags, '--format', 'json'], input=source,
+                                        env=release_build.clean_env(), capture_output=True, text=True)
+                if result.returncode:
+                    raise ValueError('IMAGES_MODE_CHANGE_NOT_ALLOWED: compose.file')
+                return json.loads(result.stdout)
+
+            repo = host.config['repo']
+            changes = release_images.source_changes(repo, args.bundle, base, args.commit, changed,
+                                                    args.accept_source, args.allow_remove, compose, bool(env))
+            accepted = {'schema': 'paios.release-accepted.v1', 'commit': args.commit, 'images': images,
+                        'staged_images': None, 'snapshot': None, 'raw_media_verified': False,
+                        'accepted_at': now().isoformat(), 'stage': {'kind': 'pc1-rehearsal', 'run': args.rehearsal},
+                        'inherited_roles': inherited}
+            if target.exists():
+                pending = target / '.release/accepted.json'
+                if target.is_symlink() or not pending.is_file() or (target / '.release/env').exists():
+                    raise ValueError('PRESERVE_EXISTING_RELEASE: ' + str(target))
+                saved = json.loads(pending.read_text())
+                if saved != {**accepted, 'accepted_at': saved['accepted_at']}:
+                    raise ValueError('PRESERVE_EXISTING_RELEASE: ' + str(target))
+                source = release_source.verify(repo, target)
+                if source['base'] != base or source['commit'] != args.commit:
+                    raise ValueError('PRESERVE_EXISTING_RELEASE: ' + str(target))
+                accepted = saved
+            result = {'mode': 'images', 'rehearsal': args.rehearsal, 'changed_roles': sorted(changed),
+                      'inherited_roles': inherited, 'config_changes': changes}
+            if args.dry_run:
+                result.update(release=str(target), env_changes=sorted(env), accepted=accepted)
+            else:
+                if not target.exists():
+                    release_source.fetch(repo, args.bundle)
+                    target, _ = release_source.materialize(repo, args.commit, host.releases, base=base)
+                    release_build.write(target / '.release/accepted.json', accepted)
+                # Switch and its watchdog subprocesses may emit progress. Images stdout is the result contract.
+                sys.stdout.flush()
+                with os.fdopen(os.dup(1), 'w') as output, redirect_stdout(sys.stderr):
+                    os.dup2(2, 1)
+                    try:
+                        receipt = switch(host, target, lock, copy_secrets=bool(secrets), env_changes=env, secrets=secrets)
+                    finally:
+                        os.dup2(output.fileno(), 1)
+                result.update({k: receipt[k] for k in ('release_id', 'commit', 'watchdog', 'previous')})
+        print(json.dumps(result))
+    except (ValueError, RuntimeError, OSError, subprocess.CalledProcessError) as error:
+        code, _, detail = str(error).partition(': ')
+        if not re.fullmatch(r'[A-Z][A-Z0-9_]+', code):
+            code, detail = 'IMAGES_MODE_FAILED', type(error).__name__
+        print(json.dumps({'failed': code, **({'detail': detail} if detail else {})}))
+        return 1
+
+
 def cmd_rollback(host, args):
-    with host.locked():
+    with host.locked(pointer_recovery=True):
         print(json.dumps(rollback(host, 'manual_emergency' if getattr(args, 'emergency', False) else 'manual',
                                   model_differences_ok=getattr(args, 'model_differences_ok', None))))
 
@@ -782,9 +981,12 @@ def _candidate(host, request):
             result['steps']['build'] = 'passed'
             save()
             step = 'suites'
-            baseline = host.release('current') / '.release/suites.json'
-            suites = json.loads((state / 'suites.json').read_text()) if (state / 'suites.json').exists() else (
-                release_build.suites(host.config, release, baseline if baseline.exists() else None, model_source=host.model_source()))
+            if (state / 'suites.json').exists():
+                suites = json.loads((state / 'suites.json').read_text())
+            else:
+                model_source = host.model_source()
+                baseline = release_build.baseline(host.config, host.release('current'), release, model_source=model_source)
+                suites = release_build.suites(host.config, release, baseline, model_source=model_source)
             result['steps']['suites'] = 'passed' if suites['passed'] else {k: v['new_failures'] for k, v in suites['suites'].items()}
             save()
             if not suites['passed']:
@@ -929,6 +1131,9 @@ def import_request_notices(host):
 
 def notice(host, kind, release_id, text, *, fixed=False, captured_at=None, **event):
     """Queue an owner notice through the existing scheduled-delivery contracts."""
+    if not host.config.get('owner'):
+        host.event('notice_skipped_no_owner', notice_kind=kind, release_id=release_id, **event)
+        return
     body = {**host.config['owner'], 'id': f'{kind}:{release_id}', 'text': text,
             'captured_at': captured_at or now().strftime('%Y-%m-%dT%H:%M:%S.000Z')}
     if not fixed:
@@ -1336,7 +1541,8 @@ def front_restart(host, current, run, target, services, images):
     if rest := sorted(set(images) - set(active)):
         run(['up', '-d', '--no-deps', '--no-build', '--pull', 'never', *rest], capture_output=True)
     target['postcheck'] = release_checks.postcheck(run, host.suffix, expected=images,
-                                                   edge_forward='edge-forward' in host.config['profiles'])
+                                                   edge_forward='edge-forward' in host.config['profiles'],
+                                                   release=current, services=host.definition(current)['services'])
     if not target['postcheck']['passed']:
         raise RuntimeError('POSTCHECK_FAILED')
 
@@ -1457,7 +1663,13 @@ def main():
     commands = parser.add_subparsers(dest='command', required=True)
     p = commands.add_parser('adopt'); p.add_argument('release'); p.add_argument('--env', required=True); p.add_argument('--commit', required=True)
     p = commands.add_parser('source'); p.add_argument('commit'); p.add_argument('--bundle'); p.add_argument('--base')
-    for name in ('build', 'suites'):
+    p = commands.add_parser('images')
+    for flag in ('commit', 'bundle', 'rehearsal'):
+        p.add_argument('--' + flag, required=True)
+    for flag in ('image', 'env', 'accept-source', 'allow-remove', 'secret'):
+        p.add_argument('--' + flag, action='append', default=[])
+    p.add_argument('--dry-run', action='store_true')
+    for name in ('build', 'suites', 'accept'):
         commands.add_parser(name).add_argument('release')
     p = commands.add_parser('stage'); p.add_argument('release'); p.add_argument('--snapshot')
     p = commands.add_parser('switch'); p.add_argument('release'); p.add_argument('--accepted'); p.add_argument('--front-sha')
@@ -1493,8 +1705,8 @@ def main():
     os.umask(0o077)
     record_only = args.command in ('parity', 'sync') and args.dry_run and args.production_record and args.staging_record
     host = None if record_only else Host(json.loads(Path(args.config).read_text()))
-    handler = {'adopt': cmd_adopt, 'source': cmd_source, 'build': cmd_build, 'suites': cmd_suites, 'stage': cmd_stage,
-               'switch': cmd_switch, 'rollback': cmd_rollback, 'candidate': lambda h, a: candidate(h, a.request) and 0,
+    handler = {'adopt': cmd_adopt, 'source': cmd_source, 'images': cmd_images, 'build': cmd_build, 'suites': cmd_suites, 'stage': cmd_stage,
+               'accept': cmd_accept, 'switch': cmd_switch, 'rollback': cmd_rollback, 'candidate': lambda h, a: candidate(h, a.request) and 0,
                'requests': cmd_requests, 'ship': cmd_ship, 'identity': cmd_identity, 'parity': cmd_parity,
                'sync': cmd_parity, 'prune': cmd_prune, 'front-rebind': cmd_front_rebind, 'data-reset': release_data_reset.command}[args.command]
     return handler(host, args) or 0

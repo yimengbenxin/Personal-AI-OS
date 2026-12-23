@@ -139,7 +139,7 @@ final class AliyunARTCCallClient: NSObject, ARTCCallClient, AliRtcEngineDelegate
     func onRemoteTrackAvailableNotify(_ uid: String, audioTrack: AliRtcAudioTrack, videoTrack: AliRtcVideoTrack) {
         probe.stage("avatar_tracks", "\"audio\":\(audioTrack.rawValue),\"video\":\(videoTrack.rawValue)")
         guard let engine, let remote, videoTrack != .no else { return }
-        let canvas = AliVideoCanvas(); canvas.view = remote; canvas.renderMode = .crop
+        let canvas = AliVideoCanvas(); canvas.view = remote; canvas.renderMode = .fill  // whole head visible (owner 11-27: .crop cut it in half)
         let track: AliRtcVideoTrack = videoTrack == .screen ? .screen : .camera
         if engine.setRemoteViewConfig(canvas, uid: uid, for: track) != 0 { events?(.failed) }
     }

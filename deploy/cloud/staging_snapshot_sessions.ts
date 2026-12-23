@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: infra
+ * responsibility: Implement the canonical session transport boundary for staging snapshots with read-only frozen index preparation and byte verification.
+ * invariants: Copies session-records.sqlite sidecars to isolated 0700/0600 scratch before opening, rejects symlinks/source overlap, and verifies aggregate audio size and routes before publishing.
+ * forbidden: Do not open frozen production session indexes read-write or publish final metadata before audio readback verification succeeds.
+ * entry_usage: Imported by staging_snapshot_l5.ts and staging session transport tests.
+ */
 /** Version boundary for canonical session transport. Native storage owns decoding and identity. */
 import {promises as fs} from 'node:fs';
 import {join,resolve} from 'node:path';

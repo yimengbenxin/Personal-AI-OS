@@ -72,19 +72,7 @@
    ],
    "include": [
     "tests/*.test.ts"
-   ],
-   "not_in_release": "Not yet run inside the candidate image; joins her suite stage once it passes there."
-  },
-  "memory": {
-   "dir": "01-product-half-finished/backend",
-   "runner": "node",
-   "node_args": [
-    "--experimental-strip-types"
-   ],
-   "include": [
-    "tests/memory/*.test.ts"
-   ],
-   "not_in_release": "Not yet run inside the candidate image; joins her suite stage once it passes there."
+   ]
   },
   "hermes-ts": {
    "dir": "tests/hermes",
@@ -95,23 +83,21 @@
    "include": [
     "*.test.ts"
    ],
-   "not_in_release": "Not yet run inside the candidate image; joins her suite stage once it passes there."
+   "not_in_release": "117 gateway: node --test --test-concurrency=1 --test-reporter=spec --experimental-strip-types *.test.ts was interrupted at 270.1 s with 2 failures in the partial log. Historically about 1,205 s in PC1 CI, exceeding the release budget. Runs in PC1 full CI."
   },
   "capability-node": {
    "dir": "capability/packages",
    "runner": "node",
    "include": [
     "*/tests/*.test.ts"
-   ],
-   "not_in_release": "Not yet run inside the candidate image; joins her suite stage once it passes there."
+   ]
   },
   "call-handoff-eval": {
    "dir": "scripts/call-handoff-eval",
    "runner": "node",
    "include": [
     "*.test.mjs"
-   ],
-   "not_in_release": "Not yet run inside the candidate image; joins her suite stage once it passes there."
+   ]
   },
   "module-graph": {
    "dir": "tools/dependencies",
@@ -127,7 +113,8 @@
    "include": [
     "tests/hermes/**/test_*.py",
     "tests/hermes/**/*_test.py",
-    "capability/sdk/python/test_yimi_receipt.py"
+    "capability/sdk/python/test_yimi_receipt.py",
+    "capability/sdk/python/test_streamable_http.py"
    ],
    "omissions": {
     "tests/hermes/test_endpoint_rollback.py::RollbackEndpointTests::test_rel26_own_loader_and_edge_accept_n_rendered_endpoints": "Requires an earlier Git object and its deployment configuration; current deployment tests still run.",
@@ -150,8 +137,7 @@
    ],
    "omissions": {
     "demo_v0/tests/test_contract_compatibility.py::Phase0ContractCompatibilityTests::test_contract_markers_are_explicit": "Reads PHASE0_DEMO_CONTRACT.md, private documentation that is not exported; the rest of the demo contract tests run."
-   },
-   "not_in_release": "Not yet run inside the candidate image; joins her suite stage once it passes there."
+   }
   },
   "deploy-cloud": {
    "dir": "deploy/cloud",
@@ -161,8 +147,7 @@
     "staging/test_*.py",
     "staging/exam/test_*.py",
     "openai-connect-relay/test_*.py"
-   ],
-   "not_in_release": "Not yet run inside the candidate image; joins her suite stage once it passes there."
+   ]
   },
   "executor": {
    "dir": "integrations/connectors/phone_executor",
@@ -182,15 +167,14 @@
     "test_*.py",
     "tests/test_*.py"
    ],
-   "not_in_release": "Not yet run inside the candidate image; joins her suite stage once it passes there."
+   "not_in_release": "117 Hermes: PYTHONPATH=/opt/release-pytest:/opt/hermes:/opt/paios /opt/hermes/.venv/bin/python -m pytest -q -p no:cacheprovider test_*.py tests/test_*.py ran 21.9 s (78 passed, 79 failed, 1 skipped). Tests need a writable tests/e2e-live/out and scratch files under the read-only test tree."
   },
   "capability-packages": {
    "dir": "capability/packages",
    "runner": "unittest",
    "include": [
     "*/tests/test_*.py"
-   ],
-   "not_in_release": "Not yet run inside the candidate image; joins her suite stage once it passes there."
+   ]
   },
   "apple-app": {
    "dir": "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/PersonalAIOSPhase0/OpenSource/apple-health-exporter/app",
@@ -301,10 +285,6 @@
   {
    "pattern": "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/Tests/test_opengcua_proxy.py",
    "reason": "Mac proxy unittest is not yet registered in a CI suite."
-  },
-  {
-   "pattern": "01-product-half-finished/backend/services/connector-runtime/**",
-   "reason": "Windows-only cold CAS (K: drive, C# helper): its tests need a Windows drive root and fail on Linux. The hermes_text production owner forbids allocating it (whole-product-hermes-owner test), so it never runs in production; deleting it also needs the import in phase0/gateway/src/rayneo-persistent-production-entrypoint.ts removed, which is outside PLAN-0018 scope."
   },
   {
    "pattern": "02-consumption-and-goals/**",

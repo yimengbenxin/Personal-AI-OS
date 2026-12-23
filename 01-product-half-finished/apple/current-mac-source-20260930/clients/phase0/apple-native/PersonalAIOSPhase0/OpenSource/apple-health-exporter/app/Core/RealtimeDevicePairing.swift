@@ -202,27 +202,43 @@ final class RealtimePairingSessionIdentity: @unchecked Sendable {
         let identity: String?
         let principal: String?
         let generation: UInt64
+        let deviceID: String?
+
+        init(identity: String?, principal: String?, generation: UInt64, deviceID: String? = nil) {
+            self.identity = identity
+            self.principal = principal
+            self.generation = generation
+            self.deviceID = deviceID
+        }
     }
     static let shared = RealtimePairingSessionIdentity()
     static let didChange = Notification.Name("paios.realtime-pairing-session-identity-changed")
     static let snapshotKey = "snapshot"
     private let lock = NSLock()
-    private var state = Snapshot(identity: nil, principal: nil, generation: 0)
+    private var state = Snapshot(identity: nil, principal: nil, generation: 0, deviceID: nil)
 
     func snapshot() -> Snapshot { lock.lock(); defer { lock.unlock() }; return state }
 
-    func authenticate(_ pairing: RealtimeDevicePairing) { update(CentralOwnerDataIdentity.pairing(pairing), principal: pairing.userID) }
-    func invalidate() { update(nil, principal: nil) }
+    func ownerAndDevice() -> (identity: String, deviceID: String)? {
+        lock.lock(); defer { lock.unlock() }
+        guard let identity = state.identity, let deviceID = state.deviceID else { return nil }
+        return (identity, deviceID)
+    }
+
+    func authenticate(_ pairing: RealtimeDevicePairing) {
+        update(CentralOwnerDataIdentity.pairing(pairing), principal: pairing.userID, deviceID: pairing.deviceID)
+    }
+    func invalidate() { update(nil, principal: nil, deviceID: nil) }
 
     func matches(_ owner: String?) -> Bool {
         let current = snapshot()
         return owner != nil && owner == current.identity
     }
 
-    private func update(_ identity: String?, principal: String?) {
+    private func update(_ identity: String?, principal: String?, deviceID: String?) {
         lock.lock()
-        guard state.identity != identity || state.principal != principal else { lock.unlock(); return }
-        state = Snapshot(identity: identity, principal: principal, generation: state.generation &+ 1)
+        guard state.identity != identity || state.principal != principal || state.deviceID != deviceID else { lock.unlock(); return }
+        state = Snapshot(identity: identity, principal: principal, generation: state.generation &+ 1, deviceID: deviceID)
         let change = state
         lock.unlock()
         NotificationCenter.default.post(name: Self.didChange, object: self, userInfo: [Self.snapshotKey: change])

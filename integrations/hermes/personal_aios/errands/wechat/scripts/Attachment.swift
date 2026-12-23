@@ -108,7 +108,10 @@ struct AttachmentApproval: Codable {
                 defer { close(fd) }
                 let copied = try AttachmentIdentity.capture(path, copyingTo: FileHandle(fileDescriptor: fd, closeOnDealloc: false))
                 try require(held + copied.size <= Self.limits.bytes, "WECHAT_ATTACHMENT_SNAPSHOT_LIMIT")
-                try require(fchmod(fd, 0o400) == 0 && fchflags(fd, UInt32(UF_IMMUTABLE)) == 0 &&
+                // Seal the folder immutable (0o500 + UF_IMMUTABLE) and the file read-only (0o400 without UF_IMMUTABLE):
+                // WeChat 4.0.3.80 stages pasted files with copyfile(), which propagates file UF_IMMUTABLE into WeChat's
+                // container and breaks upload with EPERM ("发送中断"). Folder UF_IMMUTABLE + file 0o400 still blocks write/replace/unlink.
+                try require(fchmod(fd, 0o400) == 0 &&
                             chmod(folder, 0o500) == 0 && chflags(folder, UInt32(UF_IMMUTABLE)) == 0,
                             "WECHAT_ATTACHMENT_SEAL_FAILED")
                 return Self(source: copied, snapshot: nil, snapshot_path: file)
@@ -143,7 +146,7 @@ struct AttachmentApproval: Codable {
         }
         try require(found == 0 && file.st_mode & S_IFMT == S_IFREG &&
                     file.st_uid == geteuid() && file.st_mode & 0o777 == 0o400 &&
-                    (file.st_flags & UInt32(UF_IMMUTABLE) != 0 || (releasing && file.st_flags == 0)),
+                    (file.st_flags == 0 || file.st_flags & UInt32(UF_IMMUTABLE) != 0),
                     "WECHAT_ATTACHMENT_SNAPSHOT_UNSEALED")
         if let snapshot { try snapshot.verify(snapshot_path) }
         else if let source {
@@ -176,8 +179,9 @@ struct AttachmentApproval: Codable {
                 if lstat(snapshot_path, &file) == 0 {
                     try require(file.st_mode & S_IFMT == S_IFREG && file.st_uid == geteuid(),
                                 "WECHAT_ATTACHMENT_RELEASE_FAILED")
-                    if file.st_flags & UInt32(UF_IMMUTABLE) != 0 { try verifySnapshot(releasing: true) }
-                    else {
+                    if info.st_flags & UInt32(UF_IMMUTABLE) != 0 || file.st_flags & UInt32(UF_IMMUTABLE) != 0 {
+                        try verifySnapshot(releasing: true)
+                    } else {
                         try require(info.st_flags == 0 && info.st_mode & 0o777 == 0o700 &&
                                     [mode_t(0o600), mode_t(0o400)].contains(file.st_mode & 0o777),
                                     "WECHAT_ATTACHMENT_RELEASE_FAILED")

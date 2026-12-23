@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 // Real sherpa-onnx models on macOS-synthesized speech, for the two fixes after the owner's first field test: (1) the owner
 // enrolled from clean WAV files (`file`) and again through the phone app's capture chain (`phone_app`) is recognized through
 // that chain only thanks to its own set — the WAV set alone leaves it in doubt, as the field's 0.42 left the owner a
@@ -47,10 +48,10 @@ test('real models: the owner is recognized through the app\'s chain by its own s
   {skip:!realModelsPresent||!present?'sherpa models or macOS say voice absent':false,timeout:600000},async t=>{
   const directory=await mkdtemp(join(tmpdir(),'paios-follow-up-real-'));
   const engine=await LocalSpeechEngine.open(realSpeechConfig);
-  t.after(async()=>{await engine.close();await rm(directory,{recursive:true,force:true});});
+  scope(t).defer(()=>rm(directory,{recursive:true,force:true}));scope(t).defer(async()=>{await engine.close();});
   const say=(text:string)=>synthesize(directory,OWNER,text);
   const registry=new VoiceprintRegistry(new PosixStorage(join(directory,'voiceprints')),engine.speaker_model,{policy:{min_enroll_samples:3}});
-  t.after(()=>registry.close());
+  scope(t).defer(()=>registry.close());
   const sample=async(pcm:Buffer)=>({embedding:await engine.embed(floats(pcm)),speech_ms:pcm.length/32});
   const verify=async(pcm:Buffer)=>registry.identify(await engine.embed(floats(pcm)),{speech_ms:pcm.length/32,observed_at:new Date(T0).toISOString(),mode:'verify'});
   const sentences=[];for(const text of ['今天下午三点提醒我去开会','帮我查一下明天北京的天气','我想点一杯少糖的珍珠奶茶','这个周末我们一起去爬山吧'])
@@ -90,9 +91,9 @@ test('real models: a short answer to 依米\'s question is identified with the q
   {skip:!realModelsPresent||!present?'sherpa models or macOS say voices absent':false,timeout:600000},async t=>{
   const directory=await mkdtemp(join(tmpdir(),'paios-short-follow-up-real-'));
   const engine=await LocalSpeechEngine.open(realSpeechConfig);
-  t.after(async()=>{await engine.close();await rm(directory,{recursive:true,force:true});});
+  scope(t).defer(()=>rm(directory,{recursive:true,force:true}));scope(t).defer(async()=>{await engine.close();});
   const registry=new VoiceprintRegistry(new PosixStorage(join(directory,'voiceprints')),engine.speaker_model,{policy:{min_enroll_samples:3}});
-  t.after(()=>registry.close());
+  scope(t).defer(()=>registry.close());
   const file=[];for(const text of ['今天下午三点提醒我去开会','帮我查一下明天北京的天气','我想点一杯少糖的珍珠奶茶','这个周末我们一起去爬山吧']){
     const pcm=await synthesize(directory,OWNER,text);file.push({embedding:await engine.embed(floats(pcm)),speech_ms:pcm.length/32});}
   assert.equal((await registry.enrollOwner({speaker_model:engine.speaker_model,channel:'file',mode:'replace',samples:file})).enrolled,true);

@@ -3823,6 +3823,210 @@
           ]
         }
       ]
+    },
+    {
+      "rule": "app-key",
+      "file": "01-product-half-finished/backend/services/personal-aios-integration/tests/model-settings-proxy.test.ts",
+      "line_pattern": "assert\\.deepEqual\\(headers,\\{'Content\\-Type':'application/json','x\\-session':'session','x\\-api\\-key':'fixture\\-primary\\-credential',\\.\\.\\.options\\}\\);",
+      "reason": "Explicit synthetic test credential fixture; never a deployment credential."
+    },
+    {
+      "rule": "domain",
+      "file": "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/DesktopKit/Tests/DesktopKitTests/SkyHarnessTests.swift",
+      "line_pattern": "\"run_id\":\\ \"run\",\\ \"context_summary\":\\ \"slides\",\\ \"target_app\":\\ \"slides\\.app\",\\ \"livekit_context\":\\ \\.null,",
+      "reason": "Synthetic macOS .app bundle identifier fixture in desktop harness tests; not an Internet domain."
+    },
+    {
+      "rule": "domain",
+      "file": "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/DesktopKit/Tests/DesktopKitTests/SkyHarnessTests.swift",
+      "line_pattern": "let\\ blocked\\ =\\ SkyHarnessActionRecord\\(tool:\\ \"open_app\",\\ target:\\ \"self\\.app\",\\ outcome:\\ \\.blocked,\\ detail:\\ SkyFailure\\.protected\\.rawValue\\)",
+      "reason": "Synthetic macOS .app bundle identifier fixture in desktop harness tests; not an Internet domain."
+    },
+    {
+      "rule": "domain",
+      "file": "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/DesktopKit/Tests/DesktopKitTests/SkyHarnessTests.swift",
+      "line_pattern": "let\\ agent\\ =\\ SkyHarnessAgent\\(\\.init\\(model:\\ fixture,\\ screen:\\ fixture,\\ audio:\\ audio,\\ actions:\\ fixture,\\ sync:\\ sync,\\ floor:\\ nil,\\ ownID:\\ \"self\\.app\"\\)\\)",
+      "reason": "Synthetic macOS .app bundle identifier fixture in desktop harness tests; not an Internet domain."
+    },
+    {
+      "rule": "domain",
+      "file": "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/DesktopKit/Tests/DesktopKitTests/SkyHarnessTests.swift",
+      "line_pattern": "sync:\\ sync,\\ floor:\\ nil,\\ ownID:\\ \"self\\.app\"\\)\\)",
+      "reason": "Synthetic macOS .app bundle identifier fixture in desktop harness tests; not an Internet domain."
+    },
+    {
+      "rule": "domain",
+      "file": "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/DesktopKit/Tests/DesktopKitTests/SkyHarnessTests.swift",
+      "line_pattern": "sync:\\ sync,\\ floor:\\ nil,\\ ownID:\\ \"self\\.app\",\\ mediaDrainTimeout:\\ \\.milliseconds\\(150\\)\\)\\)",
+      "reason": "Synthetic macOS .app bundle identifier fixture in desktop harness tests; not an Internet domain."
+    },
+    {
+      "rule": "domain",
+      "file": "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/DesktopKit/Tests/DesktopKitTests/SkyHarnessTests.swift",
+      "line_pattern": "XCTAssertEqual\\(SkyActionTarget\\.resolveBundleID\\(\"self\\.app\"\\),\\ \"self\\.app\"\\)",
+      "reason": "Synthetic macOS .app bundle identifier fixture in desktop harness tests; not an Internet domain."
+    },
+    {
+      "rule": "domain",
+      "file": "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/DesktopKit/Tests/DesktopKitTests/SkyHarnessTests.swift",
+      "line_pattern": "XCTAssertEqual\\(SkyActionTarget\\.resolveBundleID\\(\"slides\\.app\"\\),\\ \"slides\\.app\"\\)",
+      "reason": "Synthetic macOS .app bundle identifier fixture in desktop harness tests; not an Internet domain."
+    },
+    {
+      "rule": "domain",
+      "file": "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/DesktopKit/Tests/DesktopKitTests/SkyHarnessTests.swift",
+      "line_pattern": "input\\?\\.yield\\(\\.action\\(\"click1\",\\ \\.init\\(tool:\\ \\.click,\\ target:\\ \\.init\\(bundle_id:\\ \"slides\\.app\",\\ x:\\ 500,\\ y:\\ 500\\)\\)\\)\\)",
+      "reason": "Synthetic macOS .app bundle identifier fixture in desktop harness tests; not an Internet domain."
+    },
+    {
+      "rule": "domain",
+      "file": "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/DesktopKit/Tests/DesktopKitTests/SkyHarnessTests.swift",
+      "line_pattern": "for\\ bundle\\ in\\ \\[\"self\\.app\",\\ \"com\\.apple\\.SecurityAgent\",\\ \"com\\.apple\\.LocalAuthentication\\.UIAgent\",\\ \"com\\.tencent\\.xinWeChat\"\\]\\ \\{",
+      "reason": "Synthetic macOS .app bundle identifier fixture in desktop harness tests; not an Internet domain."
+    },
+    {
+      "rule": "domain",
+      "file": "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/DesktopKit/Tests/DesktopKitTests/SkyHarnessTests.swift",
+      "line_pattern": "XCTAssertEqual\\(capturedTarget,\\ SkyCapturedTarget\\(bundleID:\\ \"slides\\.app\",\\ windowID:\\ 3\\)\\)",
+      "reason": "Synthetic macOS .app bundle identifier fixture in desktop harness tests; not an Internet domain."
+    },
+    {
+      "rule": "domain",
+      "file": "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/Tests/DesktopOwnerSSHTests.swift",
+      "line_pattern": "let\\ fakeBundle\\ =\\ root\\.appendingPathComponent\\(\"FakeHost\\.app\",\\ isDirectory:\\ true\\)",
+      "reason": "Synthetic macOS .app bundle filename fixture in desktop tests; not an Internet domain."
+    },
+    {
+      "rule": "domain",
+      "file": "integrations/hermes/personal_aios/shared-skills/skill-creator/references/openai_yaml.md",
+      "line_pattern": "url:\\ \"https://api\\.githubcopilot\\.com/mcp/\"",
+      "reason": "Public official GitHub Copilot MCP documentation example URL."
+    },
+    {
+      "rule": "email",
+      "file": "01-product-half-finished/glasses-android/app/src/main/java/com/personalaios/glasses/VoicePlayback.kt",
+      "line_pattern": "played\\ =\\ completed\\ \\&\\&\\ !this@VoicePlayback\\.inCall\\ \\&\\&\\ replies\\(\\)\\ ===\\ authority\\ \\&\\&\\ authority\\.canPlay\\(item\\.first\\)",
+      "reason": "Kotlin labeled this@VoicePlayback receiver expression; not an email address."
+    },
+    {
+      "rule": "email",
+      "file": "integrations/hermes/personal_aios/shared-skills/mcp-builder/reference/node_mcp_server_v2.md",
+      "line_pattern": "\\-\\ \"Look\\ up\\ john@acme\\.com\"\\ \\->\\ query=\"john@acme\\.com\"",
+      "reason": "Fictional documentation example address in vendored MCP guide."
+    },
+    {
+      "rule": "email",
+      "file": "integrations/hermes/personal_aios/workshop_builder.py",
+      "line_pattern": "'A\\ necessary\\ baseline\\ change\\ may\\ be\\ prepared\\ as\\ a\\ candidate;\\ the\\ release\\ authority\\ holds\\ that\\ exact\\ candidate\\ for\\ the\\ owner\\ decision\\ before\\ production\\.\\ Native\\ patch\\ or\\ lock\\ changes\\ must\\ use\\ the\\ existing\\ producer\\ exporter\\ and\\ validation\\.\\ Commit\\ your\\ change\\ with\\ git\\ \\-c\\ user\\.name=yimi\\ \\-c\\ user\\.email=yimi@paios\\.invalid\\ commit\\ \\-m\\ \"<what\\ was\\ fixed,\\ in\\ one\\ short\\ line\\ the\\ owner\\ understands>\"\\ \\(the\\ subject\\ is\\ the\\ line\\ he\\ is\\ told\\ when\\ it\\ ships\\)\\.\\ The\\ release\\ pipeline\\ then\\ runs\\ every\\ core\\ suite\\ and\\ real\\-data\\ staging\\ on\\ the\\ immutable\\ images,\\ and\\ production\\ switches\\ to\\ it\\ by\\ itself\\ at\\ an\\ idle\\ moment\\ with\\ automatic\\ rollback\\.\\ Do\\ not\\ use\\ external\\ coding\\ CLIs;\\ use\\ your\\ own\\ model\\ loop\\.'\\)",
+      "reason": "Reserved .invalid synthetic Git committer identity for candidate commits."
+    },
+    {
+      "rule": "email",
+      "file": "tests/hermes/test_workshop_capability.py",
+      "line_pattern": "assert\\ argv\\[0\\]\\ ==\\ 'ssh'\\ and\\ argv\\[\\-2\\]\\ ==\\ 'root@builder\\.invalid'",
+      "reason": "Reserved .invalid synthetic SSH fixture target."
+    },
+    {
+      "rule": "ipv4",
+      "file": "01-product-half-finished/backend/services/personal-aios-integration/tests/model-settings-egress.test.ts",
+      "line_pattern": "\\['https://10\\.0\\.0\\.9/',privateUrl\\],",
+      "reason": "RFC 1918 private IP fixture testing SSRF egress blocking; never a deployment address."
+    },
+    {
+      "rule": "ipv4",
+      "file": "01-product-half-finished/backend/services/personal-aios-integration/tests/model-settings-tasks.test.ts",
+      "line_pattern": "base_url:`https://93\\.184\\.216\\.34:\\$\\{address\\.port\\}/v1`\\}\\);",
+      "reason": "RFC 2606 example.com documentation IP fixture redirected locally in tests."
+    },
+    {
+      "rule": "ipv4",
+      "file": "01-product-half-finished/backend/services/personal-aios-integration/tests/model-settings-tasks.test.ts",
+      "line_pattern": "fetch\\(url\\.replace\\('https://93\\.184\\.216\\.34','http://127\\.0\\.0\\.1'\\),options\\)\\);",
+      "reason": "RFC 2606 example.com documentation IP fixture redirected locally in tests."
+    },
+    {
+      "rule": "ipv4",
+      "file": "integrations/hermes/personal_aios/errands/wechat/scripts/AX.swift",
+      "line_pattern": "//\\ Unique\\ non\\-search\\ chat\\ input\\ AXTextArea\\ inside\\ one\\ matched\\ WeChat\\ AXWindow\\ \\(e\\.g\\.\\ WeChat\\ 4\\.0\\.3\\.80\\)\\.",
+      "reason": "WeChat desktop application four-part version number in comment; not an IPv4 address."
+    },
+    {
+      "rule": "ipv4",
+      "file": "integrations/hermes/personal_aios/errands/wechat/scripts/Attachment.swift",
+      "line_pattern": "//\\ WeChat\\ 4\\.0\\.3\\.80\\ stages\\ pasted\\ files\\ with\\ copyfile\\(\\),\\ which\\ propagates\\ file\\ UF_IMMUTABLE\\ into\\ WeChat's",
+      "reason": "WeChat desktop application four-part version number in comment; not an IPv4 address."
+    },
+    {
+      "rule": "ipv4",
+      "file": "tests/hermes/fixtures/wechat-native-send.swift",
+      "line_pattern": "//\\ WeChat\\ 4\\.0\\.3\\.80\\ AX\\-first\\ match:\\ ignores\\ noisy\\ OCR\\ \\(\"十\"\\),\\ verifies\\ title\\ via\\ AXTextArea,\\ and\\ focuses\\ before\\ paste\\.",
+      "reason": "WeChat desktop application four-part version number in comment; not an IPv4 address."
+    },
+    {
+      "rule": "key-literal",
+      "file": "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/Tests/DesktopDeliveryTests.swift",
+      "line_pattern": "userID:\\ id,\\ token:\\ \"test\\-pairing\\-token\\-00000000\",\\ governance:\\ governance,\\ media:\\ \\[\"data\"\\],",
+      "reason": "Explicit synthetic test credential fixture; never a deployment credential."
+    },
+    {
+      "rule": "key-literal",
+      "file": "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/Tests/DesktopPairingTests.swift",
+      "line_pattern": "token:\\ \"test\\-pairing\\-token\\-00000000\",",
+      "reason": "Explicit synthetic test credential fixture; never a deployment credential."
+    },
+    {
+      "rule": "key-literal",
+      "file": "01-product-half-finished/apple/current-mac-source-20260930/clients/phase0/apple-native/YimiDesktop/Tests/DesktopReconnectTests.swift",
+      "line_pattern": "userID:\\ \"01900000\\-0000\\-7000\\-8000\\-000000000002\",\\ token:\\ \"test\\-pairing\\-token\\-00000000\",\\ governance:\\ governance,",
+      "reason": "Explicit synthetic test credential fixture; never a deployment credential."
+    },
+    {
+      "rule": "key-literal",
+      "file": "01-product-half-finished/backend/phase0/gateway/tests/voice-call-lifecycle.test.ts",
+      "line_pattern": "instructions:'Fixture\\.',apiKey:'synthetic\\-offline\\-only',WebSocket:FakeSocket\\},",
+      "reason": "Explicit synthetic test credential fixture; never a deployment credential."
+    },
+    {
+      "rule": "key-literal",
+      "file": "01-product-half-finished/backend/services/personal-aios-integration/tests/harness-router.test.ts",
+      "line_pattern": "notify:async\\ notice=>\\{delivered\\.push\\(notice\\.body\\);\\},max_event_bytes:65536,max_read_bytes:65536,http:\\{internal_token:'fixture\\-internal\\-token\\-123456',max_request_bytes:65536,request_timeout_ms:10000\\}\\}\\);",
+      "reason": "Explicit synthetic test credential fixture; never a deployment credential."
+    },
+    {
+      "rule": "key-literal",
+      "file": "01-product-half-finished/backend/services/personal-aios-integration/tests/model-settings-proxy.test.ts",
+      "line_pattern": "const\\ server=createPersonalAIOSServer\\(runtime,\\{internal_token:'internal\\-fixture\\-abcdefghijklmnop',model_settings_key:service,",
+      "reason": "Explicit synthetic test credential fixture; never a deployment credential."
+    },
+    {
+      "rule": "key-literal",
+      "file": "01-product-half-finished/backend/services/personal-aios-integration/tests/model-settings-proxy.test.ts",
+      "line_pattern": "assert\\.deepEqual\\(headers,\\{'Content\\-Type':'application/json','x\\-session':'session','x\\-api\\-key':'fixture\\-primary\\-credential',\\.\\.\\.options\\}\\);",
+      "reason": "Explicit synthetic test credential fixture; never a deployment credential."
+    },
+    {
+      "rule": "key-literal",
+      "file": "01-product-half-finished/backend/services/personal-aios-integration/tests/model-settings-tasks.test.ts",
+      "line_pattern": "http:\\{internal_token:'fixture\\-internal\\-token\\-123456',max_request_bytes:1048576,request_timeout_ms:10000\\}\\}\\);",
+      "reason": "Explicit synthetic test credential fixture; never a deployment credential."
+    },
+    {
+      "rule": "key-literal",
+      "file": "tests/hermes/test_mijia.py",
+      "line_pattern": "'passToken':\\ 'valid\\-30d\\-pass\\-token',",
+      "reason": "Explicit synthetic test credential fixture; never a deployment credential."
+    },
+    {
+      "rule": "key-literal",
+      "file": "tests/hermes/test_mijia.py",
+      "line_pattern": "'serviceToken':\\ 'expired\\-service\\-token',",
+      "reason": "Explicit synthetic test credential fixture; never a deployment credential."
+    },
+    {
+      "rule": "pem-private-key",
+      "file": "01-product-half-finished/backend/phase0/gateway/src/owner-mac-ssh.ts",
+      "line_pattern": "privateKey:`\\-\\-\\-\\-\\-BEGIN\\ OPENSSH\\ PRIVATE\\ KEY\\-\\-\\-\\-\\-\\\\n\\$\\{body\\}\\-\\-\\-\\-\\-END\\ OPENSSH\\ PRIVATE\\ KEY\\-\\-\\-\\-\\-\\\\n`,",
+      "reason": "OpenSSH PEM envelope template formatting runtime key material; contains no private key."
     }
   ],
   "public_namespaces": [

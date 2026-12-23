@@ -18,6 +18,7 @@
       "ts-personal",
       "ts-personality",
       "ts-schedule",
+      "ts-sky-harness",
       "desktop",
       "owner-mac",
       "yimi"
@@ -39,16 +40,11 @@
       "ts-personal",
       "ts-personality",
       "ts-schedule",
+      "ts-sky-harness",
       "desktop",
       "owner-mac",
       "yimi"
-    ],
-    "single_host_flags": {
-      "mijia": "PAIOS_ENABLE_MIHOME",
-      "wechat-mac": "PAIOS_ENABLE_WECHAT",
-      "desktop": "PAIOS_ENABLE_OWNER_MAC",
-      "owner-mac": "PAIOS_ENABLE_OWNER_MAC"
-    }
+    ]
   },
   "l3": {
     "namespace": "public"
@@ -157,14 +153,14 @@
       "greeting": {
         "enabled": false
       },
-      "silence_duration_ms": 1200,
+      "silence_duration_ms": 800,
       "session_options": {
         "enable_search": true,
         "temperature": 0.8,
         "presence_penalty": 1.5
       },
       "turn_manager": {
-        "enabled": true,
+        "enabled": false,
         "model": {
           "path": "${PAIOS_MODEL_ROOT}/turns/smart-turn-v3.2-cpu.onnx",
           "sha256": "2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f"
@@ -227,6 +223,12 @@
             "model": {
               "path": "${PAIOS_MODEL_ROOT}/sherpa/3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx",
               "sha256": "bf1a75b9930474cf3389ef415e6e5d38ca96fea4a3a00f7e301d080a58ee2239"
+            }
+          },
+          "denoiser": {
+            "model": {
+              "path": "${PAIOS_MODEL_ROOT}/sherpa/gtcrn_simple.onnx",
+              "sha256": "e77603ac0c23dac3227dd2d7135b3a585cbee2679048aecfa886657d3ae1b534"
             }
           },
           "kws": {

@@ -1,6 +1,5 @@
-import {performance} from 'node:perf_hooks';
-import {setTimeout as delay} from 'node:timers/promises';
 import type {NativeRun} from '../src/hermes-client.ts';
+export {TEST_HANG_TIMEOUT_MS, waitForCondition} from './support/harness.ts';
 
 // Model native SSE snapshots and updates without depending on the EOF reconciliation timer.
 export function nativeRunStreamFixture(read:(runId:string)=>NativeRun) {
@@ -22,23 +21,4 @@ export function nativeRunStreamFixture(read:(runId:string)=>NativeRun) {
     },
     update(runId:string) {streams.get(runId)?.('run.updated');},
   };
-}
-
-// Hang detection for asynchronous fixture conditions (no numeric progress when done is passed, else total wait), not a product latency budget.
-export const TEST_HANG_TIMEOUT_MS=60_000;
-export function waitForCondition(predicate:()=>boolean|Promise<boolean>):Promise<void>;
-export function waitForCondition<T>(read:()=>T|Promise<T>,done:BooleanConstructor):Promise<NonNullable<T>>;
-export function waitForCondition<T>(read:()=>T|Promise<T>,done:(value:T)=>boolean):Promise<T>;
-export async function waitForCondition<T>(read:()=>T|Promise<T>,done?:(value:T)=>boolean):Promise<void|T> {
-  let deadline=performance.now()+TEST_HANG_TIMEOUT_MS,last:number|undefined;
-  while(true){
-    const value=await read();
-    if(done?done(value):value)return done?value:undefined;
-    if(done&&done!==Boolean&&typeof value==='number'){
-      if(last!==undefined&&!Object.is(value,last))deadline=performance.now()+TEST_HANG_TIMEOUT_MS;
-      last=value;
-    }
-    if(performance.now()>=deadline)throw new Error('TEST_CONDITION_HANG_TIMEOUT');
-    await delay(5);
-  }
 }

@@ -1,3 +1,9 @@
+# AI_NATIVE_SPEC
+# role: infra
+# responsibility: Persist and query the private durable RQ-102 deletion journal across planned, backing_up, deleting, finishing, and backup_failed states.
+# invariants: Writes journal JSON atomically with 0600 permissions and fsync; accurately reports fenced, held, and stale writer conditions.
+# forbidden: Do not permit resuming a stale plan after writers have started or bypass atomic fsync persistence.
+# entry_usage: Imported by data_reset_delete.py, data_reset_keep.py, and release lifecycle checks to inspect and update reset journal state.
 """Private durable journal of the one delete operation. Size is O(rows + cold objects), saved per phase."""
 import json
 import os

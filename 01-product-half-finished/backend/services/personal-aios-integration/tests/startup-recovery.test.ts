@@ -1,3 +1,4 @@
+import {TEST_HANG_TIMEOUT_MS} from './support/harness.ts';
 import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import {nativeExecutionBinding} from '../src/owner-authority.ts';
 import test from 'node:test';
@@ -23,7 +24,7 @@ import {succeeded,to_mcp_result} from '../../../../../capability/sdk/ts/receipt.
 const realTimeout=globalThis.setTimeout;
 const sleep=(ms:number)=>new Promise<void>(resolve=>realTimeout(resolve,ms));
 test('release order: central is healthy before Hermes, then pending admission and consent recover once across restart',
- {timeout:90000},async t=>{
+ {timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
   const root=await mkdtemp(join(tmpdir(),'startup-recovery-')),storage=new PosixStorage(root);
   const save=(ns:string,key:string,value:unknown)=>storage.publish(ns,key,Buffer.from(canonical(value)));
   const phone={principal_id:'owner',device_id:'phone',device_type:'phone' as const,capabilities:PHONE_CAPABILITIES,
@@ -61,7 +62,7 @@ test('release order: central is healthy before Hermes, then pending admission an
     args:{target:'fixture@example.invalid',message:'Synthetic'},idempotency_key:'synthetic-effect',check_with:'message_status',
     admission:{...original,record:{...original.record,run_id:'original-run',state:'completed'}},
     consent:{context:{run_id:'original-run',session_id:'session-consent',tool_call_id:'synthetic-call'},
-      effect:'send',target:'email:fixture@example.invalid',task_type:'send_message:email:send',owner_requested:true,
+      effect:'send',target:'email:fixture@example.invalid',task_type:'send_message:email:send',
       scope_allowed:true,consent_required:true}};
   const cards=new VoiceConfirmations(storage),card=await cards.openCall(call,'synthetic-request','Synthetic confirmation');
   await cards.decide(card.confirmation_id,phone,'approve');cards.close();

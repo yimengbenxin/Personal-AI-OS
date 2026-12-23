@@ -1,18 +1,29 @@
+import type {HarnessMcpBinding} from './harness-contract.ts';
+import {ExecutionIdentityAuthority,type ExecutionIdentityPort} from './execution-identity.ts';
 import { RawArchive } from './memory/archive-entry.ts';
 import { RunAdmission, type AdmissionPolicy } from './admission.ts';
 import { OutputAuthority, type OutputConfig } from './output.ts';
 import { PersonalAIOSRuntime, type FixtureRegisteredDevice, type SourceDeviceAuthority } from './runtime.ts';
 import { createPersonalAIOSServer } from './server.ts';
-import type { NativeClient } from './hermes-client.ts';
+import type { NativeClient, PlatformModelPort } from './hermes-client.ts';
 import { PosixStorage, type StoragePort } from './memory/storage-entry.ts';
 import type { L3Service } from './memory/l3-entry.ts';
 import type { ActionAuthority } from './actions/authority.ts';
 import type { MediaService } from './media/service.ts';
+import {inTransaction,openOwnerDatabase} from './memory/owner-db-entry.ts';
+import {ReminderScheduler as Scheduler,ScheduledTaskScheduler as TaskScheduler} from './reminders/index.ts';
 import { ContractError } from './contracts.ts';
+
+export const ReminderScheduler=Scheduler.using(openOwnerDatabase,inTransaction);
+export const ScheduledTaskScheduler=TaskScheduler.using(openOwnerDatabase,inTransaction);
+export {createHarnessRouter} from './harness-router.ts';
 
 export interface PersonalAIOSAssemblyResources {
   time_zone?:string;
-  model_settings?:{attach:(runtime:PersonalAIOSRuntime)=>void;authority?:import('./model-settings.ts').ModelSettingsAuthority};
+  attachHarnessMcp?:(binding:HarnessMcpBinding)=>void;
+  execution_identity?:ExecutionIdentityPort;
+  sky_harness?:import('./sky-harness/index.ts').SkyHarnessController;
+  model_settings?:{tasks?:PlatformModelPort;attach:(runtime:PersonalAIOSRuntime)=>void;authority?:import('./model-settings.ts').ModelSettingsAuthority};
   storage: StoragePort; native: NativeClient; admission: AdmissionPolicy; skill: string;
   max_event_bytes: number; max_read_bytes: number; archive?: RawArchive;
   session_folding?:boolean;
@@ -38,6 +49,8 @@ export interface PersonalAIOSAssemblyResources {
   ambient_journal?: ConstructorParameters<typeof PersonalAIOSRuntime>[0]['ambient_journal'];
   visual_memory?: ConstructorParameters<typeof PersonalAIOSRuntime>[0]['visual_memory'];
   health?: ConstructorParameters<typeof PersonalAIOSRuntime>[0]['health'];
+  scheduled_tasks?: ConstructorParameters<typeof PersonalAIOSRuntime>[0]['scheduled_tasks'];
+  reminders?: ConstructorParameters<typeof PersonalAIOSRuntime>[0]['reminders'];
   contacts?: ConstructorParameters<typeof PersonalAIOSRuntime>[0]['contacts'];
   locations?: ConstructorParameters<typeof PersonalAIOSRuntime>[0]['locations'];
   avatar?: ConstructorParameters<typeof PersonalAIOSRuntime>[0]['avatar'];
@@ -54,6 +67,7 @@ export interface PersonalAIOSAssemblyResources {
 }
 // Single source-owned ING/admission/MEM/OUT assembly. Resource provisioning remains with the calling owner.
 export function createPersonalAIOSAssembly(resources: PersonalAIOSAssemblyResources) {
+  const execution_identity = resources.execution_identity ?? new ExecutionIdentityAuthority();
   const admission = new RunAdmission(resources.storage, resources.native, resources.admission, resources.owner_confirmation);
   const archive=resources.archive??new RawArchive(resources.storage,resources.max_event_bytes);
   const folding=resources.session_folding===true;archive.setSessionFolding(folding);
@@ -61,7 +75,9 @@ export function createPersonalAIOSAssembly(resources: PersonalAIOSAssemblyResour
   let runtime: PersonalAIOSRuntime;
   const output = new OutputAuthority(resources.storage, {...resources.output,
     listRunReceipts: context => runtime.runReceipts(context)});
-  runtime = new PersonalAIOSRuntime({storage: resources.storage, native: resources.native, admission, output,
+  runtime = new PersonalAIOSRuntime({storage: resources.storage, native: resources.native, admission, output, execution_identity,
+    ...(resources.sky_harness?{sky_harness:resources.sky_harness}:{}),
+    ...(resources.model_settings?.tasks?{platform_models:resources.model_settings.tasks}:{}),
     archive,...(resources.time_zone?{time_zone:resources.time_zone}:{}),
     automatic_output:{onError:error=>console.error('AUTOMATIC_OUTPUT_FAILED',error instanceof Error ? error.message : 'unknown')},
     skill: resources.skill, max_read_bytes: resources.max_read_bytes,
@@ -85,6 +101,8 @@ export function createPersonalAIOSAssembly(resources: PersonalAIOSAssemblyResour
     ...(resources.ambient_journal ? {ambient_journal:resources.ambient_journal} : {}),
     ...(resources.visual_memory?{visual_memory:resources.visual_memory}:{}),
     ...(resources.health ? {health:resources.health} : {}),
+    ...(resources.scheduled_tasks ? {scheduled_tasks:resources.scheduled_tasks} : {}),
+    ...(resources.reminders ? {reminders:resources.reminders} : {}),
     ...(resources.contacts ? {contacts:resources.contacts} : {}),
     ...(resources.locations ? {locations:resources.locations} : {}),
     ...(resources.avatar ? {avatar:resources.avatar} : {}),
@@ -155,6 +173,7 @@ export function createPersonalAIOSAssembly(resources: PersonalAIOSAssemblyResour
   let closing: Promise<void> | undefined;
   const close = () => closing ??= Promise.resolve().then(async () => {
     clearTimeout(tierTimer);
+    await Promise.all([resources.reminders?.stop(),resources.scheduled_tasks?.stop()]);
     // Register both owners before invocation; a rejected or throwing sibling cannot skip the other join.
     const settled = await Promise.allSettled([
       Promise.resolve().then(() => archive.close()),
@@ -170,6 +189,13 @@ export function createPersonalAIOSAssembly(resources: PersonalAIOSAssemblyResour
     if (errors.length > 1) throw new AggregateError(errors, 'ASSEMBLY_CLOSE_FAILED');
   });
   server.once('listening', () => {
+    const address=server.address();
+    if(address&&typeof address!=='string')resources.attachHarnessMcp?.({
+      mintRunToken:request=>server.harnessMcp.mintRunToken(request,`http://127.0.0.1:${address.port}`),
+      revokeRunToken:server.harnessMcp.revokeRunToken
+    });
+    resources.scheduled_tasks?.start({admit:event=>runtime.scheduledTask(event)});
+    resources.reminders?.start({deliver:event=>runtime.scheduledDelivery(event),onChanged:principal=>runtime.remindersChanged(principal)});
     admission.setNativeReady(false);
     console.info('ACTIVITY_JOURNAL_RECOVERY_STARTED');
     void runtime.initializeActivities().then(()=>console.info('ACTIVITY_JOURNAL_RECOVERY_COMPLETED'))
@@ -179,5 +205,5 @@ export function createPersonalAIOSAssembly(resources: PersonalAIOSAssemblyResour
     void archive.recover().catch(error=>console.error('L5_INGRESS_RECOVERY_UNAVAILABLE',error instanceof Error?error.message:'unknown'));
     tier();
   });
-  return Object.freeze({runtime, server, close});
+  return Object.freeze({runtime, server, harnessMcp:server.harnessMcp, close});
 }

@@ -4,7 +4,7 @@ import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DataPacketKind, RoomEvent } from '@livekit/rtc-node';
-import { REALTIME_ASSISTANT_MAX_PACKET_BYTES } from '../src/realtime-public-control-assistant-bridge.ts';
+import { REALTIME_ASSISTANT_MAX_PACKET_BYTES } from '../src/persistent-public-execution-owner.ts';
 import { canonical, type ProcessedEvent } from '../../../services/personal-aios-integration/src/contracts.ts';
 import { PosixStorage } from '../../../services/personal-aios-integration/src/storage.ts';
 import { RawArchive } from '../../../services/personal-aios-integration/src/archive.ts';
@@ -80,7 +80,7 @@ test('original admission output budget queues four native completions, drains wi
  assert.equal((await runtime.result(source,'continuity',ids[1]!)).result.reply_phase,'interrupted');
  release[1]!.resolve();await eventually(()=>calls===4);
  const d=(await runtime.event(source,'continuity',ids[3]!)).processed_event;
- const ctx={principal_id:d.principal_id,run_id:'native-4',session_id:'continuity',tool_call_id:'final-buffer',d,target:await new OutputTargetAuthority(storage).read(d)};
+ const ctx={principal_id:d.principal_id,run_id:'native-4',session_id:'continuity',tool_call_id:'final-buffer',d,target:await new OutputTargetAuthority(storage,()=>runtime.workRecords()).read(d)};
  let closed=false;const closing=runtime.close().then(()=>{closed=true;});await Promise.resolve();assert.equal(closed,false);
  assert.equal(signals[2]!.aborted,true);assert.equal(signals[3]!.aborted,true);
  release[2]!.resolve();release[3]!.resolve();await closing;

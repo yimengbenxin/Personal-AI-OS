@@ -44,7 +44,7 @@ async def main():
             assert not phone._stdio_children_dead()
             assert not phone._stdio_child_pids.intersection(mijia._stdio_child_pids)
             started = await call('phone_task', {'goal': '从当前页面继续：核对合计并停在付款前', 'max_steps': 3, 'app': '千问', 'principal_id': 'synthetic-owner',
-                                               'effect': {'kind': 'read', 'task_type': 'stdio_checkout_probe', 'requested': True}})
+                                               'task_type': 'stdio_checkout_probe'})
             assert started['status'] == 'started', started
             concurrent = await call('phone_status', {'principal_id': 'synthetic-owner'})
             terminal = out / 'spool' / (started['job_id'] + '.done.json')

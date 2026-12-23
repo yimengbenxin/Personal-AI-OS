@@ -13,7 +13,7 @@ import type {JournalSoundEvent, JournalEntry, JournalProjectionSource} from './a
 import {HEALTH_SOUNDS} from './voiceprint/contracts.ts';
 import type {RunAdmission} from './runtime-entry.ts';
 import {admitReceipt} from './capability/receipt.ts';
-import {statusText} from './capability/activity-entry.ts';
+import {statusText,splitProtectedSentences} from './capability/activity-entry.ts';
 
 
 /** Bounded L4 read projection, shared by every terminal. No transcript is read from timeline.sqlite. */
@@ -60,7 +60,7 @@ function parts(text: string): string[] {
   for (const lines of paragraphs.filter(lines => lines.length)) {
     const paragraph = lines.join('\n');
     if (chars(paragraph).length <= PART_CHARS || paragraph.includes('```')) {add(paragraph, '\n\n'); continue;}
-    paragraph.match(/[^。！？!?；;\n]*(?:[。！？!?；;]+[”’"'）)」』]*|\n|$)/gu)!.filter(Boolean).forEach((sentence, index) => add(sentence, index ? '' : '\n\n'));
+    splitProtectedSentences(paragraph, {includeSemicolon: true}).forEach((sentence, index) => add(sentence, index ? '' : '\n\n'));
   }
   if (current) out.push(current);
   return out.map(part => part.trim()).filter(Boolean);

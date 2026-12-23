@@ -93,7 +93,7 @@ class Executor(unittest.IsolatedAsyncioTestCase):
                  mock.patch.object(self.s, '_errand_task', new_callable=mock.AsyncMock) as action:
                 result = await self.s.phone_task(f'读取断线场景{case}', principal_id='owner', context=CONTEXT,
                     job_id=f'job-{case + 1:012x}',
-                    effect={'kind': 'read', 'task_type': 'read_app', 'requested': True})
+                    task_type='read_app')
                 self.assertEqual((result['status'], result['success']), ('unavailable', False))
                 start.assert_not_called()
                 action.assert_not_awaited()
@@ -105,7 +105,7 @@ class Executor(unittest.IsolatedAsyncioTestCase):
             await self.s._one_phone.acquire()
             try:
                 started = await self.s.phone_task('读取驻场手机', principal_id='owner', context=CONTEXT,
-                    effect={'kind': 'read', 'task_type': 'read_app', 'requested': True})
+                    task_type='read_app')
                 self.assertEqual(started['status'], 'started')
             finally:
                 self.s._one_phone.release()
@@ -137,7 +137,7 @@ class Executor(unittest.IsolatedAsyncioTestCase):
                      {'device_id': 'mac-fixture'}, {'status': 'unavailable', 'state': 'stopped'})), \
                  mock.patch.object(mac_android, 'phone', phone):
                 started = await self.s.phone_task(f'读取首页 {finish_startup}', principal_id='owner', context=CONTEXT,
-                    effect={'kind': 'read', 'task_type': 'read_app', 'requested': True})
+                    task_type='read_app')
                 jid = started['job_id']
                 try:
                     self.assertTrue(await asyncio.to_thread(entered.wait, 2))
@@ -190,7 +190,7 @@ class Executor(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(self.s, '_agent', side_effect=work):
             for _ in range(2):
                 result = await self.s.phone_task('读取首页', principal_id='owner', context=CONTEXT,
-                    effect={'kind': 'read', 'task_type': 'read_app', 'requested': True})
+                    task_type='read_app')
                 self.assertTrue(result['success'])
         grant = 'appops set io.appium.settings android:mock_location allow'
         read = 'appops get io.appium.settings android:mock_location'
@@ -226,7 +226,7 @@ class Executor(unittest.IsolatedAsyncioTestCase):
                     return self.shell(command, *args, **kwargs)
                 with mock.patch.object(self.s, '_shell', shell), mock.patch.object(self.s, '_agent', new_callable=mock.AsyncMock) as agent:
                     result = await self.s.phone_task('读取首页', principal_id='owner', context=CONTEXT,
-                        effect={'kind': 'read', 'task_type': 'read_app', 'requested': True})
+                        task_type='read_app')
                 self.assertFalse(result['success'])
                 agent.assert_not_awaited()
 
@@ -243,7 +243,7 @@ class Executor(unittest.IsolatedAsyncioTestCase):
                                    return_value={'success': True, 'answer': 'ok', 'steps': 1}) as agent:
                 result = await self.s.phone_task('查附近外卖，只查询', app='千问',
                     latitude=latitude, longitude=longitude, principal_id='owner', context=CONTEXT,
-                    effect={'kind': 'read', 'task_type': 'read_app', 'requested': True})
+                    task_type='read_app')
             self.assertTrue(result['success'])
             self.assertEqual(observation.call_count, 3)
             driver.return_value.start_app.assert_awaited_once_with('com.aliyun.tongyi')
@@ -272,7 +272,7 @@ class Executor(unittest.IsolatedAsyncioTestCase):
              mock.patch.object(self.s.asyncio, 'sleep', new_callable=mock.AsyncMock), \
              mock.patch.object(self.s, '_agent', new_callable=mock.AsyncMock) as agent:
             result = await self.s.phone_task('查附近外卖', app='千问', principal_id='owner', context=CONTEXT,
-                effect={'kind': 'read', 'task_type': 'read_app', 'requested': True})
+                task_type='read_app')
         self.assertEqual(result['status'], 'APP_LOGIN_REQUIRED')
         agent.assert_not_awaited()
 
@@ -286,7 +286,7 @@ class Executor(unittest.IsolatedAsyncioTestCase):
              mock.patch.object(self.s, '_agent', new_callable=mock.AsyncMock,
                                return_value={'success': True, 'answer': 'ok', 'steps': 1}):
             result = await self.s.phone_task('读取首页', app='千问', principal_id='owner',
-                effect={'kind': 'read', 'task_type': 'read_app', 'requested': True})
+                task_type='read_app')
         self.assertTrue(result['success'])
         observation.assert_called_once_with('tree')
         wait.assert_not_awaited()
@@ -341,7 +341,7 @@ class ResidentExecutor(unittest.IsolatedAsyncioTestCase):
              mock.patch.object(server, '_errand_task', new_callable=mock.AsyncMock,
                                return_value={'success': True, 'answer': 'done'}) as work:
             result = await server.phone_task('读取首页', principal_id='owner', context=CONTEXT,
-                effect={'kind': 'read', 'task_type': 'read_app', 'requested': True})
+                task_type='read_app')
             await server._jobs[result['job_id']]['task']
             record = json.loads((Path(self.dir.name) / (result['job_id'] + '.done.json')).read_text())
         resolve.assert_called_once_with(CONTEXT)

@@ -7,9 +7,8 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { RealtimePublicControlController } from '../../../phase0/gateway/src/realtime-public-control-controller.ts';
 import { RealtimePublicControlRuntime } from '../../../phase0/gateway/src/realtime-public-control-runtime.ts';
-import { validateAppleProductionEnrollmentBundle } from '../../../phase0/gateway/src/apple-production-enrollment-bundle.ts';
 import { createRuntimeCurrentBindingProvider } from '../../../phase0/gateway/src/apple-production-enrollment-owner.ts';
-import { T03_APPLE_CYCLING_PURPOSE } from '../../../phase0/gateway/src/t03-apple-cycling-lease-authority.ts';
+import { DEVICE_SESSION_PURPOSE } from '../../../phase0/gateway/src/paired-device-authority.ts';
 import { createApplePhysicalCanaryBindingPostgres, type AppleFormalWatchMutationInput } from '../src/apple-physical-canary-binding-postgres.ts';
 import { createProductionRealtimeCanonicalDeviceIdentityIssuer } from '../src/realtime-canonical-device-issuer.ts';
 import { withTransaction } from '../src/transaction.ts';
@@ -42,7 +41,7 @@ if (childRequest) {
       const deviceId = identity.createConnectionId({ deviceId: 'fixture', requestId: 'primary' });
       const userId = identity.createConnectionId({ deviceId: deviceId as never, requestId: 'user' });
       const auth = { userId, deviceId, principalRef: userId,
-        expiresAt: new Date(Date.now() + 3_600_000).toISOString(), purpose: T03_APPLE_CYCLING_PURPOSE,
+        expiresAt: new Date(Date.now() + 3_600_000).toISOString(), purpose: DEVICE_SESSION_PURPOSE,
         policyDecisionRef: { ref: 'policy:watch-formal' }, capabilities: ['audio', 'data'] };
       const continuityId = identity.createContinuityId({ userId, requestId: 'formal-continuity' });
       await seedPairedIphone(pool, auth);
@@ -143,31 +142,6 @@ if (childRequest) {
         { pairVersion: '1', status: 'active', requiresRebind: true },
         'a snapshot with a different authenticated principal cannot consume the pair');
 
-      const canonicalBodies = Object.fromEntries([
-        ['bootstrap', 'bootstrap'], ['realtime_e2ee_key_resolve', 'e2ee/key/resolve'],
-        ['connected_credential_refresh', 'credentials/refresh'], ['media_stop', 'media/stop'],
-        ['end_continuity', 'end-continuity'],
-      ].map(([operation, path]) => {
-        const body = Buffer.from(JSON.stringify({ operation }));
-        return [operation, { route: `/v1/realtime/${path}`, body_base64: body.toString('base64'),
-          body_sha256: createHash('sha256').update(body).digest('hex') }];
-      }));
-      const enrollmentBundle = { schema: 'paios.realtime-production-enrollment-bundle.v1',
-        origin: 'https://ai.example.invalid',
-        credential_ref: { ...(firstPrimary.realtimeSessionRef as Record<string, unknown>), ref_type: 'DeviceCredential' },
-        expires_at: auth.expiresAt,
-        binding: { realtime_session_ref: firstPrimary.realtimeSessionRef, device_lease_ref: firstPrimary.iphoneDeviceLeaseRef,
-          continuity_id: continuityId, connection_epoch: '1' },
-        canonical_bodies: canonicalBodies, formal_watch_binding: registered,
-        formal_watch_pair_state: { pair_version: '1', status: 'active', requires_rebind: false } };
-      assert.deepEqual((validateAppleProductionEnrollmentBundle(Buffer.from(JSON.stringify(enrollmentBundle))) as any)
-        .formal_watch_binding, registered, 'enrollment accepts the real formal receipt');
-      assert.throws(() => validateAppleProductionEnrollmentBundle(Buffer.from(JSON.stringify({ ...enrollmentBundle,
-        formal_watch_binding: canary }))), /APPLE_FORMAL_WATCH_SOURCE_INVALID/,
-      'enrollment rejects a canary receipt in the formal field');
-      assert.throws(() => validateAppleProductionEnrollmentBundle(Buffer.from(JSON.stringify({ ...enrollmentBundle,
-        formal_watch_binding: { ...registered, canonicalPayloadSha256: 'a'.repeat(64) } }))), /HASH_DRIFT/,
-      'enrollment checks the formal receipt hash');
       assert.deepEqual(await api.readActiveByPrimary({ realtimeSessionRef: firstPrimary.realtimeSessionRef,
         iphoneDeviceLeaseRef: firstPrimary.iphoneDeviceLeaseRef }), canary,
       'the formal pair route leaves the separate physical-canary source unchanged');

@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import {materialized,webdav} from './stream-materialized-fixture.ts';
 import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
@@ -29,7 +30,7 @@ const ingress=(event_id:string,payload:Uint8Array)=>Buffer.from(canonical({schem
   object_hash:sha256(payload),bytes:payload.length}));
 const chunk=(seq:number):TrackChunk=>({track_id:'mic',stream_epoch:'epoch1',seq,modality:'audio',format:'pcm_s16le:1000:1',
   source_range:{kind:'interval',timebase_id:'samples',stream_epoch:'epoch1',start_ms:seq*100,end_ms:(seq+1)*100}});
-async function fixture(t:test.TestContext,layout?:'files'){const root=await fs.mkdtemp(join(tmpdir(),'paios-stream-'));t.after(()=>fs.rm(root,{force:true,recursive:true}));
+async function fixture(t:test.TestContext,layout?:'files'){const root=await fs.mkdtemp(join(tmpdir(),'paios-stream-'));scope(t).defer(()=>fs.rm(root,{force:true,recursive:true}));
   const storage=new PosixStorage(root,layout?{layout}:{});return {root,storage,archive:new StreamArchive(storage,budget)};}
 test('S1 stable stream identity, chunk dedup, exact conflict, late revision and gaps across restart',async t=>{
   const {storage,archive}=await fixture(t);
@@ -98,9 +99,9 @@ test('materialized journal proof is immutable; cloned or forged proofs still val
 });
 
 test('L5 packed hot/cold preserves mic, reply, full frame, upload and old revision across restart',async t=>{
-  const root=await fs.mkdtemp(join(tmpdir(),'paios-cold-')),hot=join(root,'hot'),remote=await webdav(t,root);
+  const root=await fs.mkdtemp(join(tmpdir(),'paios-cold-'));scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));const hot=join(root,'hot'),remote=await webdav(t,root);
   const storage=new PosixStorage(hot,{cold:remote.config,layout:'files'}),coldBudget={...budget,max_chunk_bytes:8192},archive=new RawArchive(storage,65536,()=>at,coldBudget),stream=new StreamArchive(storage,coldBudget);
-  t.after(async()=>{await storage.close();await fs.rm(root,{recursive:true,force:true});});
+  scope(t).defer(async()=>{await storage.close();});
   const microphone=Buffer.alloc(3200);for(let i=0;i<1600;i++)microphone.writeInt16LE(Math.round(Math.sin(i/9)*9000),i*2);
   const mic=await stream.append(raw(microphone),trusted,at,{...chunk(0),format:'pcm_s16le:16000:1'});
   const reply=Buffer.alloc(4800);for(let i=0;i<2400;i++)reply.writeInt16LE(Math.round(Math.sin(i/12)*7000),i*2);
@@ -129,7 +130,7 @@ test('L5 packed hot/cold preserves mic, reply, full frame, upload and old revisi
   assert.deepEqual(await fs.readdir(join(hot,'objects')),[]);
   assert.equal(await storage.cold!.contains('objects',final.object_hash),true);
   await storage.close();const reopened=new PosixStorage(hot,{cold:remote.config,layout:'files'}),reader=new RawArchive(reopened,65536,()=>at,coldBudget);
-  t.after(()=>reopened.close());
+  scope(t).defer(()=>reopened.close());
   const record=await reader.readRecord(camera.event.raw_ref,'owner',camera.event.archive_revision);assert.equal(record.kind,'stream');
   if(record.kind!=='stream')throw new Error('stream required');assert.deepEqual(record.chunks.map(r=>Buffer.from(r.bytes)),[microphone,reply,frame]);
   const old=await reader.readRecord(mic.event.raw_ref,'owner',mic.event.archive_revision);assert.equal(old.kind,'stream');if(old.kind==='stream')assert.equal(old.chunks.length,1);
@@ -144,12 +145,12 @@ test('L5 packed hot/cold preserves mic, reply, full frame, upload and old revisi
 });
 
 test('a cold transfer HTTP outage retains exact hot bytes without a durable cold index',async t=>{
-  const root=await fs.mkdtemp(join(tmpdir(),'paios-cold-corrupt-')),hot=join(root,'hot'),remote=await webdav(t,root);const storage=new PosixStorage(hot,{cold:remote.config}),payload=Buffer.from('irreplaceable frame'),key=sha256(payload);
-  t.after(async()=>{await storage.close();await fs.rm(root,{recursive:true,force:true});});await storage.publish('objects',key,payload);
+  const root=await fs.mkdtemp(join(tmpdir(),'paios-cold-corrupt-'));scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));const hot=join(root,'hot'),remote=await webdav(t,root);const storage=new PosixStorage(hot,{cold:remote.config}),payload=Buffer.from('irreplaceable frame'),key=sha256(payload);
+  scope(t).defer(async()=>{await storage.close();});await storage.publish('objects',key,payload);
   remote.state.unavailable=true;
   await assert.rejects(storage.moveCold([{namespace:'objects',key,bytes:payload}]),/COLD_HTTP_FAILED/);
   assert.deepEqual(await storage.readHot('objects',key),payload);
-  const archive=new RawArchive(storage,65536,()=>at,budget);t.after(()=>archive.close());
+  const archive=new RawArchive(storage,65536,()=>at,budget);scope(t).defer(()=>archive.close());
   await archive.archive({...raw(payload),event_id:'outage-frame',media_type:'visual',mime:'image/jpeg'},trusted);
   for(let n=0;n<2200;n++){const proof=Buffer.from(`proof-${n}`);await storage.publish('audio-consumer-results',sha256(proof),proof);}
   let visited=0;const hotSize=storage.hotSize.bind(storage);
@@ -159,23 +160,23 @@ test('a cold transfer HTTP outage retains exact hot bytes without a durable cold
 });
 
 test('disk reserve reports ENOSPC after eviction, and corrupt cold reads fail after restart',async t=>{
-  const root=await fs.mkdtemp(join(tmpdir(),'paios-cold-pressure-')),hot=join(root,'hot'),remote=await webdav(t,root);const storage=new PosixStorage(hot,{cold:remote.config}),payload=Buffer.from('verified original'),key=sha256(payload);
-  t.after(async()=>{await storage.close();await fs.rm(root,{recursive:true,force:true});});await storage.publish('objects',key,payload);
+  const root=await fs.mkdtemp(join(tmpdir(),'paios-cold-pressure-'));scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));const hot=join(root,'hot'),remote=await webdav(t,root);const storage=new PosixStorage(hot,{cold:remote.config}),payload=Buffer.from('verified original'),key=sha256(payload);
+  scope(t).defer(async()=>{await storage.close();});await storage.publish('objects',key,payload);
   const moved=await storage.moveCold([{namespace:'objects',key,bytes:payload}]);await storage.replace('objects',key,payload);
   const bad=Buffer.from('corrupt cold candidate'),badKey=sha256(bad);await storage.publish('objects',badKey,bad);
   const failed=await storage.moveCold([{namespace:'objects',key:badKey,bytes:bad}]);
-  const alerts:unknown[]=[],pressure=new PosixStorage(hot,{cold:remote.config,min_free_bytes:Number.MAX_SAFE_INTEGER,onAlert:e=>alerts.push(e)});t.after(()=>pressure.close());const owner=new RawArchive(pressure,65536,()=>at,budget);owner.setAlert(async reason=>{alerts.push(reason);});
+  const alerts:unknown[]=[],pressure=new PosixStorage(hot,{cold:remote.config,min_free_bytes:Number.MAX_SAFE_INTEGER,onAlert:e=>alerts.push(e)});scope(t).defer(()=>pressure.close());const owner=new RawArchive(pressure,65536,()=>at,budget);owner.setAlert(async reason=>{alerts.push(reason);});
   const packs=pressure.cold!.packs.bind(pressure.cold);pressure.cold!.packs=async mode=>(await packs(mode)).sort((a,b)=>Number(b.key===failed.pack)-Number(a.key===failed.pack));
   await assert.rejects(pressure.publish('objects',sha256('new'),Buffer.from('new')),error=>(error as NodeJS.ErrnoException).code==='ENOSPC');
   await owner.close();assert.ok(alerts.includes('L5_HOT_WINDOW_EMERGENCY'));
   assert.deepEqual(await pressure.read('objects',badKey),bad);assert.deepEqual(await pressure.read('objects',key),payload);
-  await pressure.close();await storage.removeOriginals([{namespace:'objects',key}]);await fs.writeFile(join(remote.directory,`${moved.pack}.l5pack`),'corrupt');const restarted=new PosixStorage(hot,{cold:remote.config});t.after(()=>restarted.close());
+  await pressure.close();await storage.removeOriginals([{namespace:'objects',key}]);await fs.writeFile(join(remote.directory,`${moved.pack}.l5pack`),'corrupt');const restarted=new PosixStorage(hot,{cold:remote.config});scope(t).defer(()=>restarted.close());
   await assert.rejects(restarted.read('objects',key),/COLD_RANGE_TRUNCATED/);
 });
 
 test('owner deletion after tiering is idempotent, revokes replay and preserves shared originals and other cold records',async t=>{
-  const root=await fs.mkdtemp(join(tmpdir(),'paios-cold-delete-')),hot=join(root,'hot'),remote=await webdav(t,root);const storage=new PosixStorage(hot,{cold:remote.config}),archive=new RawArchive(storage,65536,()=>at,budget);
-  t.after(async()=>{await storage.close();await fs.rm(root,{recursive:true,force:true});});const input={...raw(Buffer.from('shared original')),event_id:'photo',media_type:'visual' as const,mime:'image/jpeg',representation:'uploaded_original' as const};
+  const root=await fs.mkdtemp(join(tmpdir(),'paios-cold-delete-'));scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));const hot=join(root,'hot'),remote=await webdav(t,root);const storage=new PosixStorage(hot,{cold:remote.config}),archive=new RawArchive(storage,65536,()=>at,budget);
+  scope(t).defer(async()=>{await storage.close();});const input={...raw(Buffer.from('shared original')),event_id:'photo',media_type:'visual' as const,mime:'image/jpeg',representation:'uploaded_original' as const};
   const first=await archive.archive(input,trusted),shared=await archive.archive(input,{...trusted,principal_id:'other-owner'});
   const retained=await archive.archive({...input,event_id:'different',payload:Buffer.from('other original')},trusted);
   await archive.moveCold(2,Date.now()+5*86400000);await assert.rejects(archive.delete(first.raw_ref,'other-owner'),/RAW_ACCESS_DENIED/);
@@ -204,9 +205,9 @@ test('owner deletion fences quarantine publication, and legacy stream reads hono
 });
 
 test('pressure rechecks cached cold copies and deletion retry cleans zero-location transfer copies',async t=>{
-  const root=await fs.mkdtemp(join(tmpdir(),'paios-cold-orphan-')),hot=join(root,'hot'),remote=await webdav(t,root);
+  const root=await fs.mkdtemp(join(tmpdir(),'paios-cold-orphan-'));scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));const hot=join(root,'hot'),remote=await webdav(t,root);
   const storage=new PosixStorage(hot,{cold:remote.config}),archive=new RawArchive(storage,65536,()=>at,budget),payload=Buffer.from('last hot copy'),key=sha256(payload);
-  t.after(async()=>{await storage.close();await fs.rm(root,{recursive:true,force:true});});
+  scope(t).defer(async()=>{await storage.close();});
   const event=await archive.archive({...raw(payload),event_id:'orphan-photo',media_type:'visual',mime:'image/jpeg'},trusted);
   const moved=await storage.moveCold([{namespace:'objects',key,bytes:payload}]),packPath=join(remote.directory,`${moved.pack}.l5pack`),saved=await fs.readFile(packPath);
   await storage.cold!.read('objects',key);await fs.writeFile(packPath,'corrupt');
@@ -379,7 +380,7 @@ test('recovery skips owner-deleted enumerated ingress without consuming the next
   const queue=new OriginalAdmission(storage,async()=>{calls++;return 'committed';},()=>{},async(record)=>{
     check(!deleted||(record as {raw:{event_id:string}}).raw.event_id==='fresh','RAW_DELETED',410);
   });
-  t.after(async()=>{release();await queue.close();await storage.close();await fs.rm(root,{recursive:true,force:true});});
+  scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{release();await queue.close();await storage.close();});
   for(const event_id of ['removed','tombstoned']){
     const descriptor=ingress(event_id,payload);
     const key=sha256(descriptor);keys.push(key);await storage.publishIngress(key,descriptor,hash,payload);
@@ -433,7 +434,7 @@ test('a targeted publication EIO retains its original while a healthy terminal c
   const queue=new OriginalAdmission(storage,async(record,payload)=>{
     if((record as {trusted:{device_id:string}}).trusted.device_id==='unavailable'&&unavailable){failures++;if(failures===2)twice();throw Object.assign(new Error('terminal-specific EIO'),{code:'EIO'});}
     return sha256(payload);
-  },error=>{notices.push(storage.publishIngressMeta('archive-alerts',sha256(`notice-${notices.length}`),Buffer.from(String(error))));});t.after(()=>queue.close());
+  },error=>{notices.push(storage.publishIngressMeta('archive-alerts',sha256(`notice-${notices.length}`),Buffer.from(String(error))));});scope(t).defer(()=>queue.close());
   const broken=await queue.admit(brokenCapture,Buffer.from('held-original'));
   const healthy=await queue.admit(healthyCapture,Buffer.from('healthy-original'));
   assert.equal(await healthy.commit,sha256('healthy-original'));await retried;await Promise.all(notices);assert.ok(failures>=2);
@@ -446,7 +447,7 @@ test('full admission budget holds already-played reply input without ACK until h
   const storage=new MemoryStorage(),{OriginalAdmission}=await import('../src/original-admission.ts');let entered!:()=>void,release!:()=>void;
   const started=new Promise<void>(resolve=>{entered=resolve;}),gate=new Promise<void>(resolve=>{release=resolve;});
   const queue=new OriginalAdmission(storage,async(record,payload)=>{if((record as {kind:string}).kind==='existing'){entered();await gate;}return sha256(payload);});
-  t.after(()=>release());t.after(()=>queue.close());
+  scope(t).defer(()=>queue.close());scope(t).defer(()=>release());
   const existing=await queue.admit({kind:'existing'},Buffer.alloc(60*1024*1024,0x5b));await started;
   const clock=timeoutClock(t);
   const played=Buffer.alloc(5*1024*1024,0x71),snapshot=Uint8Array.from(played),hash=sha256(snapshot);let acked=false;
@@ -476,9 +477,9 @@ test('actual producer ENOSPC runs verified reserve policy even when byte free-sp
 
 
 test('emergency eviction uses pending write bytes and stops once reserve fits, preserving young copies',async t=>{
-  const root=await fs.mkdtemp(join(tmpdir(),'paios-exact-deficit-')),remote=await webdav(t,root);
+  const root=await fs.mkdtemp(join(tmpdir(),'paios-exact-deficit-'));scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));const remote=await webdav(t,root);
   const storage=new PosixStorage(join(root,'hot'),{cold:remote.config,min_free_bytes:1024}),archive=new RawArchive(storage,65536);
-  t.after(async()=>{await archive.close();await storage.close();await fs.rm(root,{recursive:true,force:true});});
+  scope(t).defer(async()=>{await archive.close();await storage.close();});
   const objects=['young original one with more than thirty-seven bytes','young original two with more than thirty-seven bytes']
     .map(text=>({namespace:'objects',key:sha256(text),bytes:Buffer.from(text)}));
   const manifests=objects.map(r=>{const bytes=Buffer.from(JSON.stringify({schema_version:'paios.archive.v1',
@@ -502,8 +503,8 @@ test('emergency eviction uses pending write bytes and stops once reserve fits, p
 });
 
 test('HTTP cold packing has no unrelated per-record payload reserve',async t=>{
-  const root=await fs.mkdtemp(join(tmpdir(),'paios-pack-reserve-')),remote=await webdav(t,root),storage=new PosixStorage(join(root,'hot'),{cold:remote.config,min_free_bytes:Number.MAX_SAFE_INTEGER});
-  t.after(async()=>{await storage.close();await fs.rm(root,{recursive:true,force:true});});
+  const root=await fs.mkdtemp(join(tmpdir(),'paios-pack-reserve-'));scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));const remote=await webdav(t,root),storage=new PosixStorage(join(root,'hot'),{cold:remote.config,min_free_bytes:Number.MAX_SAFE_INTEGER});
+  scope(t).defer(async()=>{await storage.close();});
   const records=Array.from({length:2048},(_,i)=>({namespace:'proofs',key:sha256(`tiny-${i}`),bytes:Buffer.from('x')}));
   const receipt=await storage.moveCold(records);assert.ok(receipt.bytes>0);assert.equal((await storage.cold!.locations()).length,2048);
 });
@@ -521,9 +522,9 @@ test('the journal cache is bounded in entries, least recently used lanes leave f
 
 
 test('an already-cold object reused by a live session survives normal and emergency hot eviction',async t=>{
-  const root=await fs.mkdtemp(join(tmpdir(),'paios-live-cold-reuse-')),remote=await webdav(t,root);
+  const root=await fs.mkdtemp(join(tmpdir(),'paios-live-cold-reuse-'));scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));const remote=await webdav(t,root);
   const storage=new PosixStorage(join(root,'hot'),{cold:remote.config,min_free_bytes:100,min_free_inodes:10,layout:'files'}),archive=new RawArchive(storage,65536,()=>at,budget);
-  t.after(async()=>{await archive.close();await storage.close();await fs.rm(root,{recursive:true,force:true});});
+  scope(t).defer(async()=>{await archive.close();await storage.close();});
   archive.setAlert(async()=>{});
   const payload=Buffer.alloc(200,1),key=sha256(payload);
   await archive.archive({...raw(payload),event_id:'finite-original',media_type:'file',mime:'application/octet-stream',representation:'uploaded_original'},trusted);

@@ -73,6 +73,62 @@ final class WatchTalkClientTests: XCTestCase {
         XCTAssertFalse(client.state.canRetry)
     }
 
+    func testWristDownKeepsReplyPollingActiveAndBlocksNewUserStart() async throws {
+        let recorder = TalkRecorder()
+        let started = expectation(description: "recording started")
+        recorder.onStart = { started.fulfill() }
+        let pollStarted = expectation(description: "poll started")
+        let releasePoll = AsyncStream<Void>.makeStream()
+        let transport = TalkTransport()
+        let client = WatchTalkClient(credential: { self.credential }, recorder: recorder, transport: { request in
+            if request.httpMethod == "GET" {
+                pollStarted.fulfill()
+                for await _ in releasePoll.stream { break }
+            }
+            return try await transport.data(for: request)
+        })
+        transport.handler = { request in
+            let polling = request.httpMethod == "GET"
+            let turn = polling ? request.url!.lastPathComponent : request.value(forHTTPHeaderField: "X-Watch-Turn-ID")!
+            return (200, ["status": polling ? "replied" : "heard", "turn_id": turn, polling ? "text" : "heard": "放下手腕也能收到"])
+        }
+        let replied = expectation(description: "reply delivered while dimmed")
+        let observation = client.$state.sink { if $0.phase == .reply { replied.fulfill() } }
+        defer { observation.cancel(); client.reset() }
+        client.startByUser()
+        await fulfillment(of: [started], timeout: 2)
+        client.finishByUser()
+        await fulfillment(of: [pollStarted], timeout: 2)
+        // Lowering the wrist sets dimmed=true while foreground remains true: polling must continue.
+        client.setForeground(true, dimmed: true)
+        releasePoll.continuation.yield(()); releasePoll.continuation.finish()
+        await fulfillment(of: [replied], timeout: 2)
+        XCTAssertEqual(client.state.reply, "放下手腕也能收到")
+        // Starting a new recording while dimmed is ignored.
+        client.startByUser()
+        XCTAssertEqual(client.state.phase, .reply)
+    }
+
+    func testEmptyZeroMillisecondRecordingFailsWithoutEnteringUncertainRetryLoop() async throws {
+        let recorder = TalkRecorder()
+        recorder.audioResult = .success((Data(), 0))
+        let started = expectation(description: "recording started")
+        recorder.onStart = { started.fulfill() }
+        let transport = TalkTransport()
+        transport.handler = { _ in XCTFail("Invalid 0ms audio must never hit network"); throw URLError(.cancelled) }
+        let client = WatchTalkClient(credential: { self.credential }, recorder: recorder, transport: { try await transport.data(for: $0) })
+        let failed = expectation(description: "invalid audio failed cleanly")
+        let observation = client.$state.sink { if $0.phase == .failure { failed.fulfill() } }
+        defer { observation.cancel(); client.reset() }
+        client.startByUser()
+        await fulfillment(of: [started], timeout: 2)
+        client.finishByUser()
+        await fulfillment(of: [failed], timeout: 2)
+        XCTAssertEqual(client.state.failureScreen, .microphone)
+        XCTAssertEqual(client.state.failure, WatchTalkFailure.audio_invalid.message)
+        XCTAssertFalse(client.state.canRetry)
+        XCTAssertNil(client.state.utterance)
+    }
 
 }
 
@@ -80,9 +136,10 @@ final class WatchTalkClientTests: XCTestCase {
 private final class TalkRecorder: WatchUtteranceRecording {
     var onFinish: ((Result<(Data, Int), Error>) -> Void)?
     var onStart: (() -> Void)?
+    var audioResult: Result<(Data, Int), Error> = .success((Data([1, 2, 3]), 1000))
     func requestPermission() async -> Bool { true }
     func start() throws { onStart?() }
-    func finish(wristDown: Bool) { onFinish?(.success((Data([1, 2, 3]), 1000))) }
+    func finish(wristDown: Bool) { onFinish?(audioResult) }
     func cancel() {}
 }
 

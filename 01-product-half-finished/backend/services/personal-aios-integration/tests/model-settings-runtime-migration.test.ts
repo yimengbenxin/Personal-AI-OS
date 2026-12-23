@@ -101,7 +101,7 @@ test('real revision-five migration retains N15 runtime roles and installs every 
   const source=authority.readRevision(5);
   const ocrModels=Object.fromEntries(([['det','ch_PP-OCRv4_det_infer.onnx'],['cls','ch_ppocr_mobile_v2.0_cls_infer.onnx'],
     ['rec','ch_PP-OCRv4_rec_infer.onnx']] as const).map(([part,name])=>[part,{model_id:name,path:join(root,'installed-ocr',name),size:4096}]));
-  const running={schema:'paios.running-model-settings.v1',environment_id:authority.environment_id,expected_revision:5,
+  const running={schema:'paios.running-model-settings.v1',consumers:'legacy',environment_id:authority.environment_id,expected_revision:5,
     snapshot:source.snapshot,versions:source.versions,local_states:[],
     projections:{brain:n15Brain,build:n15Build},legacy_projections:{brain:n15Brain,build:n15Build},
     phone:actualPhoneProfiles(root),ocr:{source_file:'/fixture/runtime/payment_guard.py',models:ocrModels},

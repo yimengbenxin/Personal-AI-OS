@@ -15,7 +15,7 @@ from test_workshop_transport import bridge as workshop_tls
 
 ROOT = Path(__file__).parents[2]
 NAMES = ['mijia', 'phone', 'messaging', 'wechat-mac', 'ts-delivery', 'ts-erasure', 'ts-health',
-         'ts-location', 'ts-memory', 'ts-model-settings', 'ts-personal', 'ts-personality', 'ts-schedule', 'desktop', 'owner-mac']
+         'ts-location', 'ts-memory', 'ts-model-settings', 'ts-personal', 'ts-personality', 'ts-schedule', 'ts-sky-harness', 'desktop', 'owner-mac']
 
 
 def test_luckin_registers_the_operation_contract():
@@ -80,15 +80,16 @@ def test_all_families_share_transports_without_rewriting_module_arguments(tmp_pa
         'PAIOS_INTEGRATION_PORT': '19661', 'PAIOS_MODEL_SETTINGS_SERVICE_URL': 'http://127.0.0.1:19661',
         'PAIOS_MODEL_SETTINGS_TOKEN_FILE': str(tmp_path / 'model-settings-service.key')})
     assert set(servers) == {'mijia', 'phone', 'yimi_shared', 'platform_ts', 'desktop', 'owner_mac'}
+    assert servers['yimi_shared']['timeout'] == 60
     assert servers['yimi_shared']['args'] == ['-m', 'capability.hosts.python',
         'messaging=capability.packages.messaging.server.server', 'wechat-mac=capability.packages.wechat-mac.server.server']
-    assert len(skills) == 15
+    assert len(skills) == len(NAMES)
     assert servers['platform_ts']['url'] == 'http://127.0.0.1:19661/internal/capability/mcp'
     assert servers['platform_ts']['headers']['Authorization'] == 'Bearer ${PAIOS_HERMES_INTERNAL_KEY}'
     assert servers['desktop']['url'] == 'http://127.0.0.1:19661/internal/desktop/mcp'
     assert servers['owner_mac']['args'] == [str(ROOT / 'capability/packages/owner-mac/server/main.py')]
     assert {'send_message', 'mcp__messaging__send_message', 'mcp__yimi_shared__messaging__send_message'} <= set(tools)
-    assert 'paios_health_query' in tools
+    assert {'paios_health_query', 'paios_sky_harness'} <= set(tools)
     legacy = {'command': '/provider/python', 'args': ['old.py'], 'env': {
         'PROVIDER': 'same', 'PAIOS_PHONE_PROVIDER': 'mac-android', 'PAIOS_INTEGRATION_PORT': '19661',
         'PAIOS_DEEPSEEK_KEY_FILE': str(tmp_path / 'fast.key'), 'PAIOS_SILICONFLOW_KEY_FILE': str(tmp_path / 'vision.key'),
@@ -229,16 +230,18 @@ def test_dynamic_package_versions_refresh_on_the_same_native_mcp_connection(tmp_
     from tools.registry import registry
     token = set_hermes_home_override(tmp_path)
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
-    builder, _, service, _, _ = workshop_tls
+    builder, _, service, _ = workshop_tls
     builder_env = {'PAIOS_BUILDER_URL': service['builder_url'],
-                   'PAIOS_BUILDER_TOKEN_FILE': service['builder_token_file'],
-                   'PAIOS_BUILDER_CA_FILE': service['builder_ca_file']}
+                   'PAIOS_BUILDER_TOKEN_FILE': service['builder_token_file']}
     for key, value in builder_env.items():
         monkeypatch.setenv(key, value)
-    config = {'plugins': {'enabled': []}, 'skills': {'external_dirs': []}, 'mcp_servers': {'yimi_shared': {
-        'command': sys.executable, 'args': ['-B', '-m', 'capability.hosts.python', 'registry=integrations.hermes.personal_aios.package_host_registry'],
-        'cwd': str(ROOT), 'env': {'HERMES_HOME': str(tmp_path), 'PYTHONPATH': str(ROOT) + ':' + os.environ['PAIOS_NATIVE_SOURCE_TEST_ROOT'], **builder_env},
-        'timeout': 15}}, 'personal_aios': {'capability_tools': []}}
+    servers, _, _ = load_packages(ROOT, {'capability_packages': {'enabled': ['yimi'], 'gateway': ['yimi']}},
+                                  tmp_path, secrets_dir=tmp_path, environ=builder_env)
+    shared = {**servers['yimi_shared'], 'command': sys.executable, 'args': ['-B', *servers['yimi_shared']['args']],
+              'env': {**servers['yimi_shared']['env'], 'PYTHONPATH': str(ROOT) + ':' + os.environ['PAIOS_NATIVE_SOURCE_TEST_ROOT']},
+              'lazy': False, 'timeout': 15}
+    config = {'plugins': {'enabled': []}, 'skills': {'external_dirs': []}, 'mcp_servers': {'yimi_shared': shared},
+              'personal_aios': {'capability_tools': []}}
     (tmp_path / 'config.yaml').write_text(yaml.safe_dump(config))
     template = ROOT / 'capability/templates/yimi-capability-template'
     files = {str(path.relative_to(template)): path.read_text() for path in template.rglob('*') if path.is_file()}
@@ -289,4 +292,77 @@ def test_dynamic_package_versions_refresh_on_the_same_native_mcp_connection(tmp_
         assert _get_connected_server_for_call('yimi_shared') is host
     finally:
         shutdown_mcp_servers()
+        reset_hermes_home_override(token)
+
+
+@pytest.mark.asyncio
+async def test_capability_host_watch_survives_transient_error_and_activate_rolls_back_on_timeout(tmp_path, monkeypatch):
+    import asyncio
+    import yaml
+    from types import SimpleNamespace
+    from capability.hosts.python import Host
+    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+    from integrations.hermes.personal_aios import capability_packages as live
+    from tools import mcp_tool_discovery
+
+    host = Host()
+    notifications = []
+    calls = 0
+
+    def flaky_refresh():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError('transient manifest read error')
+        return calls == 2
+
+    async def notify():
+        notifications.append(calls)
+
+    host.refresh = flaky_refresh
+    host.session = SimpleNamespace(send_tool_list_changed=notify)
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr('capability.hosts.python.asyncio.sleep', lambda _: real_sleep(0.005))
+    watcher = asyncio.create_task(host.watch())
+    try:
+        for _ in range(50):
+            if notifications:
+                break
+            await real_sleep(0.01)
+        assert notifications == [2] and not watcher.done()
+    finally:
+        watcher.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await watcher
+
+    # Refresh timeout rolls back both installed.json and config.yaml while preserving 0o600.
+    token = set_hermes_home_override(tmp_path)
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    try:
+        cfg_path = tmp_path / 'config.yaml'
+        cfg_path.write_text(yaml.safe_dump({'skills': {'external_dirs': ['/keep/static']}}))
+        cfg_path.chmod(0o600)
+        root, installed_path = live.paths()
+        ns = live.namespace('owner', 'demo')
+        digest = 'a' * 64
+        pkg_dir = root / 'versions' / ns / digest
+        (pkg_dir / 'skills').mkdir(parents=True)
+        (pkg_dir / 'host.json').write_text(json.dumps({
+            'name': 'demo', 'version': '0.1.0', 'digest': digest, 'root': str(pkg_dir),
+            'files': [], 'tools': [{'name': 'ping'}], 'namespace': ns, 'principal_id': 'owner',
+            'manifest': {'extensions': {'ai.yimi.capability': {'tools': {'ping': {'effect': 'observe'}}}}},
+        }))
+        monkeypatch.setattr(mcp_tool_discovery, '_get_connected_server_for_call', lambda name: None)
+        now = [100.0]
+        def advance():
+            now[0] += 6.0
+            return now[0]
+        monkeypatch.setattr(live, 'time', SimpleNamespace(monotonic=advance, sleep=lambda _: None))
+        with pytest.raises(ValueError, match='CAPABILITY_HOST_REFRESH_PENDING'):
+            live.activate({'principal_id': 'owner', 'name': 'demo', 'expected': None,
+                           'next': {'name': 'demo', 'digest': digest}})
+        assert live.read_installed() == {}
+        assert cfg_path.stat().st_mode & 0o777 == 0o600
+        assert yaml.safe_load(cfg_path.read_text())['skills']['external_dirs'] == ['/keep/static']
+    finally:
         reset_hermes_home_override(token)

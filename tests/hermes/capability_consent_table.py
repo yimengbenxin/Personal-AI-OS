@@ -1,4 +1,4 @@
-"""Independent legacy Python dispatch oracle, with TS effectConsent's real responses as input."""
+"""Independent dispatch oracle, with gateway send-consents-v1 decisions as input."""
 import importlib.util
 import json
 import sys
@@ -42,12 +42,16 @@ else:
         if not case['scope_allowed'] or case.get('error'):
             result.append('block')
             continue
+        if case['effect']['kind'] != 'send':
+            result.append('allow')
+            continue
+        decision = case.get('send_decision') or case.get('legacy')
         waited = []
         with patch('gateway.session_context.get_api_run_id', return_value=case['context']['run_id']), \
              patch('tools.approval_context.get_current_session_key', return_value='session'), \
              patch('tools.approval._gateway_notify_cb', return_value=None if case['scope'] == 'cron' else lambda value: None), \
              patch('tools.approval_gateway_wait._await_gateway_decision', side_effect=lambda *args: waited.append(True) or {'resolved': False}):
-            gate = effects.check_effect(SimpleNamespace(_request=lambda *args: case['legacy']), case['tool'],
+            gate = effects.check_effect(SimpleNamespace(_request=lambda *args: decision), case['tool'],
                 {'effect': case['effect']}, case['context']['session_id'], case['context']['tool_call_id'])
         result.append('approve' if waited else 'block' if effects.blocked(gate) else 'allow')
     print(json.dumps(result))

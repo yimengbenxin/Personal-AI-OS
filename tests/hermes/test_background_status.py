@@ -17,7 +17,7 @@ IDS = {'session_id': 'new-continuity', 'task_id': 'native-task', 'turn_id': 'nat
 
 @pytest.fixture
 def harness(monkeypatch):
-    state = SimpleNamespace(allowed=True, calls=[], tools={}, jobs=[], ids=dict(IDS))
+    state = SimpleNamespace(allowed=True, platform=False, calls=[], tools={}, jobs=[], ids=dict(IDS))
     def module(name, **values):
         value = ModuleType(name)
         value.__dict__.update(values)
@@ -44,7 +44,12 @@ def harness(monkeypatch):
     def request(path, body):
         state.calls.append((path, body))
         if path.endswith('schedule-context'):
-            return {'principal_id': 'owner', 'allow_owner_mutation': state.allowed}
+            return {'principal_id': 'owner', 'allow_owner_mutation': state.allowed,
+                    'platform_scheduled_tasks': state.platform}
+        if path.endswith('paios_scheduled_task'):
+            if isinstance(state.schedule, Exception):
+                raise state.schedule
+            return state.schedule
         if state.failure:
             raise RuntimeError('admission unavailable')
         return {'tasks': [{'run_id': 'original-run', 'session_id': 'other-continuity', 'state': 'running', 'request': {'text': 'still working'}}], 'pending_amendments': []}
@@ -105,3 +110,31 @@ def test_cron_failure_does_not_turn_running_work_into_success_zero(harness, monk
     monkeypatch.setattr(sys.modules['cron.jobs'], 'list_jobs', unavailable)
     with pytest.raises(RuntimeError, match='cron unavailable'):
         harness.tools['paios_background_status']({}, session_id='new-continuity')
+
+
+def test_platform_and_native_jobs_share_status_but_not_call_identity(harness):
+    harness.platform = True
+    harness.jobs = [{'id': 'watch', 'deliver': harness.target({'principal_id': 'owner'})}]
+    harness.schedule = {'tasks': [{'id': 'review', 'title': None, 'prompt': 'a' * 50,
+                                   'state': 'completed', 'enabled': False, 'next_fire_at': None}]}
+    result = json.loads(harness.tools['paios_background_status']({}))
+    native, platform = result['scheduled_jobs']
+    assert native['id'] == 'watch' and result['active_runs'][0]['run_id'] == 'original-run'
+    assert platform == {'source': 'platform', 'id': 'review', 'name': 'a' * 40,
+                        'state': 'completed', 'enabled': False, 'next_run_at': None}
+    path, body = harness.calls[-1]
+    assert path == '/internal/hermes/tools/paios_scheduled_task'
+    assert body['args'] == {'action': 'list', 'include_completed': True}
+    calls = [request['tool_call_id'] for op, request in harness.calls if op == 'tool-context']
+    assert len({IDS['tool_call_id'], *calls}) == 3 and body['context']['tool_call_id'] == calls[-1]
+
+
+@pytest.mark.parametrize('response,error,message', [
+    ({}, ValueError, 'SCHEDULE_STATUS_UNAVAILABLE'),
+    ({'tasks': 'unknown'}, ValueError, 'SCHEDULE_STATUS_UNAVAILABLE'),
+    (RuntimeError('scheduler unavailable'), RuntimeError, 'scheduler unavailable'),
+])
+def test_platform_status_failure_cannot_report_complete(harness, response, error, message):
+    harness.platform, harness.schedule = True, response
+    with pytest.raises(error, match=message):
+        harness.tools['paios_background_status']({})

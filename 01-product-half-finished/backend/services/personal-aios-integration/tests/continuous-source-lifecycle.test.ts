@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import {waitForCondition as until} from './native-run-stream-fixture.ts';
 // Continuous source handle / detector lifecycle through the real Runtime -> MEDIA -> continuous C -> D -> Admission path.
 import assert from 'node:assert/strict';
@@ -72,7 +73,7 @@ async function fixture(t:test.TestContext,options:{budget?:Partial<ContinuousBud
     skill:'controlled',max_read_bytes:100000,audio_route:async(_source,event)=>({...route,capture_span:event.raw_ref,...(options.capturePurpose?{source_scope:event.device_id,purpose_evidence_ref:event.consent_ref}:{})}),
     continuous_context:async(_source,_event,chunk)=>{const fault=options.contextFault?.();if(fault)throw fault instanceof Error?fault:new Error('CONTROLLED_CONTEXT_UNAVAILABLE');
       return {session:'session',clock_maps:[map(chunk.stream_epoch)]};}});
-  t.after(async()=>{await runtime.close();await processor.close();await rm(directory,{recursive:true,force:true});});
+  scope(t).defer(()=>rm(directory,{recursive:true,force:true}));scope(t).defer(async()=>{await runtime.close();await processor.close();});
   const device=await runtime.authenticate('token');captureSource={...device,submission:'observation'};
   const handles=()=>(runtime as unknown as {mediaSources:Map<string,unknown>}).mediaSources.size;
   const append=(span:string)=>runtime.appendMedia(raw(span),device,chunk(span));
@@ -115,7 +116,7 @@ test('unfinished spans keep their handles; the 16-handle budget bounds concurren
 test('a finished span whose pinned C is still processing keeps its handle until admission joins',async t=>{
   const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
   const f=await fixture(t,{worker:async(request,signal)=>{entered.resolve();await release.promise;return analysis(request,signal);}});
-  t.after(()=>release.resolve());
+  scope(t).defer(()=>release.resolve());
   const a=await f.append('busy');await entered.promise;
   assert.deepEqual(await f.runtime.finishContinuousMedia(a.event,chunk('busy')),{status:'input_exhausted'});
   assert.equal(f.runtime.continuousMedia().snapshot().streams,0);assert.equal(f.handles(),1); // held by the pending C job, not evicted
@@ -127,7 +128,7 @@ test('a finished span whose pinned C is still processing keeps its handle until 
 test('retry of a pinned C after its span finished: bare retry cannot use a released handle; the source re-presents it',async t=>{
   const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();let fault=false;
   const f=await fixture(t,{contextFault:()=>fault,worker:async(request,signal)=>{entered.resolve();await release.promise;return analysis(request,signal);}});
-  t.after(()=>release.resolve());
+  scope(t).defer(()=>release.resolve());
   const a=await f.append('retry');await entered.promise;fault=true;
   await f.runtime.finishContinuousMedia(a.event,chunk('retry'));release.resolve();await f.runtime.continuousMedia().drain();
   assert.match(String(f.errors.at(-1)),/CONTROLLED_CONTEXT_UNAVAILABLE/);assert.equal(f.creates(),0);assert.equal(f.handles(),0);fault=false;
@@ -243,7 +244,7 @@ test('delayed older admission reports cannot recover or regress a newer lane rep
     if(chunk.seq===0){older=()=>report(event,chunk,error);return;}
     report(event,chunk,error);
   };
-  t.after(()=>{f.service.reportContinuousAdmission=report;});
+  scope(t).defer(()=>{f.service.reportContinuousAdmission=report;});
   const prior=await f.append('ordered');
   assert.equal(prior.processing_admission?.status,'queued');assert.ok(older);
   const frame=(seq:number):TrackChunk=>({...chunk('ordered'),seq,source_range:{kind:'interval',timebase_id:'capture',stream_epoch:'ordered',start_ms:seq*100,end_ms:(seq+1)*100}});
@@ -292,7 +293,7 @@ test(`durable ${purpose} capture recovers after interruption before ${cut} (${ba
   await assert.rejects(f.gate.withAppendAdmission!(raw(span),{...f.device,submission:'observation',principal_id:'forged'},chunk(span),async()=>assert.fail('wrong identity must not archive')),/MEDIA_CAPTURE_CONTEXT_MISMATCH/);
   await f.runtime.close();
   const storage=new PosixStorage(f.directory),recoveredArchive=new RawArchive(storage,10000),owner=new AudioConsumption(storage,100000);
-  t.after(()=>recoveredArchive.close());await recoveredArchive.recover();
+  scope(t).defer(()=>recoveredArchive.close());await recoveredArchive.recover();
   const recovered=await recoveredArchive.locate(ref,'owner');
   const lane=purpose==='request'?'finite':'continuous';
   assert.deepEqual(recovered.audio_capture,{purpose,lane});

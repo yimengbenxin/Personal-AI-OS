@@ -1,3 +1,9 @@
+# AI_NATIVE_SPEC
+# role: core
+# responsibility: Run host-side release gates on a running stack: live-call drain, native readiness, health, capability wiring, and structural post-checks.
+# invariants: Executes all probes via the caller-supplied Compose runner with stage service suffixes and never prints credentials or raw log bodies.
+# forbidden: Do not bypass live-call idle checks, leak secrets in probe output, or mutate release pointers from gate checks.
+# entry_usage: Imported by release.py and staging_snapshot_restore.py to gate switches and staging acceptance.
 """Host-side release gates on a running stack: drain, native readiness, health and structural post-check.
 
 Every function receives `run(args, **options)`, which executes `docker compose <release inputs> args`, and the
@@ -8,6 +14,7 @@ import re
 import subprocess
 import time
 
+import release_migrations
 from staging_snapshot_stack import call_idle
 
 HERMES_PYTHON = '/opt/hermes/.venv/bin/python'
@@ -33,7 +40,9 @@ for profile, path in (('default',home),('yimi-build',home/'profiles/yimi-build')
  catalog=set(Gateway(settings).rpc('catalog')['tools']); available=selected & catalog
  servers=config['mcp_servers']; toolsets=config['platform_toolsets']['api_server']
  required=packages if profile=='default' else {'ts-delivery':packages['ts-delivery']}
- profiles[profile]={'plugin':{'personal_aios','yimi-gateway'} <= set(plugin['enabled']),
+ search=config.get('tools',{}).get('tool_search',{})
+ profiles[profile]={'search':search.get('enabled')=='on' and search.get('listing')=='off',
+  'plugin':{'personal_aios','yimi-gateway'} <= set(plugin['enabled']),
   'memory':config['memory']['provider']==provider, 'identity':settings['profile']==profile,
   'registry':config['personal_aios']['capability_registry'] is True and 'platform_ts' in servers and 'platform_ts' in toolsets
    and 'mcp__platform_ts__paios_capability_registry' in available,
@@ -45,16 +54,22 @@ children={}
 for profile in scoped:
  if profile=='yimi-build': continue
  config=yaml.safe_load((home/'profiles'/profile/'config.yaml').read_text()); plugin=config['plugins']
- children[profile]={'plugin':{'personal_aios','yimi-gateway'} <= set(plugin['enabled']),
+ children[profile]={'search':config.get('tools',{}).get('tool_search',{}).get('enabled')=='off',
+  'plugin':{'personal_aios','yimi-gateway'} <= set(plugin['enabled']),
   'memory':config['memory']['provider']==provider, 'identity':plugin['entries']['yimi-gateway']['settings']['profile']==profile}
 passed=os.environ['HERMES_DASHBOARD']=='0' and all(
- row['plugin'] and row['memory'] and row['identity'] and row['registry'] and all(row['packages'].values())
+ row['search'] and row['plugin'] and row['memory'] and row['identity'] and row['registry'] and all(row['packages'].values())
  for row in profiles.values()) and all(all(row.values()) for row in children.values())
 print(json.dumps({'passed':passed,'dashboard_disabled':os.environ['HERMES_DASHBOARD']=='0','profiles':profiles,'children':children}))
 '''
 
 
-def capabilities(run, required, suffix=''):
+def capabilities(run, contract, suffix='', env=None):
+    if isinstance(contract, dict):
+        off = release_migrations.conditional_off(contract, env or {})
+        required = [name for name in contract.get('required_capability_packages', []) if name not in off]
+    else:
+        required = list(contract)
     out = run(['exec', '-T', '--user', '10000', '--workdir', '/tmp',
                'hermes' + suffix, HERMES_PYTHON, '-c', CAPABILITIES, json.dumps(required)],
               capture_output=True, text=True)
@@ -152,8 +167,9 @@ def native_ready(run, suffix=''):
 
 
 def wait_health(run, suffix='', attempts=60, interval=5):
-    code = ("import os,urllib.request; r=urllib.request.urlopen('http://127.0.0.1:'+os.environ['PAIOS_INTEGRATION_PORT']+'/health',timeout=5); "
-            "assert r.status==200")
+    code = ("import os,urllib.request\n"
+            "for p,path in (('PAIOS_INTEGRATION_PORT','/health'),('PAIOS_GATEWAY_PORT','/healthz')):\n"
+            " assert urllib.request.urlopen('http://127.0.0.1:'+os.environ[p]+path,timeout=5).status==200")
     for attempt in range(1, attempts + 1):
         try:
             run(['exec', '-T', 'gateway' + suffix, 'python3', '-c', code], capture_output=True)
@@ -163,12 +179,12 @@ def wait_health(run, suffix='', attempts=60, interval=5):
     raise RuntimeError('GATEWAY_HEALTH_TIMEOUT')
 
 
-def postcheck(run, suffix='', expected=None, core_only=False, edge_forward=False):
+def postcheck(run, suffix='', expected=None, core_only=False, edge_forward=False, release=None, services=None):
     """Structural smoke: required services running, healthy and on the accepted immutable images."""
     expected = expected or {}
     required = {s + suffix for s in ('gateway', 'hermes', 'postgres', 'livekit', 'front')}
     if not core_only:
-        required |= {s + suffix for s in ('workshop', 'workshop-link')} | ({'frpc'} if edge_forward else set())
+        required |= set(release_migrations.unit_roles(release, services, suffix=suffix)) | ({'frpc'} if edge_forward else set())
     rows, seen, services = containers(run), set(), []
     for r in rows:
         name = r['Config']['Labels']['com.docker.compose.service']
@@ -180,8 +196,11 @@ def postcheck(run, suffix='', expected=None, core_only=False, edge_forward=False
         ok = (state['Running'] and not state['OOMKilled'] and health in ('healthy', 'none')
               and (name not in expected or expected[name] == r['Image']))
         services.append({'service': name, 'image': r['Image'], 'ok': ok, 'health': health, 'restarts': r['RestartCount']})
-    for service, interpreter, port in [('gateway', 'python3', 'PAIOS_INTEGRATION_PORT'), ('hermes', HERMES_PYTHON, 'PAIOS_HERMES_PORT')]:
-        code = "import os,urllib.request; r=urllib.request.urlopen('http://127.0.0.1:'+os.environ['" + port + "']+'/health',timeout=10); assert r.status==200"
+    for service, interpreter, checks in [
+            ('gateway', 'python3', "(('PAIOS_INTEGRATION_PORT','/health'),('PAIOS_GATEWAY_PORT','/healthz'))"),
+            ('hermes', HERMES_PYTHON, "(('PAIOS_HERMES_PORT','/health'),)")]:
+        code = ("import os,urllib.request\nfor p,path in " + checks + ":\n"
+                " assert urllib.request.urlopen('http://127.0.0.1:'+os.environ[p]+path,timeout=10).status==200")
         run(['exec', '-T', service + suffix, interpreter, '-c', code], capture_output=True)
     run(['exec', '-T', 'front' + suffix, 'nginx', '-t', '-q'], capture_output=True)
     missing = sorted((required | {name for name in expected if not core_only}) - seen)

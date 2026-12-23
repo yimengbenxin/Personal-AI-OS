@@ -126,15 +126,12 @@ def admitted_task(job):
 def product_guidance(job):
     from tools.cronjob_job_args import _mode_guidance_notes
 
-    # Keep native monitor/raw-script notes; this transport has no thread/topic hint.
     admitted = admitted_task(job)
     notes = _mode_guidance_notes({**job, "no_agent": False} if admitted else job, None)
     if admitted:
-        notes.append(
-            "Personal-AIOS admitted task: the script emits an internal marker. "
-            "The delivery adapter submits the saved prompt and skills to the "
-            "Gateway admission path for reasoning. no_agent skips only the "
-            "native scheduler agent.")
+        notes.append("Personal-AIOS admitted task: the script emits an internal marker. "
+                     "The delivery adapter submits the saved prompt and skills to the Gateway admission path for reasoning. "
+                     "no_agent skips only the native scheduler agent.")
     return notes
 
 
@@ -211,8 +208,11 @@ def register(ctx, provider):
     def handle(args, **kwargs):
         context = tool_context(provider)["context"]
         owner = provider._request("/internal/hermes/schedule-context", {"context": context})
-        action = args.get("action")
-        watch = args.get("standing_watch")
+        if owner.get("platform_reminders") and args.get("reminder_text") is not None:
+            return json.dumps({"success": False, "error": "Reminders are owned by the platform scheduler; use paios_reminder instead of cronjob_manage(reminder_text=...)."})
+        action, watch = args.get("action"), args.get("standing_watch")
+        if owner.get("platform_scheduled_tasks") and action == "create" and watch is None and args.get("reminder_text") is None:
+            return json.dumps({"success": False, "error": "Scheduled reasoning and build tasks are owned by the platform scheduler; use paios_scheduled_task instead of cronjob_manage/paios_schedule."})
         if watch is not None:
             try:
                 watch = definition(watch)
@@ -234,15 +234,12 @@ def register(ctx, provider):
         owned = [job for job in list_jobs(include_disabled=True)
                  if job.get("deliver", "").startswith("personal_aios:")
                  and job_owner(job)["principal_id"] == owner["principal_id"]]
-        if action != "create" and action != "list":
-            if args.get("job_id") not in {job["id"] for job in owned}:
-                return json.dumps({"success": False, "error": "Job is not owned by this creator."})
-        if (action == "resume" and get_job(args["job_id"]).get("no_agent")
-                and get_job(args["job_id"]).get("script") == "personal-aios-reminder.py"
-                and get_job(args["job_id"])["schedule"]["kind"] == "once"
-                and len(reminders(owner["principal_id"])) >= 64):
-            return json.dumps({"success": False, "error": "The phone supports 64 active reminders. Remove one first."})
+        if action not in {"create", "list"} and args.get("job_id") not in {job["id"] for job in owned}:
+            return json.dumps({"success": False, "error": "Job is not owned by this creator."})
         existing = get_job(args["job_id"]) if action in {"update", "resume", "run"} else None
+        if (action == "resume" and existing.get("no_agent") and existing.get("script") == "personal-aios-reminder.py"
+                and existing["schedule"]["kind"] == "once" and len(reminders(owner["principal_id"])) >= 64):
+            return json.dumps({"success": False, "error": "The phone supports 64 active reminders. Remove one first."})
         try:
             values = staging_job_values({key: value for key, value in args.items() if key not in {"build", "standing_watch", "build_origin", "self_check"}}, existing)
         except ValueError as error:
@@ -266,13 +263,11 @@ def register(ctx, provider):
         if action in {"create", "update"}:
             if existing and job_owner(existing).get("build_input_ref"):
                 destination = existing["deliver"]
-            values["deliver"] = destination
-            values["failure_deliver"] = destination
+            values["deliver"] = values["failure_deliver"] = destination
             if "reminder_text" in values:
                 text = values.pop("reminder_text")
                 if not isinstance(text, str) or not text.strip() or len(text) > 2000:
                     return json.dumps({"success": False, "error": "Reminder text must contain 1–2000 characters."})
-                existing = get_job(args["job_id"]) if action == "update" else None
                 schedule = parse_schedule(values["schedule"]) if values.get("schedule") else existing["schedule"]
                 pending = reminders(owner["principal_id"])
                 if (schedule["kind"] == "once" and (existing is None or existing.get("enabled", True))
@@ -358,10 +353,7 @@ def register(ctx, provider):
             result["jobs"] = [job for job in result["jobs"] if job["job_id"] in ids]
             result["count"] = len(result["jobs"])
         if result.get("success"):
-            rows = result.get("jobs", [])
-            if "job" in result:
-                rows = [result["job"]]
-            for row in rows:
+            for row in [result["job"]] if "job" in result else result.get("jobs", []):
                 if admitted_task(row):
                     row["execution_mode"] = "gateway_admitted"
             if action in {"create", "update"} and "job" in result:
@@ -451,13 +443,12 @@ def register(ctx, provider):
                               " Reasoning run-now queues the native ticker. For a different per-fire context, create a one-shot job; prompt on run is unsupported.")
     schema["parameters"]["properties"]["standing_watch"] = WATCH_SCHEMA
     schema["parameters"]["properties"]["build"] = {
-        "type": "boolean", "description": "Create a one-shot isolated workshop job from this owner request. Its input is the original request, not the prompt argument. Use for building, testing or reusing tools."}
+        "type": "boolean", "description": "In production use paios_scheduled_task(action=\"create\", build=true) with fire_at for a one-shot workshop build from the original owner request."}
     schema["parameters"]["properties"]["reminder_text"] = {
-        "type": "string", "description": "Exact notification text for a fixed reminder. Use for reminders; omit for tasks that need reasoning at fire time."}
+        "type": "string", "description": "Legacy fixed notification text. In production use paios_reminder for fixed reminders. Omit for reasoning tasks."}
     if ctx.register_tool("cronjob_manage", "cronjob", schema, handle, override=True) is None:
         raise RuntimeError("Personal-AIOS cron tool override was not registered")
-    schedule_schema = {**schema, "name": "paios_schedule"}
-    if ctx.register_tool("paios_schedule", "paios_schedule", schedule_schema, handle) is None:
+    if ctx.register_tool("paios_schedule", "paios_schedule", {**schema, "name": "paios_schedule"}, handle) is None:
         raise RuntimeError("Personal-AIOS schedule tool was not registered")
     register_watch(ctx, provider)
     ctx.register_platform("personal_aios", "Personal-AIOS", Delivery, lambda: True,

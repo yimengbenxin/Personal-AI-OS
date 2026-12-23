@@ -43,8 +43,8 @@ def test_single_host_import_publishes_both_profiles_and_never_reimports(tmp_path
         monkeypatch.setenv(prefix + '_VOICE', 'fixture-' + role + '-voice')
     cloud = tmp_path / 'deploy/cloud'
     cloud.mkdir(parents=True)
-    for name in ('prepare-build.py', 'staging_config.py', 'single_host_models.py', 'cloud.json',
-                 'model-settings-import.example.json', 'front.conf.in', 'paios-staging-snapshot.timer',
+    for name in ('prepare-build.py', 'release_migrations.py', 'staging_config.py', 'single_host_models.py', 'cloud.json',
+                 'release-contract.json', 'model-settings-import.example.json', 'front.conf.in', 'paios-staging-snapshot.timer',
                  'paios_roaming_guard.js.in'):
         shutil.copyfile(ROOT / 'deploy/cloud' / name, cloud / name)
     subprocess.run([sys.executable, str(cloud / 'prepare-build.py'), '--config-only'],

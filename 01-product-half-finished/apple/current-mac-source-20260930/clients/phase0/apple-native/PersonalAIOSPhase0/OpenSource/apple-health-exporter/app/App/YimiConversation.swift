@@ -251,9 +251,15 @@ final class YimiConversation: ObservableObject {
     private func reply(_ presentation: CentralTextPresentation, identity: String?) {
         let key = ((try? presentation.packet.fields.value("processed_event_id", as: String.self)) ?? nil)
             ?? "text-" + String(presentation.text.prefix(24))
-        let text = QwenHandoff.split(presentation.text).display
-        guard !text.isEmpty else { return }
         let id = "her-" + key
+        let text = QwenHandoff.split(presentation.text).display
+        guard !text.isEmpty else {
+            if presentation.isFinal {
+                renderedACKs.enqueue(presentation, id: id)
+                Task { await acknowledgeShown() }
+            }
+            return
+        }
         let before = timeline.revision
         if var item = timeline.item(id: id) {
             item.followLiveReply(text: text, privacy: presentation.privacy)

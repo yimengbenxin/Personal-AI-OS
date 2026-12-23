@@ -3,6 +3,8 @@ package com.personalaios.glasses
 import android.app.Application
 import android.content.Context
 import android.graphics.ImageFormat
+import android.hardware.Sensor
+import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.hardware.camera2.*
 import android.hardware.camera2.params.StreamConfigurationMap
@@ -45,6 +47,8 @@ class CallCameraHandoffTest {
         val main = shadowOf(Looper.getMainLooper())
         val context = mock(Context::class.java)
         val cameras = mock(CameraManager::class.java)
+        val sensors = mock(SensorManager::class.java)
+        val gyro = mock(Sensor::class.java)
         val traits = mock(CameraCharacteristics::class.java)
         val participant = mock(LocalParticipant::class.java)
         val track = mock(LocalVideoTrack::class.java)
@@ -60,7 +64,8 @@ class CallCameraHandoffTest {
         val calls: CallLifecycle
         init {
             `when`(context.getSystemService(CameraManager::class.java)).thenReturn(cameras)
-            `when`(context.getSystemService(SensorManager::class.java)).thenReturn(mock(SensorManager::class.java))
+            `when`(context.getSystemService(SensorManager::class.java)).thenReturn(sensors)
+            `when`(sensors.getDefaultSensor(Sensor.TYPE_GYROSCOPE)).thenReturn(gyro)
             `when`(cameras.cameraIdList).thenReturn(arrayOf("back"))
             `when`(cameras.getCameraCharacteristics("back")).thenReturn(traits)
             `when`(traits.get(CameraCharacteristics.LENS_FACING)).thenReturn(CameraCharacteristics.LENS_FACING_BACK)
@@ -190,6 +195,41 @@ class CallCameraHandoffTest {
         f.main.idleFor(Duration.ofMillis(1))
         f.await { f.frames.size == 1 }
         assertNull(f.capture.state.value.error)
+    }
+
+    @Test fun gyroscopeRegistersOnlyWhenAmbientMemoryNeedsMotionAndCaptureEvidenceTracksStops() = fixture { f ->
+        val policyWithMotion = CapturePolicy(JSONObject("""{"enabled":true,"private_paused":false,"interval_ms":1000,"triggers":["interval","head_dwell"]}"""))
+        val intervalOnly = CapturePolicy(JSONObject("""{"enabled":true,"private_paused":false,"interval_ms":1000,"triggers":["interval"]}"""))
+        assertFalse(shouldListenGyro(true, false, policyWithMotion))
+        assertFalse(shouldListenGyro(false, true, policyWithMotion))
+        assertFalse(shouldListenGyro(true, true, intervalOnly))
+        assertTrue(shouldListenGyro(true, true, policyWithMotion))
+
+        // Fixture starts with interval-only policy: gyro must remain unregistered even while worn and ambient ON.
+        verify(f.sensors, never()).registerListener(any(SensorEventListener::class.java), any(Sensor::class.java), anyInt(), any(Handler::class.java))
+        f.capture.applyPolicy(JSONObject("""{"enabled":true,"private_paused":false,"interval_ms":1000,"triggers":["interval","head_dwell"]}"""))
+        verify(f.sensors, times(1)).registerListener(eq(f.capture), eq(f.gyro), eq(SensorManager.SENSOR_DELAY_GAME), any(Handler::class.java))
+
+        // Advance past the 1000 ms interval so one JPEG frame captures and camera evidence grows.
+        f.main.idleFor(Duration.ofMillis(1000))
+        f.await { f.frames.size == 1 && !f.capture.state.value.closing }
+        val onEvidence = f.capture.captureEvidence()
+        assertTrue(onEvidence.getLong("camera_exposures") >= 1L)
+        assertTrue(onEvidence.getLong("camera_sequence") >= 1L)
+        assertTrue(onEvidence.getBoolean("camera_ambient"))
+        assertTrue(onEvidence.getBoolean("camera_interval_enabled"))
+
+        // Turning ambient OFF unregisters gyro and advances camera_stop_generation.
+        f.capture.setAmbient(false)
+        f.await { f.capture.state.value.paused && !f.capture.state.value.closing }
+        verify(f.sensors, atLeastOnce()).unregisterListener(f.capture)
+        val offEvidence = f.capture.captureEvidence()
+        assertFalse(offEvidence.getBoolean("camera_ambient"))
+        assertTrue(offEvidence.getBoolean("camera_paused"))
+        assertTrue(offEvidence.getBoolean("camera_released"))
+        assertTrue(offEvidence.getLong("camera_stop_generation") > onEvidence.getLong("camera_stop_generation"))
+        assertEquals(offEvidence.getLong("camera_sequence"), offEvidence.getLong("camera_stop_sequence"))
+        assertEquals(offEvidence.getLong("camera_exposures"), offEvidence.getLong("camera_stop_exposures"))
     }
 
     companion object {

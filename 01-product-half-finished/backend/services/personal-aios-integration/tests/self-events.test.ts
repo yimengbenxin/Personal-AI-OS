@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import test from 'node:test';
 import {channel} from 'node:diagnostics_channel';
 import assert from 'node:assert/strict';
@@ -6,8 +7,8 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {RuntimeEventStore,emitRuntimeEvent,installRuntimeEventStore} from '../src/self-events.ts';
 
-async function directory(t:{after:(fn:()=>Promise<void>)=>void}){
-  const path=await mkdtemp(join(tmpdir(),'self-events-'));t.after(()=>rm(path,{recursive:true,force:true}));return path;
+async function directory(t:test.TestContext){
+  const path=await mkdtemp(join(tmpdir(),'self-events-'));scope(t).defer(()=>rm(path,{recursive:true,force:true}));return path;
 }
 test('rotation and restart retain bounded sanitized events and explicit unknown channels',async t=>{
   const path=await directory(t),options={directory:path,max_file_bytes:220,files:2,now:()=>1000};
@@ -50,14 +51,14 @@ test('bounded queue drops promptly; unsupported, text, nonfinite metrics never p
 test('emitter preserves original stderr line and one installed process sink',async t=>{
   const path=await directory(t),store=new RuntimeEventStore({directory:path,now:()=>1000});
   const lines:string[]=[];t.mock.method(process.stderr,'write',((chunk:unknown)=>{lines.push(String(chunk));return true;}) as never);
-  const detach=installRuntimeEventStore(store);t.after(detach);
+  const detach=installRuntimeEventStore(store);scope(t).defer(detach);
   assert.throws(()=>installRuntimeEventStore(store),/already installed/);
   const event={voice_call_stage:'turn_speaker',at:1000,channel:'phone',verdict:'owner',score:.9,message:'stderr unchanged'};
   emitRuntimeEvent(event);assert.equal(lines[0],JSON.stringify(event)+'\n');
   assert.equal((await store.read()).length,1);detach();emitRuntimeEvent(event);
   assert.equal((await store.read()).length,1);
   const replacement=new RuntimeEventStore({directory:join(path,'replacement'),now:()=>1000});
-  const detachReplacement=installRuntimeEventStore(replacement);t.after(detachReplacement);
+  const detachReplacement=installRuntimeEventStore(replacement);scope(t).defer(detachReplacement);
   detach(); // An old detach must not remove the replacement's listener or process sink.
   channel('paios.runtime.events').publish({kind:'release_rollback',status:'completed',at:1000});
   emitRuntimeEvent(event);
@@ -74,7 +75,7 @@ test('I/O failures surface through flush and snapshot without error text',async 
 test('the production error reporter cannot feed a failed sink back into itself',async t=>{
   const path=await directory(t),file=join(path,'not-a-directory');await writeFile(file,'x');
   let reports=0;const store=new RuntimeEventStore({directory:file,onError:()=>{reports++;if(reports<3)emitRuntimeEvent({central_text_failed:'EVENT_STORE_FAILED'});}});
-  const detach=installRuntimeEventStore(store);t.after(detach);
+  const detach=installRuntimeEventStore(store);scope(t).defer(detach);
   t.mock.method(process.stderr,'write',(()=>true) as never);
   await assert.rejects(store.flush());await new Promise<void>(resolve=>setImmediate(resolve));
   assert.equal(reports,1);assert.equal(store.snapshot().queued_bytes,0);assert.equal(store.snapshot().dropped,1);
@@ -108,7 +109,7 @@ test('symlink event files and store directory are rejected',async t=>{
   await symlink(target,join(path,'runtime-events.0.jsonl'));
   const store=new RuntimeEventStore({directory:path});await assert.rejects(store.flush());
   assert.equal(await readFile(target,'utf8'),'private');
-  const link=path+'-link';await symlink(path,link);t.after(()=>rm(link));
+  const link=path+'-link';await symlink(path,link);scope(t).defer(()=>rm(link));
   await assert.rejects(new RuntimeEventStore({directory:link}).flush());
 });
 test('call turn metrics keep route, phase and counts but never the handoff text, usage or identifiers',async t=>{
@@ -125,7 +126,7 @@ test('call turn metrics keep route, phase and counts but never the handoff text,
 
 test('structured producer logs preserve redacted diagnostic messages, frames and causes across restart',async t=>{
   const path=await directory(t),options={directory:path};let store=new RuntimeEventStore(options);
-  const detach=installRuntimeEventStore(store);t.after(detach);
+  const detach=installRuntimeEventStore(store);scope(t).defer(detach);
   t.mock.method(process.stderr,'write',(()=>true) as never);
   emitRuntimeEvent({central_text_failed:'PHONE_TIMEOUT',message:'waiting for model token=synthetic-secret',at:['phone.step timeout'],cause_codes:['UPSTREAM_TIMEOUT']});
   emitRuntimeEvent({kind:'device_wait',logger:'gateway.phone',level:'WARNING',message:'waiting for device https://test-user:synthetic-password@host'});

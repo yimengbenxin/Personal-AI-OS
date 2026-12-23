@@ -52,15 +52,17 @@ struct YimiWatchRootView: View {
             .tint(Yimi.klein).background(Yimi.ground).preferredColorScheme(.dark)
             .onOpenURL(perform: open)
             .onChange(of: notifications.openEventID, initial: true) { _, _ in if let url = notifications.openURL { open(url) } }
-            .onChange(of: scenePhase) { _, phase in talkClient.setForeground(phase == .active && !dimmed) }
-            .onChange(of: dimmed) { _, reduced in talkClient.setForeground(scenePhase == .active && !reduced) }
+            .onChange(of: scenePhase) { _, phase in talkClient.setForeground(phase == .active, dimmed: dimmed) }
+            .onChange(of: dimmed) { _, reduced in talkClient.setForeground(scenePhase == .active, dimmed: reduced) }
             .onChange(of: store.currentScope) { _, _ in showsTalk = false; deepLink = nil; workoutError = nil }
-            .task { store.requestState() }
+            // Ask the phone for state once it is reachable (also on every reconnect); a request before activation only
+            // produced a sticky 「请靠近 iPhone 后再试。」 (owner 11-25). A sent request clears that error.
+            .onChange(of: connectivity.isPhoneReachable, initial: true) { _, reachable in if reachable { store.requestState() } }
     }
     private var scopeKey: String { store.currentScope.map { "\($0.watch_device_id):\($0.pair_version)" } ?? "unregistered" }
     private var hasRide: Bool { [.authorizing, .starting, .running, .paused, .stopping, .saving].contains(workout.snapshot.state) }
     private func openTalk() {
-        talkClient.setForeground(scenePhase == .active && !dimmed)
+        talkClient.setForeground(scenePhase == .active, dimmed: dimmed)
         showsTalk = true
         talkClient.startByUser()
     }

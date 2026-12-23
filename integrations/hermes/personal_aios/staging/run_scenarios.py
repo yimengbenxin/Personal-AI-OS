@@ -444,7 +444,16 @@ def commute(root: str, step: str, *args: str) -> None:
         "X-Forwarded-Proto": "https", "X-Forwarded-For": "127.0.0.1", "X-Paios-Trusted-Edge": "tencent-nginx-loopback-v1",
         "X-Paios-Trusted-Source-Family": "ipv4",
         "X-Paios-Proxy-Attestation": Path(config["product_resources"]["proxy_file"]).read_text().strip()}
-    before = {p.name for p in (home / "storage/run-bindings").glob("*")}
+    def bindings():
+        source = """
+import {WorkRecords} from './01-product-half-finished/backend/services/personal-aios-integration/src/activity-journal-entry.ts';
+const snapshot=WorkRecords.readRunSnapshot(process.argv[1]);
+if(!snapshot.ok)throw Error(snapshot.error.code);
+console.log(JSON.stringify(snapshot.records['run-bindings']));
+"""
+        return json.loads(subprocess.check_output(
+            ["node", "--input-type=module", "-e", source, home / "storage"], cwd=workspace, timeout=30))
+    before = bindings()
     log = home / "fake-mijia.jsonl"
     mark = len(log.read_text().splitlines()) if log.exists() else 0
     chat = None
@@ -508,16 +517,15 @@ await room.disconnect(); process.exit(0);
     try:
         for text in args if chat else (None,):
             if chat:
-                before = {p.name for p in (home / "storage/run-bindings").glob("*")}
+                before = bindings()
                 mark = len(log.read_text().splitlines()) if log.exists() else 0
                 chat.stdin.write((json.dumps(text, ensure_ascii=False) + "\n").encode()); chat.stdin.flush()
             deadline = time.monotonic() + 600
             admission = None
             while time.monotonic() < deadline:
-                for path in (home / "storage/run-bindings").glob("*"):
-                    if path.name not in before:
-                        admission = {**json.loads((home / "storage/admissions" / path.name).read_text()),
-                                     **json.loads(path.read_text())}
+                for key, binding in bindings().items():
+                    if key not in before:
+                        admission = {**json.loads((home / "storage/admissions" / key).read_text()), **binding}
                 if admission:
                     status = call("/v1/runs/" + admission["run_id"])
                     if status["status"] not in ("queued", "running", "in_progress", "pending"):

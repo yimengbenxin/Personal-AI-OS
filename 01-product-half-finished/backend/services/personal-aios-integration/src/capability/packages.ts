@@ -18,7 +18,7 @@ export function mcpIdentity(server:string,name:string):string{
   const full=`mcp__${encode(server)}__${encode(name)}`;
   return full.length<=64?full:`${full.slice(0,55)}_${sha256(full).slice(0,8)}`;
 }
-export interface PackageSelection {enabled: string[]; gateway: string[]; single_host_flags?: Record<string, string>}
+export interface PackageSelection {enabled: string[]; gateway: string[]}
 export interface PackageTool {
   package: string; server: string; name: string; scopes: string[];
   effect?: string; effect_by_arg?: Record<string, Record<string, string>>; target?: string; task_type?: string;
@@ -47,8 +47,6 @@ export function packageCatalog(selection:PackageSelection=packageSelection()): M
     const extension:unknown = manifest.extensions['ai.yimi.capability'];
     check(validate(extension), 'CAPABILITY_MANIFEST_INVALID');
     if (!selected.gateway.includes(name)) continue;
-    const flag = selected.single_host_flags?.[name];
-    if (process.env.PAIOS_DEPLOYMENT === 'single-host' && flag && process.env[flag] !== '1') continue;
     const definition=JSON.parse(readFileSync(resolve(directory,'mcp.json'),'utf8')).mcpServers[extension.runtime.server];
     const shared=definition.args?.[0]==='-m'&&definition.args?.[1]==='capability.hosts.python';
     for (const [tool, policy] of Object.entries(extension.tools)) {

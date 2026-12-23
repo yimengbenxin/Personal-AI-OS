@@ -66,9 +66,10 @@ def test_rehearsal_rejects_host_socket_and_preserves_input_snapshot(tmp_path, mo
     cloud = repo / 'deploy/cloud'
     cloud.mkdir(parents=True)
     (cloud / 'compose.yaml').write_text('services: {}\n')
+    (cloud / 'release-contract.json').write_text((TOOLS / 'release-contract.json').read_text())
     real_run = subprocess.run
     real_run(['git', 'init', '-q', str(repo)], check=True)
-    real_run(['git', '-C', str(repo), 'add', 'deploy/cloud/compose.yaml'], check=True)
+    real_run(['git', '-C', str(repo), 'add', 'deploy/cloud/compose.yaml', 'deploy/cloud/release-contract.json'], check=True)
     real_run(['git', '-C', str(repo), '-c', 'user.name=fixture', '-c', 'user.email=n17-fixture.invalid',
               'commit', '-qm', 'fixture'], check=True)
     regression = cloud / 'staging/regression.py'
@@ -98,6 +99,8 @@ def test_rehearsal_rejects_host_socket_and_preserves_input_snapshot(tmp_path, mo
                 self.definition['volumes'][name] = {'name': settings['compose_project'] + '_' + name,
                     'driver_opts': restore.rehearsal_volume(Path(os.environ['PAIOS_REHEARSAL_ROOT']), name)}
             self.image = 'fixture'
+        def release_root(self):
+            return repo
         def run(self, args):
             calls.append(args)
         def tools(self, args, work, mounts=(), image=None, entrypoint=None, output=None):
@@ -390,6 +393,8 @@ def test_capture_failure_restarts_only_previously_running_writers(tmp_path, monk
             pass
         def idle(self):
             return None
+        def writers(self):
+            return ('gateway', 'hermes', 'workshop', 'workshop-link')
         def preflight(self, *args):
             pass
         def maintenance(self, held=None):
@@ -477,6 +482,8 @@ def test_daytime_capture_is_explicit_and_keeps_its_stop_budget(tmp_path, monkeyp
             pass
         def idle(self):
             return None
+        def writers(self):
+            return ('gateway', 'hermes', 'workshop', 'workshop-link')
         def preflight(self, *args):
             pass
         def maintenance(self, held=None):
@@ -515,6 +522,8 @@ def test_structural_cut_omits_raw_l5_day_or_night_and_declares_window_zero(tmp_p
             pass
         def idle(self):
             return None
+        def writers(self):
+            return ('gateway', 'hermes', 'workshop', 'workshop-link')
         def preflight(self, *args):
             pass
         def maintenance(self, held=None):
@@ -586,6 +595,8 @@ def test_restore_verifies_raw_l5_only_when_the_cut_carries_it(tmp_path, monkeypa
                 for name in ('gateway', 'hermes', 'postgres', 'front', 'livekit', 'workshop')}}
             self.definition['services']['task-watchdog-staging'] = {'image': 'fixture-image', 'profiles': ['staging']}
             self.volumes = {name + '-staging': {} for name in (*restore.TARGETS, 'core-profile')}
+        def release_root(self):
+            return TOOLS.parents[1]
         def maintenance(self, held=None):
             return nullcontext()
         def tools(self, args, *rest, **kwargs):
@@ -724,6 +735,7 @@ def test_restore_rejects_cross_name_production_volume_alias(tmp_path, target):
     services = {name + '-staging': {'image': 'fixture@sha256:' + 'a' * 64,
                                    'profiles': ['staging'], 'environment': {'PAIOS_STAGE': 'staging'}} for name in names}
     stack = object.__new__(Stack); stack.suffix = '-staging'
+    stack.release_root = lambda: TOOLS.parents[1]
     stack.definition = {'services': services}
     stack.volumes = {key: {'name': 'project_' + key} for name in (*restore.TARGETS, 'core-profile', *restore.PRESERVED)
                      for key in (name, name + '-staging')}
@@ -797,6 +809,8 @@ def test_capacity_failure_happens_before_any_writer_stop(tmp_path, monkeypatch, 
             pass
         def idle(self):
             pass
+        def writers(self):
+            return ('gateway', 'hermes', 'workshop', 'workshop-link')
         def maintenance(self, held=None):
             return nullcontext()
         def run(self, args, **kwargs):

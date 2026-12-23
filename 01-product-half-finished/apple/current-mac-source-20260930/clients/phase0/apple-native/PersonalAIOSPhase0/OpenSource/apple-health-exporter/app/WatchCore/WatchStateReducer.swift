@@ -36,7 +36,6 @@ struct WatchStateReducer {
     mutating func receiveCredential(_ value: WatchCredential, contextState: WatchYimiState?, now: Date) throws {
         guard contextState != nil, contextState?.scope == scope, value.scope == scope,
               let expiry = Self.date(value.expires_at), expiry > now else { throw WatchYimiError.invalidValue }
-        if let credential, credential.server != value.server { throw WatchYimiError.invalidValue }
         credential = value
     }
 

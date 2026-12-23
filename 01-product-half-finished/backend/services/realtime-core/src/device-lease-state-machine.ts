@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: core
+ * responsibility: Create, release, revoke and expire device leases.
+ * invariants: Usability requires the expected version, device and session, active state and unexpired time.
+ * forbidden: Do not admit a stale lease based on device ID alone.
+ * entry_usage: Call createDeviceLease(input) and check assertLeaseUsable(input) before use.
+ */
 import {
   assertCanonicalTimestamp,
   assertDecimalCounter,

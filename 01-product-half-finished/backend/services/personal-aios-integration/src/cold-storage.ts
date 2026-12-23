@@ -397,7 +397,7 @@ export class ColdStorage {
   async removePack(key:string){await this.job(async()=>{const db=await this.index();check(!db.prepare('SELECT 1 FROM packs p WHERE p.key=? AND ('+this.referenced+')').get(key),'COLD_PACK_REFERENCED');
     await this.http(`${key}.l5pack`,'DELETE',undefined,undefined,HEADER);db.prepare('DELETE FROM packs WHERE key=?').run(key);this.cache.clear();this.dropPack(key);});}
   async upload(ref:string,bytes:Uint8Array):Promise<{size:number;hash:string}>{
-    check(bytes.length<=DECODE&&this.queued===0,'COLD_BUDGET_BUSY',503);return this.job(async()=>{
+    check(bytes.length<=DECODE,'COLD_BUDGET_BUSY',503);return this.job(async()=>{
       if(ref.startsWith('backups/'))await this.http('backups','MKCOL',undefined,undefined,HEADER);
       const hash=sha256(bytes);await this.http(ref,'PUT',bytes,undefined,HEADER);return {size:bytes.length,hash};
     });

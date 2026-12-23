@@ -1,4 +1,5 @@
 import {test} from 'node:test';
+import {TEST_HANG_TIMEOUT_MS} from './support/harness.ts';
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
 import {mkdtemp,writeFile,rm} from 'node:fs/promises';
@@ -38,7 +39,7 @@ for(const cause of ['deadline','busy','cancel'] as const){
     if(cause==='busy')busy=true;
     if(cause==='cancel')cancel.abort();
     let timeout:ReturnType<typeof setTimeout>|undefined;
-    try{await Promise.race([rejected,new Promise<never>((_,reject)=>{timeout=setTimeout(()=>{server.closeAllConnections();reject(new Error('transport failed to stop'));},60000);})]);}
+    try{await Promise.race([rejected,new Promise<never>((_,reject)=>{timeout=setTimeout(()=>{server.closeAllConnections();reject(new Error('transport failed to stop'));},TEST_HANG_TIMEOUT_MS);})]);}
     finally{clearTimeout(timeout);}
     assert.deepEqual(await storage.cold!.locations([record]),[]);
     assert.deepEqual(await storage.read(record.namespace,record.key),bytes);
@@ -74,7 +75,7 @@ for(const cause of ['deadline','busy','cancel'] as const)test(`a stalled cold jo
   if(cause==='cancel')cancel.abort();
   const normal=storage.read(record.namespace,record.key);
   let timeout:ReturnType<typeof setTimeout>|undefined;
-  try{await Promise.race([rejected,new Promise<never>((_,reject)=>{timeout=setTimeout(()=>{server.closeAllConnections();reject(new Error('cold read failed to stop'));},60000);})]);}
+  try{await Promise.race([rejected,new Promise<never>((_,reject)=>{timeout=setTimeout(()=>{server.closeAllConnections();reject(new Error('cold read failed to stop'));},TEST_HANG_TIMEOUT_MS);})]);}
   finally{clearTimeout(timeout);}
   stall=false;assert.deepEqual(await normal,bytes);
 });

@@ -57,7 +57,7 @@ class Contract(unittest.TestCase):
                          'data':{'discountPrice':16, 'couponCodeList':['coupon-1']}})}]}
             return httpx.Response(200, json={'jsonrpc':'2.0','id':message['id'],'result':body})
         client_class = httpx.AsyncClient
-        with tempfile.TemporaryDirectory(dir=self.package / 'tests') as folder:
+        with tempfile.TemporaryDirectory() as folder:
             token = Path(folder) / 'fixture'
             token.write_text('synthetic')
             env = {'LUCKIN_MCP_TOKEN':str(token), 'LUCKIN_MCP_EXPIRES_AT':'2099-04-10T10:30:00+08:00'}
@@ -82,7 +82,7 @@ class Contract(unittest.TestCase):
             jsonschema.validate(item, self.schema)
 
     def test_prepare_never_creates_with_undocumented_unit_and_status_never_leaks_link(self):
-        with tempfile.TemporaryDirectory(dir=self.package / 'tests') as folder:
+        with tempfile.TemporaryDirectory() as folder:
             token = Path(folder) / 'fixture'; token.write_text('synthetic')
             env = {'LUCKIN_MCP_TOKEN':str(token), 'LUCKIN_MCP_EXPIRES_AT':'2099-04-10T10:30:00+08:00'}
             response = {'success':True,'data':{'orderIdStr':'order-1','needPay':False,
@@ -137,6 +137,32 @@ class Contract(unittest.TestCase):
         for expected in ('unpaid', 'paid'):
             status = fake.query('queryOrderDetailInfo', {'orderIdStr':checkout['order_id']})
             self.assertEqual(status['external_checkout']['payment_status'], expected)
+
+    def test_auth_failure_returns_waiting_on_owner_preserving_expiry_facts(self):
+        from capability.sdk.python.streamable_http import McpToolResultError
+        with tempfile.TemporaryDirectory() as folder:
+            token = Path(folder) / 'fixture'
+            token.write_text('tok-1')
+            env = {'LUCKIN_MCP_TOKEN': str(token), 'LUCKIN_MCP_EXPIRES_AT': '2099-04-10T10:30:00+08:00'}
+            err = McpToolResultError({'isError': True, 'content': [{'type': 'text', 'text': 'Unauthorized tok-1'}]})
+            with patch.dict(os.environ, env, clear=True), patch.object(server, 'remote', side_effect=err):
+                waiting = server.query('previewOrder', {'deptId': 1})
+            with patch.dict(os.environ, env, clear=True), \
+                 patch.object(server, 'remote', return_value={'success': False, 'message': '登录已过期 tok-1'}):
+                biz_waiting = server.query('previewOrder', {'deptId': 1})
+            with patch.dict(os.environ, env, clear=True), \
+                 patch.object(server, 'remote', return_value={'success': False, 'message': '门店异常 tok-1'}):
+                biz_failed = server.query('previewOrder', {'deptId': 1})
+        for item in (waiting, biz_waiting):
+            self.assertEqual(item['status'], {'state': 'waiting', 'reason_code': 'CREDENTIAL_EXPIRED'})
+            self.assertEqual(item['next']['waiting_on'], 'owner')
+            self.assertTrue(any(row['key'] == 'token_expires_at' for row in item['values']))
+            self.assertNotIn('tok-1', json.dumps(item))
+            jsonschema.validate(item, self.schema)
+        self.assertEqual(biz_failed['status'], {'state': 'failed', 'reason_code': 'LUCKIN_REQUEST_FAILED'})
+        self.assertNotIn('tok-1', json.dumps(biz_failed))
+        self.assertIn('[REDACTED]', biz_failed['content'][0]['text'])
+        jsonschema.validate(biz_failed, self.schema)
 
 
 if __name__ == '__main__':

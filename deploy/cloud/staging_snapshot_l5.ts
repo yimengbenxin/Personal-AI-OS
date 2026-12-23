@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: infra
+ * responsibility: Transport frozen-source L5 memory archives into staging snapshots while preserving archive identity, revision, and byte validation.
+ * invariants: Uses read-only FrozenStorage over scratch indexes so source metadata is never mutated; enforces transport budgets and receipt integrity.
+ * forbidden: Do not mkdir or write into frozen production source directories or bypass RawArchive revision/digest checks.
+ * entry_usage: Invoked by staging snapshot tooling and imported by staging_snapshot_visual.ts and L5 snapshot tests.
+ */
 /** Frozen-source L5 transport. Archive owners retain identity, revision and byte validation. */
 import {constants,promises as fs} from 'node:fs';
 import {join,resolve} from 'node:path';

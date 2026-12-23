@@ -8,6 +8,9 @@
         "capability.hosts.python",
         "capability.packages.messaging.server.server"
       ],
+      "env": {
+        "API_SERVER_PORT": "${PAIOS_HERMES_PORT}"
+      },
       "type": "stdio"
     }
   }

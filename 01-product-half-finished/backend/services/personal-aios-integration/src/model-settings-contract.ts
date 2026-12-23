@@ -61,15 +61,26 @@ export interface ModelResolution {
 export const modelRoleKey=(role:Pick<ModelRole,'profile'|'id'>)=>`${role.profile}/${role.id}`;
 const identifier=(value:unknown)=>typeof value==='string'&&/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/u.test(value);
 const exact=(value:object,keys:string[])=>Object.keys(value).every(key=>keys.includes(key));
-export function validateModelUrl(value:string,allowPrivate:readonly string[]=[],protocol='https:'):void {
-  check(URL.canParse(value),'MODEL_SETTINGS_URL_INVALID');const url=new URL(value);
-  check(url.protocol===protocol&&!url.username&&!url.password&&!url.hash&&!url.search,'MODEL_SETTINGS_URL_INVALID');
+export const modelPrivateHosts:readonly string[]=(process.env.PAIOS_MODEL_PRIVATE_HOSTS??'').split(',').map(host=>host.trim().toLowerCase()).filter(Boolean);
+function validateModelEndpoint(value:unknown,allowPrivate:readonly string[],protocol:string,egress=false):URL {
+  check(typeof value==='string'&&URL.canParse(value),'MODEL_SETTINGS_URL_INVALID');const url=new URL(value);
   const host=url.hostname.toLowerCase().replace(/^\[|\]$/gu,'');
+  const privateHttp=egress&&url.protocol==='http:'&&allowPrivate.includes(host);
+  check((url.protocol===protocol||privateHttp)&&!url.username&&!url.password&&!url.hash&&!url.search,'MODEL_SETTINGS_URL_INVALID');
   const privateHost=host==='localhost'||host.endsWith('.localhost')||host.endsWith('.local')||host==='metadata.google.internal'||
     isIP(host)===4&&/^(0\.|10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/u.test(host)||
     isIP(host)===6&&(/^(::|fc|fd|fe[89ab])/u.test(host));
   check(allowPrivate.includes(host)||!privateHost,
     'MODEL_SETTINGS_URL_PRIVATE');
+  return url;
+}
+export function validateModelUrl(value:string,allowPrivate=modelPrivateHosts,protocol='https:'):URL {
+  return validateModelEndpoint(value,allowPrivate,protocol);
+}
+export function validateModelEgressProxy(value:unknown,allowPrivate=modelPrivateHosts):URL {
+  const url=validateModelEndpoint(value,allowPrivate,'https:',true);
+  check(url.pathname==='/','MODEL_SETTINGS_EGRESS_PROXY_INVALID');
+  return url;
 }
 export function validateModelParameters(value:ModelParameters):void {
   check(value!==null&&typeof value==='object'&&!Array.isArray(value)&&exact(value,['thinking','max_output_tokens','temperature','context_limit','reasoning_effort','voice','extra_body','dimensions','session_affinity']),'MODEL_SETTINGS_PARAMETERS_INVALID');
@@ -99,7 +110,7 @@ export function inheritedRoute(role:ModelRole,roles:ReadonlyMap<string,ModelRole
 export const effectiveRouteParameters=(role:ModelRole,fallback?:ModelRoute):ModelParameters=>
   role.inherit_from||!fallback?role.parameters:fallback.parameters;
 /** The external snapshot is complete. Resolution never guesses a missing provider or model. */
-export function validateModelSnapshot(snapshot:ModelSnapshot,allowPrivate:readonly string[]=[]):void {
+export function validateModelSnapshot(snapshot:ModelSnapshot,allowPrivate=modelPrivateHosts):void {
   check(snapshot!==null&&typeof snapshot==='object'&&exact(snapshot,['providers','roles'])&&Array.isArray(snapshot.providers)&&Array.isArray(snapshot.roles)&&snapshot.providers.length<=100&&snapshot.roles.length<=200,'MODEL_SETTINGS_SNAPSHOT_INVALID');
   const providers=new Map<string,ModelProvider>();
   for(const [index,provider] of snapshot.providers.entries()){
@@ -130,8 +141,8 @@ export function validateModelSnapshot(snapshot:ModelSnapshot,allowPrivate:readon
     if(['dashscope_realtime','dashscope_tts'].includes(provider.wire_protocol))check(provider.credential_ref!==null&&
       ['cn-beijing','ap-southeast-1'].includes(provider.region??''),'MODEL_SETTINGS_VOICE_PROVIDER_INVALID');
     if(provider.egress_proxy!==undefined){
-      check(provider.wire_protocol==='openai_live','MODEL_SETTINGS_EGRESS_PROXY_UNSUPPORTED');validateModelUrl(provider.egress_proxy,allowPrivate);
-      check(new URL(provider.egress_proxy).pathname==='/','MODEL_SETTINGS_EGRESS_PROXY_INVALID');}
+      check(provider.wire_protocol==='openai_live','MODEL_SETTINGS_EGRESS_PROXY_UNSUPPORTED');
+      validateModelEgressProxy(provider.egress_proxy,allowPrivate);}
     check(provider.session_affinity===undefined||/^[a-z0-9-]{1,64}$/u.test(provider.session_affinity),'MODEL_SETTINGS_PROVIDER_INVALID');
     const metadata={region:provider.region===undefined||typeof provider.region==='string'&&provider.region.length<=128,
       catalog_capability:provider.catalog_capability===undefined||['models','unavailable'].includes(provider.catalog_capability),

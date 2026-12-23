@@ -197,6 +197,8 @@ struct AssistantSessionSnapshot: Equatable, Sendable {
     var rideMetrics: WatchYimiRideMetrics?
     var rideFeedback: CentralRideFeedback?
     var rideOwnerIdentity: String?
+    var moveActive: Bool = false
+    var activeNavigation: NavRoute? = nil
     var voiceStatus = AssistantVoiceStatus()
     var voiceActivityCallID: String?
 
@@ -911,6 +913,12 @@ actor AssistantSessionCoordinator {
     private var moveEventQueue: [MoveLifecycleRecord] = []
     private var moveEventRetry: Task<Void, Never>?
     private var moveEventDrainActive = false
+    private var moveInFlightSessionID: String?
+    private var moveInFlightHead: (id: String, operation: String, identity: String?, attempts: Int)?
+    private var ambiguousMoveRejectionOperations: [String: Int] = [:]
+    private var moveHeadRejectionCount: [String: Int] = [:]
+    private var voiceEnrollmentGeneration: UInt64 = 0
+    private var activeEnrollmentCallID: String?
     private var cyclingControlLedger =
         AssistantCyclingControlSequenceLedger()
 
@@ -996,8 +1004,10 @@ actor AssistantSessionCoordinator {
     private var videoOffRetry: Task<Void, Never>?
     /// Cleared only by a matching server ACK, a new intent, or teardown.
     private var pendingVideoOffCallID: String? {
-        didSet { if pendingVideoOffCallID == nil { videoOffRetry?.cancel(); videoOffRetry = nil } }
+        didSet { if pendingVideoOffCallID == nil { videoOffRetry?.cancel(); videoOffRetry = nil; videoOffHandoff?.yield() } }
     }
+    /// Avatar OFF keeps the avatar's in-flight speech playing until the gateway has moved the unheard rest to call audio.
+    private var videoOffHandoff: AsyncStream<Void>.Continuation?
     private var callCameraWanted = false
     private var independentCallCamera = false
     /// The hold-to-talk press being served; `open` once its window was opened.
@@ -1078,6 +1088,7 @@ actor AssistantSessionCoordinator {
         voiceIdentityAuth: String = "face_id",
         authenticateVoiceIdentity: @escaping @Sendable () async throws -> Void = { try await CentralVoiceBiometrics.faceID() },
         careIdentity: @escaping @Sendable () throws -> (identity: String, deviceID: String)? = {
+            if let cached = RealtimePairingSessionIdentity.shared.ownerAndDevice() { return cached }
             guard let pairing = try PairedRealtimeRequestBodyProvider().pairing() else { return nil }
             return (CentralOwnerDataIdentity.pairing(pairing), pairing.deviceID)
         },
@@ -1186,6 +1197,8 @@ actor AssistantSessionCoordinator {
         snapshot.voiceStatus = AssistantVoiceStatus(call: centralConsumer.call, media: snapshot.media, isDialing: ringing || (centralConsumer.call.isActive && !encryptionActive), isEnding: callEnding != nil)
         snapshot.voiceActivityCallID = centralConsumer.call.isActive && !centralConsumer.call.isAmbient && callEnding == nil
             ? centralConsumer.call.id : nil
+        snapshot.moveActive = moveSession.isActive
+        snapshot.activeNavigation = moveSession.navigation?.route
         return snapshot
     }
 
@@ -1215,7 +1228,7 @@ actor AssistantSessionCoordinator {
 
     let paymentChannel = AssistantPaymentChannel()
 
-    private func attachPaymentChannel() async {
+    func attachPaymentChannel() async {
         guard case .active(true) = state, encryptionActive,
               let binding = centralConsumer.binding else { return }
         await paymentChannel.attach(binding: binding) { [weak self] bytes, binding, dispatch in
@@ -1768,7 +1781,7 @@ actor AssistantSessionCoordinator {
     /// Changes the output of the existing call. No new call, transport or microphone capture is created.
     func setCallVideo(_ enabled: Bool) async throws { try await enqueueCallVideo(enabled).value }
 
-    private func enqueueCallVideo(_ enabled: Bool, serverConfirmedOff: Bool = false) -> Task<Void, Error> {
+    private func enqueueCallVideo(_ enabled: Bool, serverConfirmedOff: Bool = false, awaitHandoff: Bool = true) -> Task<Void, Error> {
         if !serverConfirmedOff {
             guard videoRevision < 9_007_199_254_740_991 else { return Task { throw CentralTextError.invalidPacket } }
             videoRevision += 1 // Only a new owner intent advances the command fence.
@@ -1781,13 +1794,13 @@ actor AssistantSessionCoordinator {
             // OFF must not wait for an older ON permission/publication. Its revision fences the late result.
             if let previous, enabled || !previous.enabled { _ = await previous.task.result }
             guard self.callGeneration == call, self.videoRevision == revision, self.centralConsumer.call.isActive else { throw AssistantSessionCoordinatorError.superseded }
-            try await self.changeCallVideo(enabled, modeID: id, revision: revision, serverConfirmedOff: serverConfirmedOff)
+            try await self.changeCallVideo(enabled, modeID: id, revision: revision, serverConfirmedOff: serverConfirmedOff, awaitHandoff: awaitHandoff)
         }
         videoModeChange = (id, task, enabled)
         return task
     }
 
-    private func changeCallVideo(_ enabled: Bool, modeID: UUID, revision: UInt64, serverConfirmedOff: Bool) async throws {
+    private func changeCallVideo(_ enabled: Bool, modeID: UUID, revision: UInt64, serverConfirmedOff: Bool, awaitHandoff: Bool) async throws {
         guard let id = centralConsumer.call.id, centralConsumer.call.isActive,
               !enabled || appActive else { throw CentralTextError.unavailable }
         let call = callGeneration
@@ -1800,7 +1813,21 @@ actor AssistantSessionCoordinator {
             centralConsumer.stopCallVideo(id); centralObserver?(centralConsumer); syncRingback()
             if !independentCallCamera { dropMediaHolder(.camera, .call) }
             // Start the server downgrade before waiting for a joining renderer to leave.
-            let downgrade = Task { try await self.reconcileVideoOff() }
+            let handoffStream: (stream: AsyncStream<Void>, continuation: AsyncStream<Void>.Continuation)?
+            if awaitHandoff, appActive, isActiveState, encryptionActive, gatewayCallAudio, artcCallID != nil, pendingVideoOffCallID == id {
+                let pair = AsyncStream<Void>.makeStream()
+                videoOffHandoff = pair.continuation
+                handoffStream = pair
+            } else {
+                handoffStream = nil
+            }
+            let downgrade = Task {
+                do { try await self.reconcileVideoOff() }
+                catch { handoffStream?.continuation.yield(); throw error }
+            }
+            if let handoffStream {
+                await awaitVideoOffHandoff(handoffStream.stream, done: handoffStream.continuation)
+            }
             await leaveARTC(preservingVoice: true)
             await reconcileMedia(.camera).value
             if !callMuted { await reconcileMedia(.microphone).value }
@@ -1822,6 +1849,14 @@ actor AssistantSessionCoordinator {
         publishSnapshot()
     }
 
+    /// Ends on the gateway's avatar playback reset, the matching OFF state, a failed OFF send, a new intent or teardown, or after 3 s.
+    private func awaitVideoOffHandoff(_ handoff: AsyncStream<Void>, done: AsyncStream<Void>.Continuation) async {
+        let timeout = Task { try? await Task.sleep(nanoseconds: 3_000_000_000); done.yield() }
+        var next = handoff.makeAsyncIterator()
+        _ = await next.next()
+        timeout.cancel(); done.finish(); videoOffHandoff = nil
+    }
+
     private func reconcileVideoOff() async throws {
         guard let id = pendingVideoOffCallID, centralConsumer.call.id == id, centralConsumer.call.isActive else { return }
         try await publishCentralRequest(AssistantCentralTextWire.call(avatarControl ? "call_avatar" : "call_video", callID: id, video: false, videoRevision: videoRevision))
@@ -1834,8 +1869,10 @@ actor AssistantSessionCoordinator {
     }
 
     private func runVideoOffRetry(call: UInt64, revision: UInt64) async {
+        var delay: UInt64 = 1
         while !Task.isCancelled {
-            do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
+            do { try await Task.sleep(nanoseconds: delay * 1_000_000_000) } catch { return }
+            delay = min(delay * 2, 5)
             guard callGeneration == call, videoRevision == revision,
                   pendingVideoOffCallID != nil, centralConsumer.call.isActive else { return }
             guard isActiveState, encryptionActive else { continue }
@@ -2036,6 +2073,9 @@ actor AssistantSessionCoordinator {
             }
             guard self.callGeneration == endingGeneration else { return }
             let id = self.centralConsumer.call.id, wasVideo = self.videoCallRequested
+            if self.activeEnrollmentCallID == id || !self.centralConsumer.call.isActive {
+                self.activeEnrollmentCallID = nil
+            }
             if self.centralConsumer.call.isActive, let id, let binding = self.centralConsumer.binding {
                 self.pendingCallClose = (self.callGeneration, id, binding, reason, nil, nil)
                 _ = try self.centralConsumer.closeCall(reason: reason)
@@ -2081,7 +2121,7 @@ actor AssistantSessionCoordinator {
         if !independentCallCamera { callCameraWanted = false }
         centralConsumer.stopCallVideo(id); centralObserver?(centralConsumer); syncRingback()
         if !independentCallCamera { dropMediaHolder(.camera, .call) }
-        let cleanup = enqueueCallVideo(false, serverConfirmedOff: !notifyGateway)
+        let cleanup = enqueueCallVideo(false, serverConfirmedOff: !notifyGateway, awaitHandoff: false)
         let revision = videoRevision
         publishSnapshot()
         Task {
@@ -2249,6 +2289,7 @@ actor AssistantSessionCoordinator {
     func setAppActive(_ active: Bool) {
         appActive = active
         if active {
+            if pendingStopRecoveryFailed { Task { await self.restorePendingStopIfNeeded(explicitRetry: true) } }
             if centralConsumer.call.isActive { Task { await self.recordCallMicrophoneMode(prompt: true) } }
             if cameraRequest != nil, !cameraRequestVisible { resumeCameraRequest() }
             if wakeWanted, wakePhase == .unavailable {
@@ -2575,37 +2616,85 @@ actor AssistantSessionCoordinator {
         }
     }
 
+    /// Invalidates any in-flight voice enrollment opening and releases a matching enrollment microphone locally.
+    func invalidateVoiceEnrollmentOnExit() async {
+        voiceEnrollmentGeneration &+= 1
+        await releaseEnrollmentCallLocally()
+    }
+
+    private func matchingEnrollmentCallID(_ expected: String? = nil) -> String? {
+        let target = expected ?? activeEnrollmentCallID ?? centralConsumer.ownerVoice.enrollment.callID
+        if let active = activeEnrollmentCallID, target == nil || target == active {
+            if ringing || centralConsumer.call.id == active { return active }
+        }
+        guard let target, centralConsumer.call.isActive, centralConsumer.call.id == target else { return nil }
+        return target
+    }
+
+    private func releaseEnrollmentCallLocally(callID: String? = nil) async {
+        guard let matching = matchingEnrollmentCallID(callID) else { return }
+        if activeEnrollmentCallID == matching { activeEnrollmentCallID = nil }
+        do {
+            try await endCall(reason: "button", cancelPendingDial: true)
+        } catch {
+            revokeMedia([.call], reason: nil)
+            publishSnapshot()
+        }
+    }
+
     /// Read the profile, commit measured samples (the registry judges the set), or forget it; waits for the answer.
     @discardableResult
     func voiceEnrollmentControl(_ action: String) async throws {
         let opening = action == "start" || action == "resume"
+        let openingGeneration = voiceEnrollmentGeneration
         if opening {
             guard !ringing, !centralConsumer.call.isActive else { throw CentralTextError.unavailable }
             try await ensureActive(AssistantStartIntent(userInitiated: true))
+            guard voiceEnrollmentGeneration == openingGeneration else { throw AssistantSessionCoordinatorError.superseded }
+        } else if action == "check" || action == "pause" || action == "discard" {
+            await releaseEnrollmentCallLocally()
         }
-        if action == "check", centralConsumer.call.isActive,
-           centralConsumer.call.id == centralConsumer.ownerVoice.enrollment.callID { try await endCall(reason: "button", cancelPendingDial: false) }
         let callID = opening ? "call-" + UUID().uuidString.lowercased() : nil
         let id = UUID().uuidString.lowercased()
         do {
             try await publishCentralRequest(centralConsumer.voiceEnrollmentControl(action, id: id, callID: callID))
             publishSnapshot()
-            for _ in 0..<400 where centralConsumer.ownerVoice.enrollment.pending == id { try await Task.sleep(nanoseconds: 50_000_000) }
+            for _ in 0..<400 where centralConsumer.ownerVoice.enrollment.pending == id {
+                if opening, voiceEnrollmentGeneration != openingGeneration {
+                    throw AssistantSessionCoordinatorError.superseded
+                }
+                try await Task.sleep(nanoseconds: 50_000_000)
+            }
             if centralConsumer.ownerVoice.enrollment.pending == id {
                 centralConsumer.expireVoiceEnrollment(id, code: "VOICE_ENROLLMENT_ACK_TIMEOUT"); publishSnapshot()
             }
             let state = centralConsumer.ownerVoice.enrollment
             if let code = state.controlError { throw CentralVoiceprintFailure(code: code) }
-            if opening, let session = state.sessionID, let callID, state.phase == .collecting {
-                try await startCall(video: false, enrollment: (session, callID))
-            } else if action != "status", centralConsumer.call.id == state.callID {
-                try await endCall(reason: "button", cancelPendingDial: false)
+            if opening {
+                guard voiceEnrollmentGeneration == openingGeneration else {
+                    throw AssistantSessionCoordinatorError.superseded
+                }
+                if let session = state.sessionID, let callID, state.phase == .collecting {
+                    activeEnrollmentCallID = callID
+                    try await startCall(video: false, enrollment: (session, callID))
+                    guard voiceEnrollmentGeneration == openingGeneration else {
+                        await releaseEnrollmentCallLocally(callID: callID)
+                        throw AssistantSessionCoordinatorError.superseded
+                    }
+                }
+            } else if action != "status" {
+                await releaseEnrollmentCallLocally(callID: state.callID)
             }
         } catch {
             centralConsumer.expireVoiceEnrollment(id, code: Self.errorCode(error)); publishSnapshot()
-            if opening, centralConsumer.ownerVoice.enrollment.phase == .collecting {
-                do { try await voiceEnrollmentControl("pause") }
-                catch { callFailure = Self.errorCode(error); publishSnapshot() }
+            if opening {
+                if let callID { await releaseEnrollmentCallLocally(callID: callID) }
+                if centralConsumer.ownerVoice.enrollment.phase == .collecting {
+                    do { try await voiceEnrollmentControl("pause") }
+                    catch { callFailure = Self.errorCode(error); publishSnapshot() }
+                }
+            } else if action != "status" {
+                await releaseEnrollmentCallLocally()
             }
             throw error
         }
@@ -3225,6 +3314,10 @@ actor AssistantSessionCoordinator {
         moveSessionOwner = nil
         moveSession = MoveSession()
         moveEventQueue.removeAll { $0.identity != identity }
+        moveInFlightSessionID = nil
+        moveInFlightHead = nil
+        ambiguousMoveRejectionOperations = [:]
+        moveHeadRejectionCount = [:]
         let restored = try identity.flatMap { try localDatabase?.moveCheckpoint(identity: $0) }
             .map { try MoveSession(checkpoint: $0) } ?? MoveSession()
         let pending = try identity.flatMap { try localDatabase?.pendingMoveEvents(identity: $0) } ?? []
@@ -3274,20 +3367,69 @@ actor AssistantSessionCoordinator {
 
     func watchBecameUnreachable() { moveSession.loseWatch() }
 
+    private func dequeueMoveEvent(id: String, identity: String?, recordAmbiguousRetries: Bool) throws {
+        if let identity { try localDatabase?.acknowledgeMoveEvent(id: id, identity: identity) }
+        moveEventQueue.removeAll { $0.id == id }
+        moveHeadRejectionCount.removeValue(forKey: id)
+        if let inFlight = moveInFlightHead, inFlight.id == id {
+            if recordAmbiguousRetries {
+                let remaining = max(0, inFlight.attempts - 1)
+                if remaining > 0 {
+                    ambiguousMoveRejectionOperations[inFlight.operation, default: 0] += remaining
+                }
+            }
+            moveInFlightHead = nil
+        }
+        moveEventRetry?.cancel(); moveEventRetry = nil
+        if !moveEventQueue.isEmpty { publishMoveStates() }
+        publishSnapshot()
+    }
+
     private func acceptMoveRequest(_ packet: CentralTextPacket) async throws -> Bool {
-        guard let operation = try packet.fields.value("operation", as: String.self),
-              ["ride_control", "nav_route", "nav_control", "ride_feedback", "move_ack"].contains(operation) else { return false }
+        guard let operation = try packet.fields.value("operation", as: String.self) else { return false }
+        if operation == "rejected" {
+            guard let requestOperation = try packet.fields.value("request_operation", as: String.self),
+                  requestOperation == "ride_state" || requestOperation == "nav_state" else { return false }
+            guard let binding = centralConsumer.binding,
+                  try packet.fields.value("session_id", as: String.self) == binding.sessionID else { throw CentralTextError.invalidPacket }
+            if moveInFlightSessionID != binding.sessionID {
+                moveInFlightHead = nil
+                ambiguousMoveRejectionOperations = [:]
+                return true
+            }
+            if let ambiguous = ambiguousMoveRejectionOperations[requestOperation], ambiguous > 0 {
+                ambiguousMoveRejectionOperations[requestOperation] = ambiguous > 1 ? ambiguous - 1 : nil
+                return true
+            }
+            let errorCode = (try packet.fields.value("error_code", as: String.self)) ?? ""
+            let identity = try careIdentity()?.identity
+            guard let head = moveEventQueue.first(where: { $0.identity == identity }),
+                  let inFlight = moveInFlightHead,
+                  inFlight.id == head.id,
+                  inFlight.operation == requestOperation else { return true }
+            let isTerminal = errorCode.hasSuffix("_INVALID")
+                || errorCode.hasSuffix("_TOO_LARGE")
+                || errorCode.hasSuffix("_UNKNOWN")
+                || errorCode.hasSuffix("_CONFLICT")
+            let count = (moveHeadRejectionCount[head.id] ?? 0) + 1
+            moveHeadRejectionCount[head.id] = count
+            guard isTerminal || count >= 3 else {
+                moveInFlightHead?.attempts = max(0, inFlight.attempts - 1)
+                return true
+            }
+            Logger(subsystem: "ai.paios.personal.phase0", category: "move")
+                .error("Quarantined rejected move_outbox head id=\(head.id, privacy: .public) operation=\(requestOperation, privacy: .public) error_code=\(errorCode, privacy: .public) attempts=\(count)")
+            try dequeueMoveEvent(id: head.id, identity: identity, recordAmbiguousRetries: true)
+            return true
+        }
+        guard ["ride_control", "nav_route", "nav_control", "ride_feedback", "move_ack"].contains(operation) else { return false }
         guard let binding = centralConsumer.binding,
               try packet.fields.value("session_id", as: String.self) == binding.sessionID else { throw CentralTextError.invalidPacket }
         if operation == "move_ack" {
             let id = try packet.fields.value("lifecycle_id", as: String.self)!
             let identity = try careIdentity()?.identity
             guard let pending = moveEventQueue.first(where: { $0.id == id }), pending.identity == identity else { return true }
-            if let identity { try localDatabase?.acknowledgeMoveEvent(id: id, identity: identity) }
-            moveEventQueue.removeAll { $0.id == id }
-            if moveEventQueue.isEmpty { moveEventRetry?.cancel(); moveEventRetry = nil }
-            else { publishMoveStates() }
-            publishSnapshot()
+            try dequeueMoveEvent(id: id, identity: identity, recordAmbiguousRetries: false)
             return true
         }
         if operation == "ride_feedback" {
@@ -3401,6 +3543,16 @@ actor AssistantSessionCoordinator {
                 for record in pending {
                     guard try careIdentity()?.identity == record.identity else { throw CentralTextError.contextChanged() }
                     guard moveEventQueue.contains(where: { $0.id == record.id }) else { continue }
+                    if let operation = record.operation {
+                        let sessionID = centralConsumer.binding?.sessionID
+                        if moveInFlightSessionID != sessionID {
+                            moveInFlightSessionID = sessionID
+                            moveInFlightHead = nil
+                            ambiguousMoveRejectionOperations = [:]
+                        }
+                        let attempts = (moveInFlightHead?.id == record.id ? moveInFlightHead?.attempts ?? 0 : 0) + 1
+                        moveInFlightHead = (id: record.id, operation: operation, identity: record.identity, attempts: attempts)
+                    }
                     try await publishCentralRequest(record.bytes, identity: record.identity)
                     if moveEventQueue.contains(where: { $0.id == record.id }) { break }
                 }
@@ -4071,13 +4223,49 @@ actor AssistantSessionCoordinator {
                 if operation == "ready" {
                     guard try packet.fields.value("session_id", as: String.self) == centralConsumer.binding?.sessionID else { throw CentralTextError.contextChanged() }
                     let epoch = try packet.fields.value("history_epoch", as: String.self)
-                    if let epoch, epoch != terminalState.historyEpoch {
-                        try localDatabase?.discardProductHistory(epoch: epoch)
-                        careDelivery?.cancel(); careDelivery = nil; pendingCareSafe = nil
-                        moveEventQueue = []; moveSession = MoveSession()
-                        centralConsumer.discardProductHistory()
+                    var resetPublished = false
+                    if let epoch {
+                        let reconciliation: ProductHistoryReconciliation
+                        if let localDatabase {
+                            reconciliation = try localDatabase.reconcileProductHistory(epoch: epoch)
+                        } else {
+                            let didDiscard = terminalState.historyEpoch != nil && epoch != terminalState.historyEpoch
+                            reconciliation = ProductHistoryReconciliation(
+                                didDiscard: didDiscard,
+                                preservedOperationIDs: [],
+                                preservedMoveEventIDs: [],
+                                preservedMoveCheckpointIdentities: []
+                            )
+                        }
+                        if reconciliation.didDiscard {
+                            if let pending = pendingCareSafe, reconciliation.preservedOperationIDs.contains(pending.controlID) {
+                                // Current-launch pre-ready care acknowledgment survives initial v5 cleanup.
+                            } else {
+                                careDelivery?.cancel(); careDelivery = nil; pendingCareSafe = nil; careSafeStatus = nil
+                            }
+                            if let owner = moveSessionOwner, reconciliation.preservedMoveCheckpointIdentities.contains(owner) {
+                                moveEventQueue.removeAll { !reconciliation.preservedMoveEventIDs.contains($0.id) }
+                                if let inFlight = moveInFlightHead, !moveEventQueue.contains(where: { $0.id == inFlight.id }) {
+                                    moveInFlightHead = nil
+                                }
+                            } else {
+                                moveCheckpointTask?.cancel(); moveCheckpointTask = nil
+                                moveEventRetry?.cancel(); moveEventRetry = nil
+                                moveEventQueue = []; moveSession = MoveSession()
+                                moveCheckpointLoaded = false; moveSessionOwner = nil
+                                moveInFlightSessionID = nil; moveInFlightHead = nil
+                                ambiguousMoveRejectionOperations = [:]; moveHeadRejectionCount = [:]
+                                await moveSensors?.stop()
+                            }
+                            centralConsumer.discardProductHistory()
+                            resetPublished = true
+                        }
                     }
                     terminalState.applyHistoryEpoch(epoch)
+                    if resetPublished {
+                        publishSnapshot()
+                        centralObserver?(centralConsumer)
+                    }
                     acknowledgedAppearanceVersion = nil; appearanceAcknowledgementID = nil
                     terminalState.attach()
                     try await publishCentralRequest(AssistantCentralTextWire.encode("avatar_sync", fields: [:]))
@@ -4136,11 +4324,15 @@ actor AssistantSessionCoordinator {
                    (try? packet.fields.value("call_id", as: String.self)) == centralConsumer.call.id,
                    operation == "call_playback_reset",
                    (try? packet.fields.value("target", as: String.self)) == "avatar" {
+                    // The gateway has moved the unheard rest of the reply to call audio; an avatar OFF may leave now.
+                    videoOffHandoff?.yield()
                     await artc?.flushPlayback()
                 }
                 try finishCareSafeDelivery()
                 scheduleCentralTextRecovery()
             } catch {
+                Logger(subsystem: "ai.paios.personal.phase0", category: "central")
+                    .error("Central packet rejected operation=\(operation ?? "unknown", privacy: .public) error=\(String(describing: error), privacy: .public)")
                 #if DEBUG
                 print("PAIOS_CENTRAL_PACKET_REJECTED error=\(String(reflecting: error))")
                 #endif

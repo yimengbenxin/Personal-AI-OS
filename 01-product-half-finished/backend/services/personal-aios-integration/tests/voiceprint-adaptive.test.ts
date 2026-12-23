@@ -273,3 +273,10 @@ test('the same phone microphone uses one line for video, voice and payment',asyn
   const other=await f.registry.identify(probe,{...scope,microphone_id:'headset',mode:'payment',channel:'phone_app',speech_ms:1500,observed_at:at});
   assert.equal(other.kind==='owner'&&other.band,'verified');
 });
+
+test('P1-4: cold-start matchCallAnchor with scope falls back to call_anchor threshold without crashing before state loads',async t=>{
+  const f=await fixture(t),fresh=f.open();
+  const scope={principal_id:'owner',device_id:'phone-1',microphone_id:'phone-mic'},anchor=axis();
+  assert.equal(fresh.matchCallAnchor(anchor,{anchor,speech_ms:1500,channel:'call',scope}).kind,'owner');
+  assert.equal(fresh.matchCallAnchor(axis(.2,1),{anchor,speech_ms:1500,channel:'call',scope}).kind,'unknown');
+});

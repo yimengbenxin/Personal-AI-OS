@@ -136,16 +136,6 @@ async def classify_call_intent(text):
     return result
 
 
-async def search_front_web(query):
-    """Read public search results through Hermes' configured native backend, without an agent."""
-    from aiohttp import web
-    from tools.web_tools import web_search_tool
-    result = json.loads(await asyncio.to_thread(web_search_tool, query))
-    if not result.get("success"):
-        raise web.HTTPBadGateway(text="native web search failed")
-    return result
-
-
 def measured_tool_callback(run_id, callback):
     """Publish tool boundaries without arguments, results or another execution owner."""
     def measured(event_type, tool_name=None, *args, **kwargs):
@@ -161,7 +151,7 @@ def activity_session_state(db, session_id):
     """Compression ends a transcript segment; only its current native tip owns task lifetime."""
     session = db.resolve_resume_session_id(session_id)
     row = db.get_session(session)
-    return {key: row[key] for key in ('id', 'ended_at', 'end_reason')}
+    return None if row is None else {key: row[key] for key in ('id', 'ended_at', 'end_reason')}
 
 
 def mirror_front_turn(db, body):
@@ -324,10 +314,7 @@ async def _serve_native_api():
             if not token or not hmac.compare_digest(request.headers.get('Authorization', ''), 'Bearer ' + token):
                 raise web.HTTPUnauthorized(text='MODEL_SETTINGS_SERVICE_AUTH_REQUIRED')
             fact = await request.json()
-            allowed = {'run_id', 'session_id', 'request_id', 'role', 'attempt_id', 'environment', 'profile', 'revision',
-                'provider_id', 'model_id', 'base_url', 'captured_at', 'input_tokens', 'output_tokens', 'cost', 'status', 'original_usage',
-                'provider_usage', 'fallback_reason', 'first_chunk_ms', 'reasoning_effort', 'thinking'}
-            if not isinstance(fact, dict) or set(fact) - allowed or len(json.dumps(fact)) > 16384:
+            if not isinstance(fact, dict) or len(json.dumps(fact)) > 16384:
                 raise web.HTTPBadRequest(text='MODEL_USAGE_FIELDS_INVALID')
             run_id = fact.get('run_id')
             source = self._run_statuses.get(run_id)
@@ -345,6 +332,8 @@ async def _serve_native_api():
         def _http_route_table(self):
             def tracked(handler):
                 async def run(request):
+                    if (blocked := self._check_auth(request) or self._draining_response()) is not None:
+                        return blocked
                     self._model_settings_aux = getattr(self, '_model_settings_aux', 0) + 1
                     try:
                         return await handler(request)
@@ -359,8 +348,13 @@ async def _serve_native_api():
                 ("POST", "/v1/paios/child-export", self.export_child),
                 ("POST", "/v1/paios/call-intent", tracked(self.classify_call)),
                 ("POST", "/v1/paios/auxiliary", tracked(self.auxiliary)),
-                ("POST", "/v1/paios/front-search", tracked(self.search_front)),
                 ("POST", "/v1/paios/front-turn", self.mirror_front)]
+
+        def _draining_response(self):
+            if getattr(self, '_model_settings_activating', False):
+                return web.json_response({'error': {'message': 'Model settings activation in progress; retry shortly.',
+                    'type': 'server_error', 'code': 'model_settings_activating'}}, status=503, headers={'Retry-After': '1'})
+            return super()._draining_response()
 
         from jsonschema import Draft202012Validator as _Validator
         _contract = json.loads((Path(__file__).resolve().parents[3] / 'capability/contracts/child-export.v1.schema.json').read_text())
@@ -371,7 +365,12 @@ async def _serve_native_api():
             if denied is not None:
                 return denied
             db = await self._ensure_session_db_async()
-            return web.json_response({'session': await asyncio.to_thread(activity_session_state, db, request.match_info['session_id'])})
+            if db is None:
+                raise web.HTTPServiceUnavailable(text='native session database unavailable')
+            session = await asyncio.to_thread(activity_session_state, db, request.match_info['session_id'])
+            if session is None:
+                raise web.HTTPNotFound(text='session not found')
+            return web.json_response({'session': session})
 
         async def export_child(self, request):
             denied = self._check_auth(request)
@@ -463,24 +462,15 @@ async def _serve_native_api():
             print(json.dumps({"hermes_stage": "front_turn", **result}), flush=True)
             return web.json_response(result)
 
-        async def search_front(self, request):
-            denied = self._check_auth(request)
-            if denied is not None:
-                return denied
-            body = await request.json()
-            return web.json_response(await search_front_web(body["query"]))
-
         async def classify_call(self, request):
-            denied = self._check_auth(request)
-            if denied is not None:
+            if (denied := self._check_auth(request)) is not None:
                 return denied
             body = await request.json()
             with auxiliary_execution(self, body, 'call.intent'):
                 return web.json_response(await classify_call_intent(body["text"]))
 
         async def auxiliary(self, request):
-            denied = self._check_auth(request)
-            if denied is not None:
+            if (denied := self._check_auth(request)) is not None:
                 return denied
             from agent.auxiliary_client import async_call_llm
             body = await request.json()
@@ -488,8 +478,7 @@ async def _serve_native_api():
                 response = await async_call_llm(task='call_intent', messages=body['messages'], timeout=20)
             return web.json_response({'text': response.choices[0].message.content})
         async def analyze_frame(self, request):
-            denied = self._check_auth(request)
-            if denied is not None:
+            if (denied := self._check_auth(request)) is not None:
                 return denied
             body = await request.json()
             with auxiliary_execution(self, body, 'auxiliary.vision'):

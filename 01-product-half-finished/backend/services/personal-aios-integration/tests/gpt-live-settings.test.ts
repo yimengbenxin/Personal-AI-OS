@@ -12,7 +12,7 @@ import type {IncomingMessage} from 'node:http';
 import {ModelSettingsAuthority} from '../src/model-settings.ts';
 import {modelSettingsPage} from '../src/model-settings-view.ts';
 import {validateModelSnapshot,type ModelSnapshot} from '../src/model-settings-contract.ts';
-import {resolveCallModel} from '../src/voice/model-selection.ts';
+import {resolveCallFront} from '../src/voice/model-selection.ts';
 
 type ProbeSocket={send(data:string):void;terminate():void;on(event:'message',listener:(raw:unknown)=>void):ProbeSocket};
 type ProbeWebSocketServer={address():AddressInfo|string|null;clients:Set<ProbeSocket>;
@@ -70,27 +70,45 @@ test('model-settings pages preserve the Live provider and call.voice fields as o
   assert.ok(!JSON.stringify(page).includes('fixture-only-key'));
 });
 
-test('call model resolution stays on effective settings through pending edits and key rotation, then adopts the acknowledged revision',async t=>{
-  const {authority}=authorityFixture(t,async()=>{});assert.equal(resolveCallModel(authority),undefined,'empty authority has no call model');
+test('call front selection binds effective settings through pending edits and key rotation',async t=>{
+  const {authority}=authorityFixture(t,async()=>{}),policy={instructions:'Fixture.'};
+  assert.throws(()=>resolveCallFront(authority,policy),{code:'MODEL_SETTINGS_CALL_ROLE_UNAVAILABLE',status:409});
   authority.bootstrap(liveSnapshot(),{'live-key':'fixture-key-A'});
-  const initial=resolveCallModel(authority);assert.deepEqual(initial,{destination:liveSnapshot().providers[0],model:'gpt-live-1',voice:'cedar',
-    baseURL:'https://api.openai.com/v1',apiKey:'fixture-key-A',egress_proxy:'https://proxy.example:8443'});
+  const initial=resolveCallFront(authority,policy),open=()=>initial.create({instructions:'Fixture.',onEvent:()=>{}});
+  const first=open();assert.deepEqual(first.soundVoice,{model:'gpt-live-1',voice:'cedar'});first.close();
+  assert.equal(initial.vision,false);assert.equal(initial.fallback,undefined,'disabled or absent Qwen is never a fallback');
   const changed=liveSnapshot().roles[0]!;
   const route=authority.draft(actor,{expected_revision:1,roles:[{...changed,parameters:{voice:'marin'}}]});
   authority.commitDraft(actor,route.draft_id,'stage-route');
   const key=authority.keyDraft(actor,{expected_revision:2,credential_ref:'live-key',key:'fixture-key-B'});
   authority.commitDraft(actor,key.draft_id,'stage-key');
-  assert.deepEqual(authority.read().groups.brain,{desired:3,effective:1,status:'pending',error:null});
-  assert.deepEqual(resolveCallModel(authority),initial,'in-flight calls use only the effective route and credential generation');
+  assert.equal(resolveCallFront(authority,policy).revision,1);
   await authority.activateIdle('brain',true);
-  assert.deepEqual(authority.read().groups.brain,{desired:3,effective:3,status:'effective',error:null});
-  assert.deepEqual(resolveCallModel(authority),{...initial,voice:'marin',apiKey:'fixture-key-B'});
+  const next=resolveCallFront(authority,policy),front=next.create({instructions:'Fixture.',onEvent:()=>{}});
+  assert.equal(next.revision,3);assert.deepEqual(front.soundVoice,{model:'gpt-live-1',voice:'marin'});front.close();
+  const pinned=open();assert.deepEqual(pinned.soundVoice,{model:'gpt-live-1',voice:'cedar'});pinned.close();
 });
 
-test('absent or disabled call.voice does not inherit a model, provider or voice',t=>{
+test('enabled Qwen fallback retains the call revision after credential rotation',async t=>{
+  const {authority}=authorityFixture(t,async()=>{}),snapshot=liveSnapshot();
+  snapshot.providers.push({id:'qwen',display_name:'Qwen fixture',wire_protocol:'dashscope_realtime',base_url:'wss://fixture.invalid/realtime',
+    region:'cn-beijing',credential_ref:'live-key',models:[{id:'fixture-qwen',purpose:'realtime_voice',dialect:'nested-audio',transcription_model:'fixture-asr'}]});
+  snapshot.roles.push({id:'call.qwen',profile:'owner',provider_ref:'qwen',model_id:'fixture-qwen',parameters:{voice:'fixture-voice'},ordered_fallbacks:[],activation_boundary:'brain_idle'});
+  authority.bootstrap(snapshot,{'live-key':'fixture-key-A'});
+  const selected=resolveCallFront(authority,{instructions:'Fixture.'});
+  const key=authority.keyDraft(actor,{expected_revision:1,credential_ref:'live-key',key:'fixture-key-B'});
+  authority.commitDraft(actor,key.draft_id,'rotate');await authority.activateIdle('brain',true);
+  assert.equal(authority.read().groups.brain.effective,2);
+  const fallback=selected.fallback!.create({instructions:'Fixture.',onEvent:()=>{}});
+  assert.deepEqual(fallback.soundVoice,{model:'fixture-qwen',voice:'fixture-voice'});fallback.close();
+});
+
+test('both call roles unavailable is an explicit selection error',t=>{
   const {authority}=authorityFixture(t);authority.bootstrap({providers:liveSnapshot().providers,roles:[{
     id:'call.voice',profile:'owner',disabled:true,parameters:{},ordered_fallbacks:[],activation_boundary:'brain_idle'}]});
-  assert.equal(resolveCallModel(authority),undefined);
+  assert.throws(()=>resolveCallFront(authority,{instructions:'Fixture.'}),{code:'MODEL_SETTINGS_CALL_ROLE_UNAVAILABLE',status:409});
+  const missing=authorityFixture(t).authority;missing.bootstrap(liveSnapshot());
+  assert.throws(()=>resolveCallFront(missing,{instructions:'Fixture.'}),{code:'MODEL_SETTINGS_CALL_ROLE_UNAVAILABLE',status:409});
 });
 
 test('Live connection probe uses a verified local TLS WebSocket and session.started only',async t=>{

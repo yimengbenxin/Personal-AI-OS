@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {TEST_HANG_TIMEOUT_MS} from './support/harness.ts';
 import assert from 'node:assert/strict';
 import {promises as fs} from 'node:fs';
 import {join} from 'node:path';
@@ -94,7 +95,7 @@ test('source end publication does not wait for an in-flight cold upload',async t
   const tick=f.archive.maintenance(1,mature);await entered.promise;
   const live=await f.add('live');let timer:ReturnType<typeof setTimeout>|undefined;
   try{await Promise.race([f.archive.endSession(live.event.raw_ref,'call_hangup'),
-    new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('SOURCE_END_BLOCKED_BY_COLD_UPLOAD')),60000);})]);
+    new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('SOURCE_END_BLOCKED_BY_COLD_UPLOAD')),TEST_HANG_TIMEOUT_MS);})]);
     assert.equal(JSON.parse(Buffer.from(await f.storage.read('session-ends',live.event.raw_ref.slice(3))).toString()).ended_by,'call_hangup');
   }finally{clearTimeout(timer);release.resolve();await tick;}
 });

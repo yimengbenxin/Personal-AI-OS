@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: core
+ * responsibility: Parse activity cards and render a prioritized glasses HUD line.
+ * invariants: Running and waiting cards accrue elapsed time and competing ride, navigation or payment states suppress the line.
+ * forbidden: Do not show duplicate legacy progress while activity is visible.
+ * entry_usage: Pass activityLine(state, screen, wallNow, now) to activityLineView(context, line) when present.
+ */
 package com.personalaios.glasses
 
 import android.content.Context

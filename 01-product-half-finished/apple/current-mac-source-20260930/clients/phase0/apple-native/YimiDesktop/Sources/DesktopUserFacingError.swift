@@ -9,12 +9,21 @@ import LocalAuthentication
         if let error = error as? DesktopCallError { return error.errorDescription! }
         if let error = error as? DesktopComposer.InputError { return error.errorDescription! }
         if let error = error as? DesktopPairingError { return error.errorDescription! }
-        if let error = error as? DesktopPairingCameraError { return error.errorDescription! }
+        if let error = error as? AndroidHostError {
+            switch error {
+            case .unavailable(let reason): return reason
+            case .verification: return error.errorDescription!
+            case .command: return "安卓手机后台操作失败，请重试。"
+            }
+        }
         if let error = error as? CentralVoiceprintFailure { return code(error.code) }
         if let error = error as? LAError {
             switch error.code {
             case .userCancel, .systemCancel, .appCancel: return "已取消 Touch ID，这次没有提交确认。"
-            case .biometryNotAvailable, .biometryNotEnrolled, .biometryLockout: return "Touch ID 暂不可用，请在这台 Mac 的系统设置中检查后重试。"
+            case .biometryNotAvailable:
+                return "这台 Mac 当前没有可用的 Touch ID（如台式 Mac 或合盖模式），请改在 iPhone 上确认，或连接带触控 ID 的键盘后重试。"
+            case .biometryNotEnrolled, .biometryLockout:
+                return "Touch ID 暂不可用，请在这台 Mac 的系统设置中检查后重试。"
             default: return "Touch ID 未通过，这次没有提交确认，请重试。"
             }
         }

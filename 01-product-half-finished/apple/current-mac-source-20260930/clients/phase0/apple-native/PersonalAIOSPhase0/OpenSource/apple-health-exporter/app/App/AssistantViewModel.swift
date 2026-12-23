@@ -19,6 +19,21 @@ final class AssistantViewModel: ObservableObject {
     @Published private(set) var ownerProjectionIdentity: String?
     @Published private(set) var notificationOpenURL: URL?
     @Published private(set) var notificationOpenRevision: UInt64 = 0
+    private var watchPaired = false
+    private var voiceEnrollmentPageGeneration: UInt64 = 0
+    private var voiceEnrollmentPageVisible = false
+    private var pendingVoiceEnrollmentPause = false
+
+    func consumeNotificationOpenURL() -> URL? {
+        defer { notificationOpenURL = nil }
+        return notificationOpenURL
+    }
+
+    func setWatchPaired(_ paired: Bool) {
+        guard watchPaired != paired else { return }
+        watchPaired = paired
+        syncStandbyCredentialAccess()
+    }
     private var answeringQuestion = false
     private var answeredQuestion: AssistantQuestionSelection?
     let payment: YimiPaymentModel
@@ -82,6 +97,14 @@ final class AssistantViewModel: ObservableObject {
               ownerSessionIdentity.matches(identity) else { return nil }
         return sessionSnapshot?.rideFeedback
     }
+    @Published private(set) var activeNavigation: NavRoute?
+    private var autoOpenedNavID: String?
+
+    func openActiveNavigationInAmap() {
+        guard let route = activeNavigation, let url = AmapNavigationHandoff.routeURL(for: route) else { return }
+        UIApplication.shared.open(url)
+    }
+
     @Published private(set) var mediaPermissions =
         AssistantMediaPermissionSnapshot.initial
     @Published private(set) var locationPermission:
@@ -91,7 +114,13 @@ final class AssistantViewModel: ObservableObject {
     @Published private(set) var cameraRequestCamera = "back"
     @Published private(set) var cameraRequestVisible = false
     func endCameraRequest() async { await coordinator.endCameraRequest() }
-    func sceneActivityChanged(_ active: Bool) async { await coordinator.setAppActive(active) }
+    func sceneActivityChanged(_ active: Bool) async {
+        if active {
+            syncStandbyCredentialAccess()
+            reconcilePendingQwenRetry()
+        }
+        await coordinator.setAppActive(active)
+    }
     @Published private(set) var cameraEnabled = false
     @Published private(set) var videoCallRequested = false
     @Published private(set) var microphoneEnabled = false
@@ -441,6 +470,8 @@ final class AssistantViewModel: ObservableObject {
     private var projectedSessionGeneration: UInt64?
     private var pendingPromptIDs = Set<String>()
 
+    private let openURL: (URL, @escaping @MainActor (Bool) -> Void) -> Void
+
     init(
         coordinator: AssistantSessionCoordinator? = nil,
         permissionProvider: any MediaPermissionProviding =
@@ -451,6 +482,12 @@ final class AssistantViewModel: ObservableObject {
         networkMonitor: (any AssistantNetworkPathMonitoring)? = nil,
         notificationCenter: AssistantNotificationCenter? = nil,
         videoPreviewModel: AssistantVideoPreviewModel? = nil,
+        qwenDatabase: AssistantLocalOperationDatabase? = nil,
+        openURL: @escaping (URL, @escaping @MainActor (Bool) -> Void) -> Void = { url, completion in
+            UIApplication.shared.open(url, options: [:], completionHandler: { opened in
+                Task { @MainActor in completion(opened) }
+            })
+        },
         startupWarning: String? = nil
     ) {
         let resolvedVideoPreviewModel =
@@ -466,6 +503,8 @@ final class AssistantViewModel: ObservableObject {
         self.payment = YimiPaymentModel(notifications: self.notificationCenter,
             timeout: (Bundle.main.object(forInfoDictionaryKey: "PaymentResponseTimeoutSeconds") as? NSNumber)?.doubleValue)
         self.videoPreviewModel = resolvedVideoPreviewModel
+        self.qwenOutbox = qwenDatabase
+        self.openURL = openURL
         self.startupWarning = startupWarning
 
         if let coordinator {
@@ -534,7 +573,12 @@ final class AssistantViewModel: ObservableObject {
                         self?.call = CentralCall(); self?.voiceTurn = CentralVoiceTurn()
                         self?.errands = []; self?.activities = []; self?.ambientReplies = []
                         self?.questionCard = nil; self?.careCheckins = []; self?.centralMemoryProposals = []
+                        self?.careAnswering = false; self?.careOutcome = nil
+                        self?.activeNavigation = nil; self?.autoOpenedNavID = nil
                         self?.centralPresentation = nil
+                        self?.notificationOpenURL = nil
+                        self?.clearPendingQwenRetry()
+                        self?.qwenHandedOff.removeAll()
                     }
                     self?.terminalState = state
                     self?.syncAmbientLocation()
@@ -725,9 +769,17 @@ final class AssistantViewModel: ObservableObject {
         apply(await coordinator.presentationSnapshot())
     }
 
+    private struct PendingQwenRetry: Equatable {
+        let identity: String
+        let pending: QwenHandoff.Pending
+        let url: URL
+    }
+
     private var qwenHandedOff = Set<Data>()
     /// Set when iOS refused the automatic hand-off; the result card then offers a one-tap retry.
     @Published private(set) var qwenPendingURL: URL?
+    private var pendingQwenRetry: PendingQwenRetry?
+    private var qwenRetryExpiryTask: Task<Void, Never>?
 
     private var qwenOutbox: AssistantLocalOperationDatabase?
     private var qwenSubmitting = false
@@ -739,25 +791,83 @@ final class AssistantViewModel: ObservableObject {
         return database
     }
 
-    private func handOffToQwenIfNeeded(_ presentation: CentralTextPresentation, identity: String?) {
+    var canRetryQwen: Bool { canRetryQwen(at: Date()) }
+
+    func canRetryQwen(at now: Date) -> Bool {
+        guard qwenPendingURL != nil, let retry = pendingQwenRetry else { return false }
+        return isValidQwenRetry(retry, at: now)
+    }
+
+    func reconcilePendingQwenRetry(at now: Date = Date()) {
+        _ = validPendingQwenRetry(at: now)
+    }
+
+    private func isValidQwenRetry(_ retry: PendingQwenRetry, at now: Date) -> Bool {
+        guard ownerSessionIdentity.matches(retry.identity),
+              ownerProjectionIdentity == nil || ownerProjectionIdentity == retry.identity,
+              now.timeIntervalSince(retry.pending.createdAt) >= 0,
+              now.timeIntervalSince(retry.pending.createdAt) <= QwenHandoff.validity else { return false }
+        return (try? qwenDatabase().hasPendingQwenHandoff(identity: retry.identity, nonce: retry.pending.nonce, now: now)) == true
+    }
+
+    private func validPendingQwenRetry(at now: Date = Date()) -> PendingQwenRetry? {
+        guard let retry = pendingQwenRetry, isValidQwenRetry(retry, at: now) else {
+            clearPendingQwenRetry()
+            return nil
+        }
+        return retry
+    }
+
+    private func clearPendingQwenRetry() {
+        qwenRetryExpiryTask?.cancel(); qwenRetryExpiryTask = nil
+        pendingQwenRetry = nil
+        if qwenPendingURL != nil { qwenPendingURL = nil }
+    }
+
+    private func retainPendingQwenRetry(_ retry: PendingQwenRetry, now: Date = Date()) {
+        pendingQwenRetry = retry
+        qwenPendingURL = retry.url
+        qwenRetryExpiryTask?.cancel()
+        let remaining = retry.pending.createdAt.addingTimeInterval(QwenHandoff.validity).timeIntervalSince(now)
+        guard remaining > 0 else { clearPendingQwenRetry(); return }
+        qwenRetryExpiryTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(remaining))
+            guard !Task.isCancelled else { return }
+            self?.reconcilePendingQwenRetry()
+        }
+    }
+
+    func handOffToQwenIfNeeded(_ presentation: CentralTextPresentation, identity: String?, now: Date = Date()) {
         guard let task = QwenHandoff.split(presentation.text).task, let identity, ownerSessionIdentity.matches(identity),
               !qwenHandedOff.contains(presentation.packet.bytes) else { return }
         do {
             guard let sourceID = try presentation.packet.fields.value("processed_event_id", as: String.self),
-                  let pending = try qwenDatabase().preserveQwenHandoff(identity: identity, sourceID: sourceID),
+                  let pending = try qwenDatabase().preserveQwenHandoff(identity: identity, sourceID: sourceID, now: now),
                   let url = QwenHandoff.runURL(task: task, nonce: pending.nonce) else { return }
             qwenHandedOff.insert(presentation.packet.bytes)
-            openQwen(url)
+            launchQwen(PendingQwenRetry(identity: identity, pending: pending, url: url), at: now)
         } catch { lastError = Self.message(for: error) }
     }
 
-    func openQwen(_ url: URL? = nil) {
-        guard let url = url ?? qwenPendingURL else { return }
-        UIApplication.shared.open(url) { [weak self] opened in
+    func openQwen(at now: Date = Date()) {
+        guard let retry = validPendingQwenRetry(at: now) else { return }
+        launchQwen(retry, at: now)
+    }
+
+    private func launchQwen(_ retry: PendingQwenRetry, at now: Date) {
+        guard isValidQwenRetry(retry, at: now) else { clearPendingQwenRetry(); return }
+        openURL(retry.url) { [weak self] opened in
 #if DEBUG
             print("PAIOS_QWEN_HANDOFF opened", opened, "state=\(UIApplication.shared.applicationState.rawValue)")
 #endif
-            self?.qwenPendingURL = opened ? nil : url
+            guard let self else { return }
+            if opened {
+                if self.pendingQwenRetry == retry { self.clearPendingQwenRetry() }
+            } else if self.isValidQwenRetry(retry, at: now) {
+                self.retainPendingQwenRetry(retry, now: now)
+            } else if self.pendingQwenRetry == retry {
+                self.clearPendingQwenRetry()
+            }
         }
     }
 
@@ -774,6 +884,7 @@ final class AssistantViewModel: ObservableObject {
                 }
                 return
             }
+            clearPendingQwenRetry()
             if canStart { await start() }
             await sendPendingQwenReply()
         } catch { lastError = Self.message(for: error) }
@@ -966,6 +1077,18 @@ final class AssistantViewModel: ObservableObject {
         syncAmbientLocation()
     }
 
+    private func syncStandbyCredentialAccess() {
+        let standby = ambientLocation.navigationStandby || (sessionSnapshot?.moveActive == true) || activeNavigation != nil || watchPaired
+        guard UIApplication.shared.applicationState == .active, navigationCredentialAccess != standby else { return }
+        do {
+            try KeychainRealtimeDevicePairingStore().setNavigationStandbyAccess(enabled: standby)
+            try KeychainE2EERecipientKeyStore().setNavigationStandbyAccess(enabled: standby)
+            navigationCredentialAccess = standby
+        } catch {
+            lastError = "后台连接凭据未就绪：" + Self.message(for: error)
+        }
+    }
+
     /// One sensor owner union: 随身模式, or paired glasses with Always, subject to the existing sharing choice.
     private func syncAmbientLocation() {
         let consent = coordinator.locationChoice().version
@@ -973,16 +1096,7 @@ final class AssistantViewModel: ObservableObject {
             glassesPaired: glassesPaired, locationEnabled: locationEnabled, consent: consent,
             report: { [weak self] fix, moved, lost in self?.ambientFix(fix, moved: moved, lost: lost, consent: consent) },
             reconnect: { [weak self] in Task { await self?.resumeNavigationStandby() } })
-        let standby = ambientLocation.navigationStandby
-        if UIApplication.shared.applicationState == .active, navigationCredentialAccess != standby {
-            do {
-                try KeychainRealtimeDevicePairingStore().setNavigationStandbyAccess(enabled: standby)
-                try KeychainE2EERecipientKeyStore().setNavigationStandbyAccess(enabled: standby)
-                navigationCredentialAccess = standby
-            } catch {
-                lastError = "后台连接凭据未就绪：" + Self.message(for: error)
-            }
-        }
+        syncStandbyCredentialAccess()
         Task { await coordinator.setNavigationStandby(ambientLocation.navigationStandby) }
     }
 
@@ -1147,13 +1261,65 @@ final class AssistantViewModel: ObservableObject {
 
     // MARK: 录入我的声音 / 确认是我
 
+    func enterVoiceEnrollmentPage() -> UInt64 {
+        voiceEnrollmentPageVisible = true
+        voiceEnrollmentPageGeneration &+= 1
+        pendingVoiceEnrollmentPause = false
+        return voiceEnrollmentPageGeneration
+    }
+
+    private func isCurrentVoiceEnrollmentPage(_ generation: UInt64?) -> Bool {
+        guard let generation else { return true }
+        return voiceEnrollmentPageVisible && voiceEnrollmentPageGeneration == generation
+    }
+
+    func requestVoiceEnrollmentPauseOnExit(generation: UInt64? = nil) {
+        guard generation == nil || generation == voiceEnrollmentPageGeneration else { return }
+        voiceEnrollmentPageVisible = false
+        voiceEnrollmentPageGeneration &+= 1
+        Task { await coordinator.invalidateVoiceEnrollmentOnExit() }
+        if voiceEnrollmentBusy {
+            pendingVoiceEnrollmentPause = true
+        } else if voiceEnrollment.phase == .collecting {
+            Task { _ = await self.controlVoiceEnrollment("pause") }
+        }
+    }
+
     @discardableResult
-    func controlVoiceEnrollment(_ action: String) async -> Bool {
+    func restartVoiceEnrollment(generation: UInt64? = nil) async -> Bool {
+        guard isCurrentVoiceEnrollmentPage(generation),
+              await controlVoiceEnrollment("discard", generation: generation),
+              isCurrentVoiceEnrollmentPage(generation) else { return false }
+        return await controlVoiceEnrollment("start", generation: generation)
+    }
+
+    @discardableResult
+    func controlVoiceEnrollment(_ action: String, generation: UInt64? = nil) async -> Bool {
+        let opening = action == "start" || action == "resume"
+        if opening, !isCurrentVoiceEnrollmentPage(generation) { return false }
         guard !voiceEnrollmentBusy else { return false }
+        if opening { pendingVoiceEnrollmentPause = false }
         voiceEnrollmentBusy = true; voiceEnrollmentError = nil
-        defer { voiceEnrollmentBusy = false }
-        do { try await coordinator.voiceEnrollmentControl(action == "read" ? "status" : action); return true }
-        catch { voiceEnrollmentError = Self.voiceprintMessage(error); return false }
+        var succeeded = false
+        defer {
+            voiceEnrollmentBusy = false
+            if pendingVoiceEnrollmentPause {
+                pendingVoiceEnrollmentPause = false
+                if (succeeded && opening) || voiceEnrollment.phase == .collecting {
+                    Task { _ = await self.controlVoiceEnrollment("pause") }
+                }
+            }
+        }
+        do {
+            try await coordinator.voiceEnrollmentControl(action == "read" ? "status" : action)
+            succeeded = true
+            return true
+        } catch AssistantSessionCoordinatorError.superseded {
+            return false
+        } catch {
+            voiceEnrollmentError = Self.voiceprintMessage(error)
+            return false
+        }
     }
 
     /// Reads the owner's voiceprint status (the 她了解你 page asks when it appears).
@@ -1385,6 +1551,7 @@ final class AssistantViewModel: ObservableObject {
         centralSnapshot = consumer
         ownerProjectionIdentity = ownerSessionIdentity.matches(consumer.ownerPairingIdentity) ? consumer.ownerPairingIdentity : nil
         clearCallPortraitForOwner(ownerProjectionIdentity)
+        reconcilePendingQwenRetry()
         centralStatus = consumer.status
         voiceTurn = consumer.voiceTurn
         if consumer.call.isActive, consumer.call.id != portraitCallID {
@@ -1468,6 +1635,7 @@ final class AssistantViewModel: ObservableObject {
         let questionChanged = questionCard?.id != newQuestion?.id
         ownerProjectionIdentity = currentOwner ? identity : nil
         clearCallPortraitForOwner(ownerProjectionIdentity)
+        reconcilePendingQwenRetry()
         questionCard = newQuestion
         // nil is a transient reset, not an authoritative cancellation of the owner's reminders.
         if let reminders = owner.reminders, let identity, currentOwner {
@@ -1588,6 +1756,22 @@ final class AssistantViewModel: ObservableObject {
         callFailure = snapshot.callFailure.map { Self.message(forCode: $0, fallbackMessage: $0) }
         isDialing = snapshot.isDialing
         videoCallRequested = snapshot.videoCallRequested
+        if activeNavigation != snapshot.activeNavigation { activeNavigation = snapshot.activeNavigation }
+        if previous?.moveActive != snapshot.moveActive || previous?.activeNavigation != snapshot.activeNavigation {
+            syncStandbyCredentialAccess()
+        }
+        if let route = snapshot.activeNavigation {
+            if autoOpenedNavID != route.nav_id {
+                autoOpenedNavID = route.nav_id
+                if UIApplication.shared.applicationState == .active,
+                   let url = AmapNavigationHandoff.routeURL(for: route),
+                   UIApplication.shared.canOpenURL(url) {
+                    UIApplication.shared.open(url)
+                }
+            }
+        } else {
+            autoOpenedNavID = nil
+        }
         let state = snapshot.state
         if let generation = snapshot.sessionGeneration, generation != projectedSessionGeneration {
             projectedSessionGeneration = generation
@@ -1628,6 +1812,7 @@ final class AssistantViewModel: ObservableObject {
             else {
                 gatewayReconnect?.cancel(); gatewayReconnect = nil
                 YimiAvatarStore.shared.bind(nil)
+                clearPendingQwenRetry()
             }
             lastError = Self.message(forCode: code)
         } else if snapshot.pendingStopRecoveryFailed {

@@ -23,11 +23,17 @@ legacyGatewayOrigin = canonicalOrigin(legacyGatewayOrigin)
 // Secret values stay in generated build outputs. Prefer a file path to keep the key out of process arguments.
 def amapKey = providers.gradleProperty("amapAndroidKey").orElse(providers.environmentVariable("AMAP_ANDROID_KEY"))
         .orElse(providers.environmentVariable("AMAP_ANDROID_KEY_FILE").map { new File(it).text.trim() }).orElse("").get().trim()
+def buildCommit = providers.exec {
+    workingDir rootProject.projectDir
+    commandLine "git", "rev-parse", "--verify", "HEAD"
+    ignoreExitValue = true
+}.standardOutput.asText.get().trim()
 android {
     namespace "com.personalaios.glasses"
     compileSdk 35
     defaultConfig {
         manifestPlaceholders["AMAP_ANDROID_KEY"] = amapKey
+        buildConfigField "String", "PAIOS_BUILD_COMMIT", groovy.json.JsonOutput.toJson(buildCommit)
         buildConfigField "boolean", "AMAP_CONFIGURED", (!amapKey.isEmpty()).toString()
         buildConfigField "String", "PAIOS_GATEWAY_ORIGIN", groovy.json.JsonOutput.toJson(gatewayOrigin)
         buildConfigField "String", "PAIOS_LEGACY_GATEWAY_ORIGIN", groovy.json.JsonOutput.toJson(legacyGatewayOrigin)
@@ -35,7 +41,7 @@ android {
         minSdk 32
         targetSdk 35
         versionCode 1
-        versionName "0.1.7"
+        versionName "0.1.8"
         ndk { abiFilters "arm64-v8a" }
     }
     signingConfigs {

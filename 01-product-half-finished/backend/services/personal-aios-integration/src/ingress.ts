@@ -11,7 +11,7 @@ export class UnifiedIngress {
     check(/^[a-zA-Z0-9!#$&^_.+-]+\/[a-zA-Z0-9!#$&^_.+-]+(?:;[^\r\n]+)?$/u.test(raw.mime),'INVALID_UPLOAD_MIME');
     return this.archive.archive(raw,trusted);
   }
-  async accept(raw: RawEvent, trusted: TrustedContext): Promise<ProcessedEvent> {
+  async accept(raw: RawEvent, trusted: TrustedContext, producer?:'sky_harness'): Promise<ProcessedEvent> {
     // Validate actual text/App bytes before publishing a success; preserve exact original bytes.
     let content: ProcessedEvent['content'];
     if (raw.media_type === 'text') {
@@ -37,6 +37,8 @@ export class UnifiedIngress {
         check(trusted.submission==='errand_result','ERRAND_REPLAY_CONFLICT',403);
       if(parsed!==null&&typeof parsed==='object'&&!Array.isArray(parsed)&&parsed.kind==='errand_delivery_failed')
         check(trusted.submission==='errand_result','ERRAND_DELIVERY_SOURCE_REQUIRED',403);
+      const sky=parsed!==null&&typeof parsed==='object'&&!Array.isArray(parsed)&&parsed.kind==='sky_harness_event';
+      check(sky===(producer==='sky_harness'),'SKY_HARNESS_EVENT_INVALID');
       content = {app_event: parsed};
     } else {
       await this.archive.archive(raw, trusted);

@@ -1,8 +1,4 @@
-"""Public terminal backend for broker-owned workshop namespaces.
-
-terminal.owner_out selects the platform-composed owner/build configuration.
-The SSH principal and workshop-scope service own namespace access and mounts.
-"""
+"""SSH transport and leased terminal environments for owner and builder workshops."""
 import hashlib
 import os
 from pathlib import Path
@@ -17,6 +13,17 @@ import uuid
 
 from agent.terminal_env_provider import TerminalEnvironmentProvider
 from tools.environments.base import BaseEnvironment, EnvironmentConnectionError
+
+
+def workshop_ssh_argv(config: dict) -> list[str]:
+    known_hosts = config.get('ssh_known_hosts')
+    alias = ['-o', 'HostKeyAlias=workshop'] if known_hosts else []
+    hosts = known_hosts or str(Path(pwd.getpwuid(os.getuid()).pw_dir) / '.ssh/known_hosts')
+    return ['ssh', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+            '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=5',
+            '-o', 'ServerAliveCountMax=3', '-o', 'IdentitiesOnly=yes',
+            '-o', 'GlobalKnownHostsFile=/dev/null', *alias, '-o', 'UserKnownHostsFile=' + hosts,
+            '-p', str(config.get('ssh_port', 22)), '-i', config['ssh_key'], config['ssh_user'] + '@' + config['ssh_host']]
 
 
 class WorkshopEnvironmentProvider(TerminalEnvironmentProvider):
@@ -35,7 +42,6 @@ class WorkshopEnvironmentProvider(TerminalEnvironmentProvider):
 
 
 class WorkshopEnvironment(BaseEnvironment):
-    """Use native command, CWD and background-process handling inside one lease."""
     _stdin_mode = 'heredoc'
     isolated = True
 
@@ -49,13 +55,7 @@ class WorkshopEnvironment(BaseEnvironment):
         self.scope_id = uuid.uuid4().hex
         self.home = '/tmp/hermes-workshop-' + self.scope_id
         super().__init__(cwd=self.home if cwd == '~' else cwd, timeout=timeout)
-        self.ssh = ['ssh', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
-                    '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=5',
-                    '-o', 'ServerAliveCountMax=3', '-o', 'IdentitiesOnly=yes',
-                    '-o', 'GlobalKnownHostsFile=/dev/null', '-o',
-                    'UserKnownHostsFile=' + str(Path(pwd.getpwuid(os.getuid()).pw_dir) / '.ssh/known_hosts'),
-                    '-p', str(config.get('ssh_port', 22)), '-i', config['ssh_key'],
-                    config['ssh_user'] + '@' + config['ssh_host']]
+        self.ssh = workshop_ssh_argv(config)
         self.stop = threading.Event()
         self.sync_lock = threading.Lock()
         self.lease = subprocess.Popen(self.ssh + ['workshop-scope start ' + self.scope_id],
@@ -88,8 +88,7 @@ class WorkshopEnvironment(BaseEnvironment):
         return self.ssh + ['workshop-scope exec ' + self.scope_id + ' ' + shlex.quote(command)]
 
     def _checked(self, command, *, stdin=None, timeout=30):
-        result = subprocess.run(self._argv(command), stdin=stdin, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, timeout=timeout)
+        result = subprocess.run(self._argv(command), stdin=stdin, capture_output=True, timeout=timeout)
         if result.returncode:
             raise EnvironmentConnectionError('Workshop command transport failed: ' +
                                              result.stderr.decode(errors='replace'))
@@ -164,11 +163,14 @@ class WorkshopEnvironment(BaseEnvironment):
     def cleanup(self):
         self.stop.set()
         self.heartbeat.join()
-        if not self.lease.stdin.closed:
-            self.lease.stdin.close()
-        status = self.lease.wait(timeout=25)
-        if status:
-            result = subprocess.run(self.ssh + ['workshop-scope wait ' + self.scope_id],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=40)
+        self.lease.stdin.close()
+        try:
+            waited = self.lease.wait(timeout=25)
+        except subprocess.TimeoutExpired:
+            self.lease.kill()
+            self.lease.wait()
+            waited = 1
+        if waited:
+            result = subprocess.run(self.ssh + ['workshop-scope wait ' + self.scope_id], capture_output=True, timeout=40)
             if result.returncode:
                 raise EnvironmentConnectionError('Workshop namespace destruction was not acknowledged')

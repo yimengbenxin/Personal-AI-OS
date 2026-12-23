@@ -6,7 +6,6 @@ import {canonical,digest,sha256,type ProcessedEvent} from '../src/contracts.ts';
 import {MeetingObservations} from '../src/meeting/observations.ts';
 import {MeetingSession} from '../src/meeting/session.ts';
 import type {MeetingPorts,MeetingTool} from '../src/meeting/ports.ts';
-import {nativeApprovalId} from '../src/voiceprint/confirmation.ts';
 import {succeeded,unknown,effect,to_mcp_result} from '../../../../../capability/sdk/ts/receipt.ts';
 import type {PresentationResult,SlideSnapshot,TextPlan} from '../../../../../capability/contracts/presentation.ts';
 
@@ -49,9 +48,9 @@ export async function meetingFixture(t:TestContext,options:{word?:string;ports?:
     return JSON.parse((await call('plan_text',{suggestion_ids:[suggestion.id],base_snapshot_ref:ref})).structuredContent.content.find(c=>c.key==='text_plan')!.text) as TextPlan;
   };
   const approve=async()=>{
-    const scope=await f.authority.prepare(context,target.target_id,'document.text.update','owner_data');assert.ok(scope);
-    await f.authority.approve({context,scope,effect:'owner_data',target:target.target_id,operation_kind:'document.text.update',task_type:'document.text.update',owner_requested:true,scope_allowed:true,consent_required:true},
-      {request_id:'request:meeting',confirmation:{confirmation_id:nativeApprovalId('owner',context.run_id,'request:meeting'),confirmed_by:'owner',surface:{device_id:'mac:demo',device_type:'mac'},confirmed_at:new Date(f.now()).toISOString()}});
+    await f.authority.authorizeOwnerSelection(context,{principal_id:'owner',scope_session_id:workspace.scope_session_id,
+      target_id:target.target_id,target_device_id:target.target_device_id,
+      selection_id:`owner-request:${workspace.origin_processed_event_id}`,selected_at:new Date(f.now()).toISOString()});
   };
   return {...f,service,observations,workspace,target,context,snapshot,image,ports,frame_ref,call,plan,approve,actions,writes:()=>writes,aborted:()=>aborted,
     disconnectDuringWrite:()=>{disconnect=true;},reconnect:()=>{observations.evidence('owner','mac:demo');observations.evidence('owner','glasses:demo');}};

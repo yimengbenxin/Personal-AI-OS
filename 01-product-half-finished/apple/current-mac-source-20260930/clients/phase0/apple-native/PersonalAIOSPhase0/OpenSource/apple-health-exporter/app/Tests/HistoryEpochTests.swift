@@ -75,4 +75,101 @@ final class HistoryEpochTests: XCTestCase {
         XCTAssertThrowsError(try store.write([], historyEpoch: epoch))
         XCTAssertEqual(store.historyEpoch(), newer)
     }
+
+    func testInitialSeedReturnsFalseAndConcurrentReaderDoesNotFailHistoryDiscard() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("assistant-local-operations.sqlite")
+        let db = try AssistantLocalOperationDatabase(url: url)
+        let epoch1 = String(repeating: "1", count: 32)
+        let epoch2 = String(repeating: "2", count: 32)
+        // Fresh empty database seeds .history-epoch without reporting a discard.
+        XCTAssertFalse(try db.discardProductHistory(epoch: epoch1))
+        XCTAssertFalse(try db.discardProductHistory(epoch: epoch1))
+
+        _ = try db.enqueue(operationID: "op-1", kind: "start", fingerprint: String(repeating: "a", count: 64), createdAt: Date())
+        // Enable WAL mode and hold an active concurrent read transaction on a second connection so WAL checkpoint reports busy != 0.
+        let reader = try DatabaseQueue(path: url.path)
+        try reader.writeWithoutTransaction { conn in
+            try conn.execute(sql: "PRAGMA journal_mode = WAL")
+        }
+        let locked = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let readQueue = DispatchQueue(label: "history-epoch-reader")
+        readQueue.async {
+            try? reader.inTransaction(.deferred) { conn in
+                _ = try Int.fetchOne(conn, sql: "SELECT COUNT(*) FROM local_operations")
+                locked.signal()
+                release.wait()
+                return .commit
+            }
+        }
+        locked.wait()
+        defer { release.signal() }
+        XCTAssertTrue(try db.discardProductHistory(epoch: epoch2))
+        XCTAssertTrue(try db.pending().isEmpty)
+        XCTAssertFalse(try db.discardProductHistory(epoch: epoch2))
+    }
+
+    func testInitialEpochSeedingPreservesPreReadyMoveAndCareWorkWhileCleaningLegacyV5Rows() throws {
+        // 1. Fresh DB without .history-epoch: pre-ready Watch workout + careSafe survive initial epoch seed.
+        let freshRoot = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: freshRoot) }
+        let freshDB = try AssistantLocalOperationDatabase(url: freshRoot.appendingPathComponent("fresh.sqlite"))
+        let rideEvent = try MoveLifecycleRecord(
+            event: .rideState(RideState(ride_id: UUID().uuidString.lowercased(), state: "started", at: Date(), started_by: "watch")),
+            identity: "owner", sourceSession: nil
+        )
+        let checkpoint = Data("fresh-ride-checkpoint".utf8)
+        try freshDB.preserveMoveEvents([rideEvent], checkpoint: checkpoint)
+        let care = try freshDB.preserveCareSafe(identity: "owner", deviceID: "phone")
+        let epoch1 = String(repeating: "1", count: 32)
+        let epoch2 = String(repeating: "2", count: 32)
+
+        let freshResult = try freshDB.reconcileProductHistory(epoch: epoch1)
+        XCTAssertFalse(freshResult.didDiscard)
+        XCTAssertEqual(try freshDB.pendingMoveEvents(identity: "owner").map(\.id), [rideEvent.id])
+        XCTAssertEqual(try freshDB.moveCheckpoint(identity: "owner"), checkpoint)
+        XCTAssertEqual(try freshDB.pendingCareSafe(identity: "owner")?.controlID, care.controlID)
+
+        // 2. Upgraded v5 DB (pre-existing rows at DB open, no .history-epoch) + new pre-ready work:
+        //    pre-existing legacy rows are deleted while newly admitted launch work survives.
+        let legacyRoot = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: legacyRoot) }
+        let legacyURL = legacyRoot.appendingPathComponent("legacy.sqlite")
+        do {
+            let v5 = try AssistantLocalOperationDatabase(url: legacyURL)
+            _ = try v5.enqueue(operationID: "v5-legacy-op", kind: "start", fingerprint: String(repeating: "a", count: 64), createdAt: Date())
+            let oldMove = try MoveLifecycleRecord(
+                event: .navState(NavState(nav_id: UUID().uuidString.lowercased(), state: "cancelled", at: Date())),
+                identity: "owner", sourceSession: nil
+            )
+            try v5.preserveMoveEvents([oldMove], checkpoint: Data("v5-checkpoint".utf8))
+        }
+        let reopened = try AssistantLocalOperationDatabase(url: legacyURL)
+        let newRide = try MoveLifecycleRecord(
+            event: .rideState(RideState(ride_id: UUID().uuidString.lowercased(), state: "started", at: Date(), started_by: "watch")),
+            identity: "owner", sourceSession: nil
+        )
+        let newCheckpoint = Data("new-launch-checkpoint".utf8)
+        try reopened.preserveMoveEvents([newRide], checkpoint: newCheckpoint)
+        let newCare = try reopened.preserveCareSafe(identity: "owner", deviceID: "phone")
+
+        let upgradeResult = try reopened.reconcileProductHistory(epoch: epoch1)
+        XCTAssertTrue(upgradeResult.didDiscard)
+        XCTAssertNil(try reopened.operation(operationID: "v5-legacy-op"))
+        XCTAssertEqual(try reopened.pendingMoveEvents(identity: "owner").map(\.id), [newRide.id])
+        XCTAssertEqual(try reopened.moveCheckpoint(identity: "owner"), newCheckpoint)
+        XCTAssertEqual(try reopened.pendingCareSafe(identity: "owner")?.controlID, newCare.controlID)
+        XCTAssertTrue(upgradeResult.preservedOperationIDs.contains(newCare.controlID))
+        XCTAssertTrue(upgradeResult.preservedMoveEventIDs.contains(newRide.id))
+        XCTAssertTrue(upgradeResult.preservedMoveCheckpointIdentities.contains("owner"))
+
+        // 3. Subsequent genuine epoch change wipes everything including the previously preserved records.
+        let resetResult = try reopened.reconcileProductHistory(epoch: epoch2)
+        XCTAssertTrue(resetResult.didDiscard)
+        XCTAssertTrue(try reopened.pendingMoveEvents(identity: "owner").isEmpty)
+        XCTAssertNil(try reopened.moveCheckpoint(identity: "owner"))
+        XCTAssertNil(try reopened.pendingCareSafe(identity: "owner"))
+    }
 }

@@ -9,7 +9,6 @@ import type {RawEvent,TrustedContext,TimeRange} from '../src/contracts.ts';
 import {PosixStorage} from '../src/storage.ts';
 import {StreamArchive} from '../src/stream-archive.ts';
 import type {TrackChunk} from '../src/stream-archive.ts';
-import {PcmVad} from '../src/media/vad.ts';
 import {alignSegment,mappedRange} from '../src/media/align.ts';
 import type {ClockMap} from '../src/media/align.ts';
 import {FeatureReplayWorker,MediaProcessor,selectCapabilities} from '../src/media/processing.ts';
@@ -30,34 +29,19 @@ const capability=(extra:Partial<Capability>={}):Capability=>({id:'feature',versi
 async function fixture(t:test.TestContext){const root=await fs.mkdtemp(join(tmpdir(),'paios-media-'));t.after(()=>fs.rm(root,{force:true,recursive:true}));const storage=new PosixStorage(root);
   return {storage,archive:new StreamArchive(storage,{max_chunk_bytes:4096,max_total_bytes:65536,max_chunks:100,max_revisions:100,max_seq:100})};}
 const window=(start=1000,end=1100):TimeRange=>({kind:'interval',timebase_id:'common',start_ms:start,end_ms:end});
-test('E03/E11 actual continuous PCM long expression with two pauses forms three open candidates and D versions',async t=>{
-  const {storage,archive}=await fixture(t);const vad=new PcmVad({sample_rate:1000,frame_ms:10,rms_threshold:0.1,silence_ms:50,min_speech_ms:20,max_candidate_ms:1000,max_chunk_samples:200,candidate_overlap_ms:20});
-  const candidates=[];let last;
+test('E03/E11 continuous PCM with two pauses preserves three supplied open candidates as distinct D versions',async t=>{
+  const {storage,archive}=await fixture(t);let last;
   for(let seq=0;seq<6;seq++){
     const audio=pcm(seq%2===0);last=await archive.append(raw(audio),trusted,at,track(seq));
-    last=await archive.append(raw(png,true),trusted,at,track(seq,true));candidates.push(...vad.feed(audio,seq*100));
+    last=await archive.append(raw(png,true),trusted,at,track(seq,true));
   }
-  assert.deepEqual(candidates.map(c=>[c.start_ms,c.end_ms,c.semantic_status]),[[0,100,'open'],[200,300,'open'],[400,500,'open']]);
   assert.equal((await materialized(storage,last!)).chunks.length,12);const processor=new MediaProcessor(storage,new Map([['feature',new FeatureReplayWorker()]]),cfg);
   const ids:string[]=[];
-  for(const candidate of candidates){const aligned=await alignSegment(last!.event,(await materialized(storage,last!)),window(candidate.start_ms+1000,candidate.end_ms+1000),'speech_candidate',maps,storage,align,ids.slice());
+  for(const start_ms of [0,200,400]){const aligned=await alignSegment(last!.event,(await materialized(storage,last!)),window(start_ms+1000,start_ms+1100),'speech_candidate',maps,storage,align,ids.slice());
     const d=await processor.process(aligned.segment,aligned.views,[capability()]);ids.push(d.processed_event_id);
     assert.equal(d.continuation_hint,'open');assert.equal(d.user_identity,'unknown');assert.equal(d.origin,'device_observation');assert.equal(d.quality.status,'partial');
     assert.equal(d.coverage.alignment_uncertainty_ms,3);assert.equal(d.content.transcript,undefined);assert.match(d.quality.warnings.join('|'),/NOT_REAL_MODEL_ACCEPTANCE/);
   }assert.equal(new Set(ids).size,3);
-});
-test('VAD frame carry handles arbitrary chunk boundaries and explicit source gap without compressed timeline',()=>{
-  const vad=new PcmVad({sample_rate:1000,frame_ms:10,rms_threshold:0.1,silence_ms:20,min_speech_ms:10,max_candidate_ms:100,max_chunk_samples:200,candidate_overlap_ms:20});
-  assert.deepEqual(vad.feed(pcm(true,15),0),[]);assert.deepEqual(vad.feed(pcm(true,15),15),[]);
-  const gap=vad.feed(pcm(false,30),80);assert.equal(gap[0]!.basis,'gap');assert.equal(gap[0]!.end_ms,30);
-  awaitOutOfOrder(vad);
-});
-function awaitOutOfOrder(vad:PcmVad){assert.throws(()=>vad.feed(pcm(false),0),/VAD_OUT_OF_ORDER/);}
-test('resource duration produces explicit overlapping context, never a semantic end or Stop',()=>{
-  const vad=new PcmVad({sample_rate:1000,frame_ms:10,rms_threshold:0.1,silence_ms:20,min_speech_ms:10,max_candidate_ms:100,max_chunk_samples:300,candidate_overlap_ms:20});
-  const candidates=[...vad.feed(pcm(true,250),0),...vad.flush()];
-  assert.deepEqual(candidates.map(c=>[c.start_ms,c.end_ms,c.overlap_context_ms]),[[0,100,0],[80,180,20],[160,250,20]]);
-  assert.ok(candidates.every(c=>c.semantic_status==='open'));
 });
 test('E04 audio-only and visual-only do not depend on unrelated offline workers; LiveKit is PAIR',async t=>{
   const {archive,storage}=await fixture(t);

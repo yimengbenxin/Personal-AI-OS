@@ -63,10 +63,10 @@ if not zone:
     zone = localtime.split('/zoneinfo/', 1)[1] if '/zoneinfo/' in localtime else Path('/etc/timezone').read_text().strip()
 ZoneInfo(zone)
 production['time_zone'] = zone
-(build / 'paios-staging-snapshot.timer').write_text((cloud / 'paios-staging-snapshot.timer').read_text().replace('@PAIOS_TIME_ZONE@', zone))
+for unit in (cloud / 'paios-staging-snapshot.timer', *cloud.glob('paios-cloud-backup.*')):
+    (build / unit.name).write_text(unit.read_text().replace('@PAIOS_TIME_ZONE@', zone))
 if 'model_settings' in production and os.environ.get('PAIOS_BUILDER_URL'):
-    production['model_settings'].update(build_profile='builder', build_activation_url=os.environ['PAIOS_BUILDER_URL'],
-        build_ca_file='${PAIOS_SECRET_ROOT}/workshop-builder.crt')
+    production['model_settings']['build_activation_url'] = os.environ['PAIOS_BUILDER_URL']
 production['product_resources'].update(public_api_url=canonical_origin, legacy_public_api_urls=legacy_csv,
     livekit_url=public_livekit,
     livekit_api_url=os.environ.get('PAIOS_LIVEKIT_API_URL') or f"http://127.0.0.1:{os.environ.get('PAIOS_LIVEKIT_SIGNAL_PORT', '7880')}")
@@ -103,10 +103,18 @@ if os.environ.get('PAIOS_DEPLOYMENT') == 'single-host':
     if os.environ.get('PAIOS_ENABLE_AVATAR', '0') != '1':
         for key in ('avatar_url', 'video_call', 'vidu_cleanup_key_file'):
             production['product_resources'].pop(key, None)
+    import release_migrations
+    off = release_migrations.conditional_off(release_migrations.release_contract(root), os.environ)
+    if off and 'capability_packages' in production:
+        for field in ('enabled', 'gateway'):
+            if field in production['capability_packages']:
+                production['capability_packages'][field] = [
+                    name for name in production['capability_packages'][field] if name not in off]
 (build / 'production.json').write_text(json.dumps(production, ensure_ascii=False, indent=2) + '\n')
 # Staging differs only at named external-effect/state boundaries.
+staging_builder = os.environ.get('PAIOS_STAGING_BUILDER_URL')
 staging = render_staging(production, stage_authority,
-    f"http://127.0.0.1:{os.environ.get('PAIOS_LIVEKIT_SIGNAL_PORT', '7880')}", os.environ.get('PAIOS_STAGING_BUILDER_URL'))
+    f"http://127.0.0.1:{os.environ.get('PAIOS_LIVEKIT_SIGNAL_PORT', '7880')}", staging_builder)
 (build / 'staging.json').write_text(json.dumps(staging, ensure_ascii=False, indent=2) + '\n')
 public_environment = {name: production['product_resources'][key] for name, key in
     [('PAIOS_PUBLIC_API_URL', 'public_api_url'), ('PAIOS_LEGACY_PUBLIC_API_URLS', 'legacy_public_api_urls'),

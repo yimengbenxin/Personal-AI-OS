@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {TOOL_EXPOSURE} from '../src/capability/scope.ts';
 import {AdmissionHooks} from '../src/admission-hooks.ts';
 import {CapabilityGateway} from '../src/capability/gateway.ts';
 import {RawArchive} from '../src/archive.ts';
@@ -58,9 +59,10 @@ test('unbound public IDs cannot select a conversation catalog',async t=>{
 
 test('provider mode switch freezes each producer wire independently and restores it on resume',async t=>{
   const {storage,hooks}=await fixture(t);
-  const chat=[{...tool('delegate_task'),producer_extension:{opaque:'chat'}}];
-  const anthropic=[{name:'delegate_task',description:'native anthropic',input_schema:{type:'object'},cache_control:{type:'ephemeral'}}];
-  const responses=[{type:'function',name:'delegate_task',description:'native responses',parameters:{type:'object'},strict:false}];
+  const names=['delegate_task',...TOOL_EXPOSURE.bridge_tools];
+  const chat=names.map(name=>({...tool(name),producer_extension:{opaque:'chat'}}));
+  const anthropic=names.map(name=>({name,description:'native anthropic',input_schema:{type:'object'},cache_control:{type:'ephemeral'}}));
+  const responses=names.map(name=>({type:'function',name,description:'native responses',parameters:{type:'object'},strict:false}));
   const pinned=new Map<string,string>();
   for(const [mode,wire] of [['chat_completions',chat],['anthropic_messages',anthropic],['codex_responses',responses]] as const){
     const catalog=await hooks.modelCatalog(ids,[...wire],mode);assert.deepEqual(catalog,wire,mode);

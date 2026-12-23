@@ -876,15 +876,15 @@ export class VoiceprintRegistry implements SpeakerIdentifier {
     if (input.speech_ms < CALL_INTERRUPT_MIN_SPEECH_MS) return {kind: 'unknown', reason: 'too_short'};
     const e = unit(embedding), anchor = unit(input.anchor);
     if (!e || !anchor) return {kind: 'unknown', reason: 'low_quality'};
-    const score=dot(e,anchor);
-    if(input.scope){
-      const state=this.state!,call=this.callSet(state,input.channel??'call',input.scope);
+    const score=dot(e,anchor),state=this.state;
+    if(input.scope&&state){
+      const call=this.callSet(state,input.channel??'call',input.scope);
       const owner=Math.max(score,this.ownerScore(state,e,true),call?dot(e,decodeEmbedding(call.centroid,this.model.dim)):-1);
       const assistant=this.assistantMatch(state,e,owner);if(assistant)return assistant;
       for(const cluster of state.doc.clusters){const other=state.clusters.get(cluster.cluster_id);if(!other)continue;
         const match=dot(e,other);if(match>=this.policy.thresholds.cluster&&match>owner)return this.identity(cluster,match);}
     }
-    const line=input.scope?this.verifiedLine(this.state!,input.channel??'call',input.scope):this.policy.thresholds.call_anchor;
+    const line=input.scope&&state?this.verifiedLine(state,input.channel??'call',input.scope):this.policy.thresholds.call_anchor;
     return score >= line ? {kind: 'owner', band: 'verified', score: round(score), call_only: true} :
       {kind: 'unknown', reason: 'unmatched'};
   }

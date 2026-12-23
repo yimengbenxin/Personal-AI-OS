@@ -1,3 +1,10 @@
+/* AI_NATIVE_SPEC
+ * role: core
+ * responsibility: Search Amap places and build navigation plans.
+ * invariants: Provider coordinates cross the GCJ-02 conversion boundary and an empty route fails.
+ * forbidden: Do not expose the map key or mix coordinate systems.
+ * entry_usage: Use createAmapNavigation({keyFile}) for search(query, near) and plan(origin, destination, mode).
+ */
 import { readFileSync } from 'node:fs';
 import { check, ContractError } from '../../../services/personal-aios-integration/src/contracts.ts';
 import wire from '../../../../../integrations/contracts/formal-message.v1.json' with {type:'json'};
@@ -84,6 +91,8 @@ interface AmapResponse {
     instruction: string; orientation: string; road_name: string; step_distance: string | number; cost: {duration: string}; polyline: string;
   }[]}[]};
 }
+const clampText = (value: string, max = 1000): string => Array.from(value).slice(0, max).join('');
+
 function providerFailed(code: string, reason: string, path?: string): never {
   const error = new NavigationProviderError(code, reason, path);
   if (/^\d{5}$/.test(code)) Object.assign(error, {infocode: code});
@@ -143,33 +152,39 @@ export function createAmapNavigation(options: {keyFile: string; fetch?: typeof f
         if (!path || !Array.isArray(path.steps)) providerFailed('INVALID_RESPONSE', 'Missing AMap route.paths[].steps');
         check(path.steps.length > 0, 'NAVIGATION_NO_ROUTE', 404);
         const steps: NavStep[] = path.steps.map((step, index) => {
-          if (!step || typeof step.instruction !== 'string' || typeof step.polyline !== 'string' || !step.polyline.length)
+          if (!step || typeof step.instruction !== 'string' || !step.instruction.trim().length || typeof step.polyline !== 'string' || !step.polyline.length)
             providerFailed('INVALID_RESPONSE', 'Invalid AMap step instruction/polyline');
           // Amap's instruction ends this segment, so its turn enters the next segment's road.
           const road = path.steps[index + 1]?.road_name, polyline = step.polyline.split(';').map(point);
-          return {index, maneuver: maneuver(step.orientation, step.instruction), instruction: step.instruction,
-            ...(typeof road === 'string' && road ? {road} : {}),
+          return {index, maneuver: maneuver(step.orientation, step.instruction), instruction: clampText(step.instruction),
+            ...(typeof road === 'string' && road ? {road: clampText(road)} : {}),
             distance_m: amount(step.step_distance, 'step_distance'), duration_s: amount(step.cost?.duration, 'step.cost.duration'), polyline, maneuver_location: polyline.at(-1)!};
         });
-        steps.push({index: steps.length, maneuver: 'arrive', instruction: `到达${destination.name}`, distance_m: 0, duration_s: 0,
+        steps.push({index: steps.length, maneuver: 'arrive', instruction: clampText(`到达${destination.name}`), distance_m: 0, duration_s: 0,
           polyline: [steps.at(-1)!.polyline.at(-1)!], maneuver_location: steps.at(-1)!.maneuver_location});
         return {total_m: amount(path.distance, 'path.distance'), total_s: amount(path.cost?.duration ?? path.duration, 'path duration'), steps};
       });
+      const fitRoutes = (candidateRoutes: NavRoute[]): NavRoute[] | undefined => {
+        for (const tolerance of [5, 10, 15, 20, 25]) {
+          const reduced = candidateRoutes.map(route => ({...route, steps: route.steps.map(step => ({...step, polyline: simplify(step.polyline, tolerance)}))}));
+          const fits = reduced.every((active, selected) => {
+            const alternatives = reduced.filter((_, index) => index !== selected).map(route => ({
+              total_m: route.total_m, total_s: route.total_s, polyline: route.steps.flatMap(step => step.polyline)}));
+            const message = {schema_version: wire.schema, operation: 'nav_route', session_id: 's'.repeat(200), coordinate_system: 'wgs84',
+              nav_id: '00000000-0000-4000-8000-000000000000', revision: Number.MAX_SAFE_INTEGER, mode,
+              destination: {name: destination.name, lat: destination.lat, lng: destination.lng}, ...active,
+              overview: {version: 1, selected, alternatives, show: false}};
+            return Buffer.byteLength(JSON.stringify(message)) <= wire.output_limit;
+          });
+          if (fits) return reduced;
+        }
+        return undefined;
+      };
       // Both choices must fit: switching sends the alternate's full steps plus the other overview line.
-      for (const tolerance of [5,10,15,20,25]) {
-        const reduced = routes.map(route => ({...route, steps: route.steps.map(step => ({...step, polyline: simplify(step.polyline,tolerance)}))}));
-        const fits = reduced.every((active, selected) => {
-          const alternatives = reduced.filter((_, index) => index !== selected).map(route => ({
-            total_m: route.total_m, total_s: route.total_s, polyline: route.steps.flatMap(step => step.polyline)}));
-          const message = {schema_version: wire.schema, operation: 'nav_route', session_id: 's'.repeat(200), coordinate_system: 'wgs84',
-            nav_id: '00000000-0000-4000-8000-000000000000', revision: Number.MAX_SAFE_INTEGER, mode,
-            destination: {name: destination.name, lat: destination.lat, lng: destination.lng}, ...active,
-            overview: {version: 1, selected, alternatives, show: false}};
-          return Buffer.byteLength(JSON.stringify(message)) <= wire.output_limit;
-        });
-        if (fits) return {mode, destination, ...reduced[0]!, ...(reduced[1] ? {alternative: reduced[1]} : {})};
-      }
-      throw new ContractError('NAVIGATION_ROUTE_TOO_LONG',413);
+      // When two routes exceed the packet cap, fall back to the primary route alone.
+      const fitted = fitRoutes(routes) ?? (routes.length > 1 ? fitRoutes([routes[0]!]) : undefined);
+      if (fitted) return {mode, destination, ...fitted[0]!, ...(fitted[1] ? {alternative: fitted[1]} : {})};
+      throw new ContractError('NAVIGATION_ROUTE_TOO_LONG', 413);
     }
   };
 }

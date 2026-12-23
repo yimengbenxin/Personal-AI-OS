@@ -71,7 +71,8 @@
             "job_id",
             "origin_processed_event_id",
             "self_check_of",
-            "context"
+            "context",
+            "ride_ok"
           ],
           "send_consent": {
             "recipient": "channel",

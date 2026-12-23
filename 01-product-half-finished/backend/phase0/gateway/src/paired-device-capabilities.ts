@@ -32,7 +32,7 @@ export function createPairedDeviceCapabilities(options:{pool:Pool;identity:Issue
   return {
     declare:async(token:string,declared:unknown)=>{
       const client=await options.pool.connect();let row:JsonRecord,request:CapabilityUpgradeRequest|undefined,text:string|undefined;
-      let reduced=false;
+      let reduced=false,destroy=false;
       try {
         await client.query('BEGIN');
         const result=await client.query("SELECT device_id::text,user_id::text,device_class,recipient_public_key_sha256,paired_at,governance,media FROM paired_devices WHERE token_sha256 = $1 AND status = 'active' FOR UPDATE",[digest(token)]);
@@ -54,7 +54,7 @@ export function createPairedDeviceCapabilities(options:{pool:Pool;identity:Issue
           text=`${label}上的依米新增了${added.map(capability=>names[capability]).join('、')}，允许吗？`;
         }
         await client.query('COMMIT');
-      } catch(error){await client.query('ROLLBACK');throw error;} finally{client.release();}
+      } catch(error){try{await client.query('ROLLBACK');}catch{destroy=true;}throw error;} finally{client.release(destroy?true:undefined);}
       if(reduced&&request)await options.refresh(String(row.device_id));
       if(request)await options.request(request,text!);
       const current=await options.refresh(String(row.device_id));
@@ -62,6 +62,7 @@ export function createPairedDeviceCapabilities(options:{pool:Pool;identity:Issue
     },
     approve:async(request:CapabilityUpgradeRequest)=>{
       const client=await options.pool.connect();
+      let destroy=false;
       try {
         await client.query('BEGIN');
         const result=await client.query("SELECT device_id::text,user_id::text,device_class,recipient_public_key_sha256,paired_at,governance,media FROM paired_devices WHERE device_id = $1 AND user_id = $2 AND status = 'active' FOR UPDATE",[request.device_id,request.principal_id]);
@@ -74,7 +75,7 @@ export function createPairedDeviceCapabilities(options:{pool:Pool;identity:Issue
           await reissue(client,row,request.capabilities,governance);
         }
         await client.query('COMMIT');
-      } catch(error){await client.query('ROLLBACK');throw error;} finally{client.release();}
+      } catch(error){try{await client.query('ROLLBACK');}catch{destroy=true;}throw error;} finally{client.release(destroy?true:undefined);}
     }
   };
 }

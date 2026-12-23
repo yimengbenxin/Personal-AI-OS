@@ -5,8 +5,7 @@ import type {OwnerConfirmation} from '../../hermes-client.ts';
 import type {ToolCall} from '../../runtime.ts';
 import {VoiceConfirmations,nativeApprovalId,type VoiceConfirmation,type VoiceConfirmationDecision} from '../../voiceprint/confirmation.ts';
 import {decideConsent,type ConsentApproval,type ConsentPorts,type Decision} from './decision.ts';
-import {scopeConfirmation} from './scope-view.ts';
-import {effectPolicy} from '../../effect-consent.ts';
+import {effectPolicy} from '../send-consent.ts';
 import {publicReceipt} from '../renderer.ts';
 import type {FrozenCall} from './call.ts';
 import {waiting,cancelled,unknown,value,to_mcp_result,type Receipt} from '../../../../../../../capability/sdk/ts/receipt.ts';
@@ -14,7 +13,6 @@ import {waiting,cancelled,unknown,value,to_mcp_result,type Receipt} from '../../
 /** Implemented by the existing gateway/transport. No second ledger, dispatcher or renderer lives here. */
 export interface ConfirmationPorts {
   gates(call:FrozenCall,approved:boolean):ConsentPorts;
-  physicalPreview(call:FrozenCall):string|null;
   /** The kernel owns execution identity; confirmation only persists its occupied slot. */
   executionSlot(call:FrozenCall):string|undefined|Promise<string|undefined>;
   executionInput(call:FrozenCall):string;
@@ -202,9 +200,6 @@ export class CapabilityConfirmations {
   }
   async decide(input:FrozenCall):Promise<Decision>{
     const call=JSON.parse(JSON.stringify(input)) as FrozenCall;
-    if(call.consent.effect==='physical'&&call.consent.summary!==this.ports.physicalPreview(call))
-      return {action:'block',message:'PHYSICAL_PREVIEW_REQUIRED'};
-    scopeConfirmation(call.consent);
     const requestId=digest({key:call.idempotency_key,context:call.consent.context,task_id:call.task_id});
     const cardId=nativeApprovalId(
       call.admission.d.principal_id,call.consent.context.run_id,requestId);
@@ -286,7 +281,7 @@ export class CapabilityConfirmations {
       const call=record.capability_call!;
       if(!decision&&!['send','spend'].includes(call.consent.effect)){
         const current=await decideConsent(this.ports.gates(call,false),call.consent,undefined,record.approval_request_id,call.admission.d);
-        if(current.action==='allow'||call.consent.effect==='physical'&&current.action==='block'){
+        if(current.action==='allow'){
           await this.publish('capability-call-results',key,cancelled({status:{reason_code:'confirmation_no_longer_required'},
             content:[{key:'confirmation',text:'确认规则已改变，原调用没有执行；请用新调用继续。',provenance:'observed'}],next:{retry:'allowed'}}));
           this.cards.removePending(record);
@@ -325,7 +320,6 @@ export class CapabilityConfirmations {
           decision.reason==='interrupted'?'confirmation_cancelled':'confirmation_denied'},
           ...(decision.reason==='timeout'||decision.confirmation?{content:[{key:'confirmation',
             text:decision.reason==='timeout'?'主人没有回应，确认已过期。':'主人拒绝了这次请求。',provenance:'observed' as const}]}:{})});
-        else if(call.consent.effect==='physical')body=cancelled({status:{reason_code:'physical_confirmation_obsolete'}});
         else {
           const authorized=await decideConsent(this.ports.gates(call,true),call.consent,
             {request_id:record.approval_request_id!,confirmation:decision.confirmation as OwnerConfirmation},undefined,call.admission.d);

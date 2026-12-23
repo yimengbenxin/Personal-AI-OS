@@ -6,8 +6,15 @@ import os
 from pathlib import Path
 from urllib.parse import quote
 
+from capability.sdk.python.streamable_http import (
+    McpToolResultError,
+    call_streamable_http_mcp,
+    classify_business_error,
+    classify_mcp_error,
+)
 from capability.sdk.python.yimi_receipt import receipt
 
+AUTH_DETAIL = "请在 https://console.amap.com/ 检查或更新高德 Web 服务 Key。"
 READ_TOOLS = (
     "maps_geo", "maps_regeocode", "maps_ip_location", "maps_weather",
     "maps_bicycling", "maps_direction_bicycling", "maps_direction_walking",
@@ -23,27 +30,17 @@ async def remote(operation, arguments, key):
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpx2").setLevel(logging.WARNING)
     logging.getLogger("mcp.client.streamable_http").setLevel(logging.CRITICAL)
-    from mcp import ClientSession
-    from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
-
-    async with create_mcp_http_client() as client:
-        client.follow_redirects = False
-        client.timeout = type(client.timeout)(25, read=90)
-        async with streamable_http_client(ENDPOINT + quote(key, safe=""), http_client=client) as streams:
-            async with ClientSession(*streams[:2]) as session:
-                await session.initialize()
-                catalog = await session.list_tools()
-                available = {item.name: item for item in catalog.tools}
-                if operation == "describe":
-                    return {"tools": [item.model_dump(by_alias=True, exclude_none=True)
-                                      for item in catalog.tools
-                                      if item.name in READ_TOOLS or item.name == "personal_map"]}
-                if operation not in available:
-                    return None
-                result = await session.call_tool(operation, arguments)
+    result = await call_streamable_http_mcp(
+        ENDPOINT + quote(key, safe=""), {}, operation, arguments, list_before_call=True)
+    if result is None:
+        return None
+    if operation == "describe":
+        return {"tools": [item.model_dump(by_alias=True, exclude_none=True)
+                          for item in result.tools
+                          if item.name in READ_TOOLS or item.name == "personal_map"]}
     result = result.model_dump(by_alias=True, exclude_none=True)
     if result['isError']:
-        return None
+        raise McpToolResultError(result)
     if 'structuredContent' in result:
         return result['structuredContent']
     if not result['content'] or any(item['type'] != "text" for item in result['content']):
@@ -75,14 +72,20 @@ def query(operation, arguments):
         return receipt("failed", status={"reason_code": "AMAP_KEY_UNAVAILABLE"})
     if not key:
         return receipt("failed", status={"reason_code": "AMAP_KEY_UNAVAILABLE"})
+    redact = (key, quote(key, safe=""))
     try:
         response = asyncio.run(remote(operation, arguments, key))
-    except Exception:
-        return receipt("failed", status={"reason_code": "AMAP_OFFICIAL_MCP_FAILED"})
+    except Exception as error:
+        return classify_mcp_error(error, auth_detail=AUTH_DETAIL, service_prefix="AMAP",
+                                  redact=redact, transport_state="failed",
+                                  transport_reason="AMAP_OFFICIAL_MCP_FAILED")
     if response is None:
         return receipt("failed", status={"reason_code": "AMAP_TOOL_UNAVAILABLE"})
-    if not isinstance(response, dict) or str(response.get("status")) == "0":
+    if not isinstance(response, dict):
         return receipt("failed", status={"reason_code": "AMAP_OFFICIAL_SERVICE_FAILED"})
+    if str(response.get("status")) == "0":
+        return classify_business_error(response, auth_detail=AUTH_DETAIL, service_prefix="AMAP",
+                                       failure_reason="AMAP_OFFICIAL_SERVICE_FAILED", redact=redact)
     data = json.dumps(response, ensure_ascii=False).replace(key, "[REDACTED]")
     return receipt("succeeded", content=[{"key": "amap:" + operation,
                                           "text": data, "provenance": "observed"}])
@@ -94,7 +97,7 @@ def amap_query(operation, arguments):
     return query(operation, arguments)
 
 
-def amap_personal_map(arguments, owner_requested=False):
+def amap_personal_map(arguments):
     return query("personal_map", arguments)
 
 
@@ -104,8 +107,7 @@ def register(host, read=amap_query, map_tool=amap_personal_map):
                        "arguments": {"type": "object"}}, "additionalProperties": False},
         "查询官方当前工具说明和地点、天气、驾车、公交、步行、骑行路线及导航/打车唤端；绝不叫车。")
     host.add("amap_personal_map", map_tool, {"type": "object", "required": ["arguments"],
-        "properties": {"arguments": {"type": "object"},
-                       "owner_requested": {"type": "boolean", "default": False}},
+        "properties": {"arguments": {"type": "object"}},
         "additionalProperties": False},
         "经现有 owner_data 准入生成高德专属地图，返回官方真实唤端链接，绝不替主人支付。")
 

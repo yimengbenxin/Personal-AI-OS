@@ -1,9 +1,11 @@
-// Test-only merge interface: manifest policy calls the existing consent authority.
-import {effectConsent} from '../../../../01-product-half-finished/backend/services/personal-aios-integration/src/effect-consent.ts';
-const legacyKind:Record<string,string>={observe:'read',physical:'external',send:'send',account:'login',owner_data:'file_edit',delete:'delete',spend:'external'};
-export async function decide(ports:Parameters<typeof effectConsent>[0],context:Parameters<typeof effectConsent>[1],
-  policy:{effect_by_arg:Record<string,Record<string,string>>},args:{task_type:string;recipient?:string;owner_requested:boolean}){
-  const kind=policy.effect_by_arg['$.task_type']![args.task_type]!;
-  return effectConsent(ports,context,{kind:legacyKind[kind],task_type:args.task_type,requested:args.owner_requested,
-    ...(kind==='send'?{recipient:args.recipient}:{})});
+// Test-only merge interface: manifest policy maps task_type to effect and delegates to the gateway consent authority.
+export async function decide<D>(
+  gate:(call:{effect:string;target:string;task_type:string;scope_allowed:boolean;consent_required:boolean;
+    invocation?:'interactive'|'background'|'cron'})=>Promise<D>,
+  policy:{effect_by_arg:Record<string,Record<string,string>>},
+  args:{task_type:string;recipient?:string;invocation?:'interactive'|'background'|'cron'}
+):Promise<D>{
+  const effect=policy.effect_by_arg['$.task_type']![args.task_type]!;
+  return gate({effect,target:effect==='send'?args.recipient??'':'phone',task_type:args.task_type,
+    scope_allowed:true,consent_required:true,...(args.invocation?{invocation:args.invocation}:{})});
 }

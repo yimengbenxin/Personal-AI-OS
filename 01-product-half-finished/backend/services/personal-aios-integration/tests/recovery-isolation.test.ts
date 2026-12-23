@@ -77,7 +77,7 @@ test('consent recovery keeps a failed notification, continues siblings, and neve
     const call:FrozenCall={tool_name:'send_message',task_id:name,args:{target:'fixture@example.invalid'},idempotency_key:name,check_with:'status',
       admission:{...admission,record:{...admission.record,state:'completed',run_id:'run-'+name}},
       consent:{context:{run_id:'run-'+name,session_id:name,tool_call_id:name},effect:'send',target:'email:fixture@example.invalid',
-        task_type:'send',owner_requested:true,scope_allowed:true,consent_required:true}};
+        task_type:'send',scope_allowed:true,consent_required:true}};
     const card=await cards.openCall(call,name,'Synthetic');keys.push(card.confirmation_id);
     await cards.decide(card.confirmation_id,{principal_id:'owner',device_id:'phone',device_type:'phone'},'approve');
     await f.save('capability-call-executions',card.confirmation_id,{token:'previous-dispatch'});
@@ -85,8 +85,8 @@ test('consent recovery keeps a failed notification, continues siblings, and neve
   }
   const list=f.storage.list.bind(f.storage);
   t.mock.method(f.storage,'list',async(ns:string)=>ns==='voice-confirmations'?keys:list(ns));
-  const service=new CapabilityConfirmations(f.storage,cards,{executionSlot:call=>JSON.stringify([call.admission.d.principal_id,call.admission.native_binding.profile,call.consent.context.run_id,call.consent.context.child_id??null,call.consent.context.tool_call_id]),executionInput:call=>JSON.stringify(call.preparation?.input??call.args),result:async()=>undefined,execute:async()=>succeeded(),physicalPreview:()=>null,
-    gates:()=>({ownerOrigin:async()=>undefined,effectConsent:async()=>({status:'confirmation_required',scope:{}}),spend:async()=>({action:'block',message:'unused'}),
+  const service=new CapabilityConfirmations(f.storage,cards,{executionSlot:call=>JSON.stringify([call.admission.d.principal_id,call.admission.native_binding.profile,call.consent.context.run_id,call.consent.context.child_id??null,call.consent.context.tool_call_id]),executionInput:call=>JSON.stringify(call.preparation?.input??call.args),result:async()=>undefined,execute:async()=>succeeded(),
+    gates:()=>({send:async()=>({status:'confirmation_required',scope:{}}),spend:async()=>({action:'block',message:'unused'}),
       selfChange:async()=>({action:'block',message:'unused'})}),
 receipt:async()=>{},
     followUp:async call=>{if(call.task_id==='first'&&failing)throw Error('fetch failed');delivered.push(call.task_id);},

@@ -1,4 +1,4 @@
-import {autoEffectApproval} from '../effect-consent.ts';
+import {autoEffectApproval} from './send-consent.ts';
 import {value} from '../../../../../../capability/sdk/ts/receipt.ts';
 import AjvModule from 'ajv/dist/2020.js';
 import {readFileSync} from 'node:fs';
@@ -28,7 +28,7 @@ export interface GatewayCall {
   prepared?:{target?:string;task_type?:string;summary?:string;confirmation_content?:string;display_name?:string;
     preview_items?:string[];work_items?:import('../../../../../../capability/contracts/work-items.ts').WorkItem[]};
 }
-export interface GatewayBinding extends RunBinding {session_id?:string; child_id?:string|null; scope: string; invocation: 'interactive'|'background'|'cron';native?:NativeToolPolicy;ride_origin?:string;
+export interface GatewayBinding extends RunBinding {session_id?:string; child_id?:string|null; scope: string; invocation: 'interactive'|'background'|'cron';native?:NativeToolPolicy;
   admission?:import('../admission.ts').AdmissionEntry;context?:import('../runtime.ts').ToolCall['context']}
 export type GatewayDecision = {action: 'allow'} | {action: 'modify'; args: Record<string, unknown>} |
   {action: 'block'; message: string} | {action: 'approve'; message: string; rule_key: string} |

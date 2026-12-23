@@ -1,13 +1,13 @@
 import {bundledPackagePolicies} from '../packages.ts';
 import type {CapabilityGateway} from '../gateway.ts';
-import type {HermesClient} from '../../hermes-client.ts';
+import type {CapabilityHostPort} from '../../harness-port.ts';
 import {check} from '../../contracts.ts';
 
 /** Project the host's managed package selection into the existing gateway catalog. */
 export class BundledPackages {
-  private gateway:CapabilityGateway; private host:HermesClient;
+  private gateway:CapabilityGateway; private host:CapabilityHostPort;
   private managed:Set<string>|undefined;
-  constructor(gateway:CapabilityGateway, host:HermesClient) {this.gateway=gateway;this.host=host;}
+  constructor(gateway:CapabilityGateway, host:CapabilityHostPort) {this.gateway=gateway;this.host=host;}
 
   async refresh():Promise<Set<string>> {
     const state:{tools:string[];managed_packages:string[]} = await this.host.capability('package-list', {});

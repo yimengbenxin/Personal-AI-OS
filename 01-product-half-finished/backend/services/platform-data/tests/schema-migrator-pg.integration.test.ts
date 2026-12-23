@@ -11,7 +11,6 @@ import { loadMigrations, migrateDatabase } from "../src/schema-migrator.ts";
 // Disposable cluster only (never production): PAIOS_MIGRATOR_TEST_DATABASE_URL=postgresql://user@127.0.0.1:55439/postgres
 const url = process.env.PAIOS_MIGRATOR_TEST_DATABASE_URL;
 const MIGRATIONS = new URL("../../../migrations", import.meta.url).pathname;
-const HEAD = 22;
 const skip = url ? false : "PAIOS_MIGRATOR_TEST_DATABASE_URL not set";
 if (url) { const u = new URL(url); assert.equal(u.hostname, "127.0.0.1"); assert.equal(u.port, "55439"); }
 
@@ -32,6 +31,7 @@ async function withDb(fn: (pool: Pool, name: string) => Promise<void>) {
   }
 }
 const ups = () => readdirSync(MIGRATIONS).filter(f => f.endsWith(".up.sql")).sort();
+const HEAD = ups().length;
 const rawApply = async (pool: Pool, upTo: number, skipVersions: number[] = []) => {
   for (const f of ups()) { const v = Number(f.slice(0, 4)); if (v <= upTo && !skipVersions.includes(v)) await pool.query(readFileSync(join(MIGRATIONS, f), "utf8")); }
 };

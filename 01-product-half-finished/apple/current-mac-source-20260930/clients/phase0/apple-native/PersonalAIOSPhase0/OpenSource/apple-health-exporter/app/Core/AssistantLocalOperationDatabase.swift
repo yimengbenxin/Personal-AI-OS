@@ -1,6 +1,7 @@
 import Foundation
 import GRDB
 import CryptoKit
+import os
 
 // This store is deliberately endpoint-local. It is a crash/relaunch cache for
 // Apple-client work and is never a T02/PostgreSQL or T10 DeliveryReceipt store.
@@ -133,6 +134,13 @@ private struct AssistantLocalQwenHandoff: Codable {
     var reply: AssistantRetainedPrompt?
 }
 
+struct ProductHistoryReconciliation: Equatable, Sendable {
+    let didDiscard: Bool
+    let preservedOperationIDs: Set<String>
+    let preservedMoveEventIDs: Set<String>
+    let preservedMoveCheckpointIdentities: Set<String>
+}
+
 final class AssistantLocalOperationDatabase: AppleLocalPendingCaching, @unchecked Sendable {
     static let requiredFileProtection = FileProtectionType.completeUntilFirstUserAuthentication
     private static let maximumOperationIDLength = 128
@@ -148,6 +156,12 @@ final class AssistantLocalOperationDatabase: AppleLocalPendingCaching, @unchecke
 
     private let queue: DatabaseQueue
     private let fileManager: FileManager
+    private let historyAdmissionLock = NSLock()
+    private var preExistingMoveCheckpointIdentities: Set<String> = []
+    private var preReadyOperationIDs = Set<String>()
+    private var preReadyMoveEventIDs = Set<String>()
+    private var preReadyMoveCheckpointIdentities = Set<String>()
+    private var initialEpochSeeded = false
 #if targetEnvironment(simulator)
     private var simulatorProtectionWriteSucceededPaths = Set<String>()
 #endif
@@ -214,6 +228,15 @@ final class AssistantLocalOperationDatabase: AppleLocalPendingCaching, @unchecke
         try queue.write { db in
             try pruneCompletedOperations(db: db)
         }
+        let marker = url.appendingPathExtension("history-epoch")
+        let seeded = fileManager.fileExists(atPath: marker.path)
+        let existingCheckpoints: Set<String> = seeded ? [] : try queue.read { db in
+            Set(try String.fetchAll(db, sql: "SELECT identity FROM move_checkpoint"))
+        }
+        historyAdmissionLock.withLock {
+            initialEpochSeeded = seeded
+            preExistingMoveCheckpointIdentities = existingCheckpoints
+        }
         try protectSQLiteFiles()
     }
 
@@ -241,28 +264,129 @@ final class AssistantLocalOperationDatabase: AppleLocalPendingCaching, @unchecke
     }
 
     /// History generation from the authenticated server; never exposed as a local/model operation.
-    func discardProductHistory(epoch: String) throws {
+    @discardableResult
+    func discardProductHistory(epoch: String) throws -> Bool {
+        try reconcileProductHistory(epoch: epoch).didDiscard
+    }
+
+    func reconcileProductHistory(epoch: String) throws -> ProductHistoryReconciliation {
         try AssistantHistoryFiles.locked {
-        let marker = databaseURL.appendingPathExtension("history-epoch")
-        if (try? String(contentsOf: marker, encoding: .utf8)) == epoch { return }
-        try queue.write { db in
-            try db.execute(sql: "PRAGMA secure_delete=ON")
-            let old = try placeState(db)
-            var fresh = PlaceSensingState()
-            fresh.enabled = old.enabled; fresh.identity = old.identity; fresh.needsRegionSync = old.enabled
-            for table in ["local_receipt_cache", "local_operations", "place_outbox", "move_outbox", "move_checkpoint", "place_state"] {
-                try db.execute(sql: "DELETE FROM \(table)")
+            let marker = databaseURL.appendingPathExtension("history-epoch")
+            let existing: String? = fileManager.fileExists(atPath: marker.path)
+                ? try String(contentsOf: marker, encoding: .utf8)
+                : nil
+            if existing == epoch {
+                markInitialEpochSeeded()
+                return ProductHistoryReconciliation(didDiscard: false, preservedOperationIDs: [], preservedMoveEventIDs: [], preservedMoveCheckpointIdentities: [])
             }
-            try db.execute(sql: "INSERT INTO place_state(id,payload) VALUES(1,?)", arguments: [try JSONEncoder().encode(fresh)])
+            var preservedOps = Set<String>()
+            var preservedMoves = Set<String>()
+            var preservedCheckpoints = Set<String>()
+            if existing == nil {
+                let hasLegacy = try queue.read { db -> Bool in
+                    let snapshot = historyAdmissionLock.withLock {
+                        (preReadyOperationIDs, preReadyMoveEventIDs, preReadyMoveCheckpointIdentities)
+                    }
+                    preservedOps = snapshot.0
+                    preservedMoves = snapshot.1
+                    preservedCheckpoints = snapshot.2
+                    if try Self.hasRow(db, table: "local_receipt_cache") { return true }
+                    if try Self.hasRow(db, table: "place_outbox") { return true }
+                    if try Self.hasRow(db, table: "local_operations", keyColumn: "operation_id", excluding: preservedOps) { return true }
+                    if try Self.hasRow(db, table: "move_outbox", keyColumn: "id", excluding: preservedMoves) { return true }
+                    if try Self.hasRow(db, table: "move_checkpoint", keyColumn: "identity", excluding: preservedCheckpoints) { return true }
+                    return false
+                }
+                if !hasLegacy {
+                    try Data(epoch.utf8).write(to: marker, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                    markInitialEpochSeeded()
+                    return ProductHistoryReconciliation(
+                        didDiscard: false,
+                        preservedOperationIDs: preservedOps,
+                        preservedMoveEventIDs: preservedMoves,
+                        preservedMoveCheckpointIdentities: preservedCheckpoints
+                    )
+                }
+            }
+            try queue.write { db in
+                if existing == nil {
+                    let snapshot = historyAdmissionLock.withLock {
+                        (preReadyOperationIDs, preReadyMoveEventIDs, preReadyMoveCheckpointIdentities)
+                    }
+                    preservedOps = snapshot.0
+                    preservedMoves = snapshot.1
+                    preservedCheckpoints = snapshot.2
+                }
+                try db.execute(sql: "PRAGMA secure_delete=ON")
+                let old = try placeState(db)
+                var fresh = PlaceSensingState()
+                fresh.enabled = old.enabled; fresh.identity = old.identity; fresh.needsRegionSync = old.enabled
+                try db.execute(sql: "DELETE FROM local_receipt_cache")
+                try db.execute(sql: "DELETE FROM place_outbox")
+                try db.execute(sql: "DELETE FROM place_state")
+                try Self.deleteRows(db, table: "local_operations", keyColumn: "operation_id", preserving: preservedOps)
+                try Self.deleteRows(db, table: "move_outbox", keyColumn: "id", preserving: preservedMoves)
+                try Self.deleteRows(db, table: "move_checkpoint", keyColumn: "identity", preserving: preservedCheckpoints)
+                try db.execute(sql: "INSERT INTO place_state(id,payload) VALUES(1,?)", arguments: [try JSONEncoder().encode(fresh)])
+            }
+            try Data(epoch.utf8).write(to: marker, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            markInitialEpochSeeded()
+            do {
+                try queue.writeWithoutTransaction { db in
+                    guard let row = try Row.fetchOne(db, sql: "PRAGMA wal_checkpoint(TRUNCATE)") else { return }
+                    let busy: Int = row["busy"]
+                    if busy == 0 {
+                        try db.execute(sql: "VACUUM")
+                    } else {
+                        Logger(subsystem: "ai.paios.personal.phase0", category: "history")
+                            .warning("Skipped history VACUUM because WAL checkpoint busy=\(busy)")
+                    }
+                }
+            } catch {
+                Logger(subsystem: "ai.paios.personal.phase0", category: "history")
+                    .warning("Best-effort history WAL checkpoint/VACUUM deferred: \(String(describing: error), privacy: .public)")
+            }
+            return ProductHistoryReconciliation(
+                didDiscard: true,
+                preservedOperationIDs: preservedOps,
+                preservedMoveEventIDs: preservedMoves,
+                preservedMoveCheckpointIdentities: preservedCheckpoints
+            )
         }
-        try queue.writeWithoutTransaction { db in
-            guard let row = try Row.fetchOne(db, sql: "PRAGMA wal_checkpoint(TRUNCATE)") else { throw CocoaError(.fileWriteUnknown) }
-            let busy: Int = row["busy"]
-            guard busy == 0 else { throw CocoaError(.fileWriteUnknown) }
-            try db.execute(sql: "VACUUM")
+    }
+
+    private func markInitialEpochSeeded() {
+        historyAdmissionLock.withLock {
+            initialEpochSeeded = true
+            preExistingMoveCheckpointIdentities.removeAll()
+            preReadyOperationIDs.removeAll()
+            preReadyMoveEventIDs.removeAll()
+            preReadyMoveCheckpointIdentities.removeAll()
         }
-        try Data(epoch.utf8).write(to: marker, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+
+    private static func hasRow(_ db: Database, table: String, keyColumn: String? = nil, excluding ids: Set<String> = []) throws -> Bool {
+        guard let keyColumn, !ids.isEmpty else {
+            return (try Int.fetchOne(db, sql: "SELECT 1 FROM \(table) LIMIT 1")) != nil
         }
+        let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
+        return (try Int.fetchOne(
+            db,
+            sql: "SELECT 1 FROM \(table) WHERE \(keyColumn) NOT IN (\(placeholders)) LIMIT 1",
+            arguments: StatementArguments(Array(ids))
+        )) != nil
+    }
+
+    private static func deleteRows(_ db: Database, table: String, keyColumn: String, preserving ids: Set<String>) throws {
+        guard !ids.isEmpty else {
+            try db.execute(sql: "DELETE FROM \(table)")
+            return
+        }
+        let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
+        try db.execute(
+            sql: "DELETE FROM \(table) WHERE \(keyColumn) NOT IN (\(placeholders))",
+            arguments: StatementArguments(Array(ids))
+        )
     }
 
     private func placeState(_ db: Database) throws -> PlaceSensingState {
@@ -306,14 +430,24 @@ final class AssistantLocalOperationDatabase: AppleLocalPendingCaching, @unchecke
 
     func preserveMoveEvents(_ records: [MoveLifecycleRecord], checkpoint: Data? = nil) throws {
         try queue.write { db in
-            if let checkpoint, let identity = records.first?.identity {
+            let checkpointIdentity = checkpoint != nil ? records.first?.identity : nil
+            if let checkpoint, let identity = checkpointIdentity {
                 try db.execute(sql: "INSERT OR REPLACE INTO move_checkpoint VALUES (?, ?)", arguments: [identity, checkpoint])
             }
+            var insertedIDs: [String] = []
             for record in records {
                 guard let identity = record.identity else { throw CentralTextError.contextChanged() }
                 if try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM move_outbox WHERE id = ?", arguments: [record.id]) == 1 { continue }
                 guard try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM move_outbox")! < 256 else { throw CentralTextError.unavailable }
                 try db.execute(sql: "INSERT INTO move_outbox VALUES (?, ?, ?)", arguments: [record.id, identity, try JSONEncoder().encode(record)])
+                insertedIDs.append(record.id)
+            }
+            historyAdmissionLock.withLock {
+                guard !initialEpochSeeded else { return }
+                preReadyMoveEventIDs.formUnion(insertedIDs)
+                if let checkpointIdentity, !insertedIDs.isEmpty || !preExistingMoveCheckpointIdentities.contains(checkpointIdentity) {
+                    preReadyMoveCheckpointIdentities.insert(checkpointIdentity)
+                }
             }
         }
         try protectSQLiteFiles()
@@ -329,6 +463,7 @@ final class AssistantLocalOperationDatabase: AppleLocalPendingCaching, @unchecke
     func acknowledgeMoveEvent(id: String, identity: String) throws {
         try queue.write { db in
             try db.execute(sql: "DELETE FROM move_outbox WHERE id = ? AND identity = ?", arguments: [id, identity])
+            historyAdmissionLock.withLock { _ = preReadyMoveEventIDs.remove(id) }
         }
     }
 
@@ -336,6 +471,10 @@ final class AssistantLocalOperationDatabase: AppleLocalPendingCaching, @unchecke
         try queue.write { db in
             try db.execute(sql: "DELETE FROM move_checkpoint WHERE identity != ?", arguments: [identity])
             try db.execute(sql: "INSERT OR REPLACE INTO move_checkpoint VALUES (?, ?)", arguments: [identity, data])
+            historyAdmissionLock.withLock {
+                guard !initialEpochSeeded, !preExistingMoveCheckpointIdentities.contains(identity) else { return }
+                preReadyMoveCheckpointIdentities.insert(identity)
+            }
         }
         try protectSQLiteFiles()
     }
@@ -772,6 +911,17 @@ final class AssistantLocalOperationDatabase: AppleLocalPendingCaching, @unchecke
         }
     }
 
+    func hasPendingQwenHandoff(identity: String, nonce: String, now: Date = Date()) throws -> Bool {
+        try queue.read { db in
+            try qwenHandoffs(db: db).contains {
+                $0.state == .pending && $0.handoff.identity == identity && $0.handoff.pending.nonce == nonce &&
+                $0.handoff.reply == nil &&
+                now.timeIntervalSince($0.handoff.pending.createdAt) >= 0 &&
+                now.timeIntervalSince($0.handoff.pending.createdAt) <= QwenHandoff.validity
+            }
+        }
+    }
+
     func pendingQwenReply(identity: String) throws -> AssistantRetainedPrompt? {
         try queue.read { db in try qwenHandoffs(db: db).first(where: { $0.state == .pending && $0.handoff.identity == identity && $0.handoff.reply != nil })?.handoff.reply }
     }
@@ -808,6 +958,9 @@ final class AssistantLocalOperationDatabase: AppleLocalPendingCaching, @unchecke
             let payload = try JSONEncoder().encode(control), now = Date().timeIntervalSince1970
             try db.execute(sql: "INSERT INTO local_operations (operation_id, kind, fingerprint, state, created_at, updated_at, attempt_count, replay_payload) VALUES (?, 'care_safe', ?, 'pending', ?, ?, 0, ?)",
                 arguments: [control.controlID, Self.stopReplayFingerprint(payload), now, now, payload])
+            historyAdmissionLock.withLock {
+                if !initialEpochSeeded { preReadyOperationIDs.insert(control.controlID) }
+            }
             return control
         }
         try protectSQLiteFiles()
@@ -867,6 +1020,9 @@ final class AssistantLocalOperationDatabase: AppleLocalPendingCaching, @unchecke
             }
             let now = Date().timeIntervalSince1970
             try db.execute(sql: "INSERT INTO local_operations (operation_id, kind, fingerprint, state, created_at, updated_at, attempt_count, replay_payload) VALUES (?, ?, ?, ?, ?, ?, 0, ?)", arguments: [operationID, kind, fingerprint, kind == "stop" ? "stop_unknown" : "pending", now, now, payload])
+            historyAdmissionLock.withLock {
+                if !initialEpochSeeded { preReadyOperationIDs.insert(operationID) }
+            }
         }
         try protectSQLiteFiles()
     }
@@ -1311,6 +1467,10 @@ struct MoveLifecycleRecord: Codable, Sendable {
     let identity: String?
     let sourceSession: String?
     let bytes: Data
+
+    var operation: String? {
+        (try? JSONSerialization.jsonObject(with: bytes) as? [String: Any])?["operation"] as? String
+    }
 
     init(event: MoveEvent, identity: String?, sourceSession: String?) throws {
         id = UUID().uuidString.lowercased()

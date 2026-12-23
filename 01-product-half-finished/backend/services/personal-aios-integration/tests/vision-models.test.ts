@@ -148,16 +148,6 @@ test('offline corpus retains existing labels and legacy originals after collecti
 });
 
 
-test('front search forwards only the public query to the native search endpoint',async()=>{
-  const client=new HermesClient('http://127.0.0.1:8642','synthetic-token-at-least-24-chars',1000,4096,undefined,
-    (async(url,options)=>{
-      assert.equal(String(url),'http://127.0.0.1:8642/v1/paios/front-search');
-      assert.deepEqual(JSON.parse(String(options?.body)),{query:'public question'});
-      return Response.json({success:true,data:{web:[]}});
-    }) as typeof fetch);
-  assert.deepEqual(await client.searchCall('public question'),{success:true,data:{web:[]}});
-});
-
 test('auxiliary RPC carries the exact admitted execution without accepting an owner field',async()=>{
   const source={run_id:'bound-run',session_id:'canonical-session'},requests:any[]=[];
   const http:typeof fetch=async(url,options)=>{

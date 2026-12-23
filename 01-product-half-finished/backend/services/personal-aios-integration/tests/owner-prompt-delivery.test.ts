@@ -1,3 +1,4 @@
+import {TEST_HANG_TIMEOUT_MS} from './support/harness.ts';
 import {waitForCondition} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -14,7 +15,7 @@ import {policy} from './sealed-replay-check.ts';
 const now='2026-10-01T00:00:00.000Z';
 const wire=JSON.parse(await fs.readFile(new URL('./fixtures/native-final-response/native-proof.json',import.meta.url),'utf8')) as NativeRun;
 for(const kind of ['owner','observation','model-none','model-after-tool','model-reopen-after-cancel'] as const)
-test(`owner prompt delivery while a delegated child remains active: ${kind}`,{timeout:60000},async t=>{
+test(`owner prompt delivery while a delegated child remains active: ${kind}`,{timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
   const root=await fs.mkdtemp(join(tmpdir(),'paios-owner-delivery-')),storage=new PosixStorage(root);
   const released=Promise.withResolvers<void>(),quickReady=Promise.withResolvers<void>(),completed=Promise.withResolvers<void>();
   const runs=new Map<string,NativeRun>();let creates=0,childActive=true,runtime:PersonalAIOSRuntime;

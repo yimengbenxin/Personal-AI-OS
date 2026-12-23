@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {TEST_HANG_TIMEOUT_MS} from './support/harness.ts';
 import assert from 'node:assert/strict';
 import {promises as fs} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -44,7 +45,7 @@ for(const source of ['legacy file','interrupted intent'] as const)test(`${source
   const tick=storage.withTierGate(gate,()=>storage.advanceTierIngress(64)).then(()=>null,error=>error.message as string);
   let timed:unknown;
   try{await Promise.race([Promise.all([observed.promise,queued.promise]),tick.then(result=>{throw new Error(`input stopped before queuing: ${result}`);})]);
-    deadline=performance.now();gate.deadline=deadline;timed=await Promise.race([tick,new Promise(resolve=>setTimeout(()=>resolve('still waiting'),250))]);}
+    deadline=performance.now();gate.deadline=deadline;timed=await Promise.race([tick,new Promise(resolve=>setTimeout(()=>resolve('still waiting'),TEST_HANG_TIMEOUT_MS).unref())]);}
   finally{release.resolve();await writing;await tick;}
   assert.equal(timed,'fixture deadline','maintenance must return while the original writer is still active');
   assert.equal(await storage.tierPendingInput('key',key),source==='interrupted intent',

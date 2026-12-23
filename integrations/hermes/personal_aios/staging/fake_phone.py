@@ -218,7 +218,7 @@ def _record(tool: str, result: dict | None = None, **args) -> None:
 @mcp.tool()
 async def phone_task(goal: str, max_steps: int = 80, latitude: float | None = None, longitude: float | None = None,
                      payment_intent: str | None = None, app: str | None = None, tier: str = "fast",
-                     ride_ok: bool = False, title: str = "", repeat: bool = False, principal_id: str = "", *, effect: dict,
+                     ride_ok: bool = False, title: str = "", repeat: bool = False, principal_id: str = "", *, task_type: str,
                      job_id: str | None = None, origin_processed_event_id: str | None = None,
                      context: dict | None = None, self_check_of: str | None = None) -> dict:
     """在执行手机上替用户办一件事（后台执行，立刻返回 started；结果之后以 errand_result 事件回来）。参数含义同正式执行器。
@@ -239,7 +239,7 @@ async def phone_task(goal: str, max_steps: int = 80, latitude: float | None = No
     job_id = job_id or f"job-{uuid.uuid4().hex[:12]}"
     _record("phone_task", result={"status": "started", "job_id": job_id}, goal=goal, max_steps=max_steps, latitude=latitude, longitude=longitude,
             payment_intent=payment_intent, app=app, tier=tier, ride_ok=ride_ok, title=title, repeat=repeat, principal_id=principal_id,
-            effect=effect, origin_processed_event_id=origin_processed_event_id, self_check_of=self_check_of)
+            task_type=task_type, origin_processed_event_id=origin_processed_event_id, self_check_of=self_check_of)
     _jobs[job_id] = {"principal_id": principal_id, "goal": goal, "app": app, "since": time.time(), "payment_intent": payment_intent, "tier": tier,
                      "started_at": _now(), "phone_started_at": None, "payment_owner": payment_lineage.capture(os.environ.get("PAIOS_ERRAND_SPOOL"),
                          {"principal_id": principal_id, "app": app, "goal": goal, "payment_intent": payment_intent})}
@@ -248,7 +248,7 @@ async def phone_task(goal: str, max_steps: int = 80, latitude: float | None = No
     job.update({key: value for key, value in {"origin_processed_event_id": origin_processed_event_id,
                 "self_check_of": self_check_of}.items() if value is not None})
     if (os.environ.get("PAIOS_FAKE_PHONE_STALL_ONCE") == "1" and not _stall_once_used
-            and effect.get("kind") == "read" and not payment_intent and not job["payment_owner"]):
+            and task_type in {"read", "read_app"} and not payment_intent and not job["payment_owner"]):
         job["synthetic_stall"] = True
         _stall_once_used = True
     if payment_intent:

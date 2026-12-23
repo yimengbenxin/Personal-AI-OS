@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import {waitForCondition} from './native-run-stream-fixture.ts';
 import {ReceiptLedger} from '../src/capability/ledger.ts';
 import {PosixStorage} from '../src/storage.ts';
@@ -11,6 +12,7 @@ import {paymentFixture,phone,glasses,passing,signed} from './payment-fixture.ts'
 import {handlePaymentExecutor} from '../src/payment/executor-api.ts';
 import {PAYMENT_STATES,TERMINAL_STATES} from '../src/payment/contracts.ts';
 import {PAYMENT_LIVE_LIMIT} from '../src/payment/wire-budget.ts';
+import {ContractError} from '../src/contracts.ts';
 import {MAC_CAPABILITIES} from '../src/source-authority.ts';
 type Fixture=Awaited<ReturnType<typeof paymentFixture>>;
 const state=(f:Fixture,id:string)=>f.authority.store.getPayment(id)!.state;
@@ -422,7 +424,7 @@ test('I5: source expiry during voice verification returns to the card and surfac
 });
 test('executor HTTP fixture authenticates checkpoints and polls the authoritative method through paid',async t=>{
   const f=await paymentFixture(t),key='fixture-executor-secret-32-bytes-long',server=createServer((req,res)=>{void handlePaymentExecutor(req,res,f.authority,key,32768);});
-  server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>new Promise<void>(r=>server.close(()=>r())));
+  server.listen(0,'127.0.0.1');await once(server,'listening');scope(t).defer(()=>new Promise<void>(r=>server.close(()=>r())));
   const address=server.address();assert.ok(address&&typeof address!=='string');const url=`http://127.0.0.1:${address.port}/internal/payment/executor/checkpoints`;
   const c=await f.open(),send=(token:string)=>fetch(url,{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},body:JSON.stringify(c.checkpoint)});
   const denied=await send('wrong');assert.equal(denied.status,401);assert.equal((await denied.json() as {error_code:string}).error_code,'PAYMENT_EXECUTOR_AUTH_REQUIRED');
@@ -634,8 +636,6 @@ test('external checkout binds admitted quote/order/status receipts, survives res
   await assert.rejects(f.authority.abort(id,{reason:'EXECUTOR_LOST'}),{code:'PAYMENT_EXTERNAL_CHECKOUT_ONLY'});
   await f.authority.observePayUtterance('owner',f.utterance());assert.equal(f.authority.store.getGrant(id),undefined);
   assert.ok(!JSON.stringify([response,f.authority.status('owner',intent),f.authority.store.events(),f.contexts,f.updates]).includes('fixture-private'));
-  f.reopen();f.authority.bindLedger(ledger);await f.advance(f.config.intent_ttl_s*1000+1);
-  assert.equal(card().payment_status,'unknown');assert.equal(f.authority.store.activePayments('owner',2)[0]!.payment_id,id);
   assert.deepEqual(await f.authority.externalCheckout(identity,intent,order.id),response);
   const unpaid=await admit({kind:'status',merchant:'麦当劳',order_id:'order-a',payment_status:'unpaid'});
   assert.equal((await f.authority.externalStatus(identity,unpaid.id)).payment_status,'unpaid');
@@ -648,11 +648,16 @@ test('external checkout binds admitted quote/order/status receipts, survives res
   await assert.rejects(f.authority.externalStatus({...followup,principal_id:'other-owner'},later.id),{code:'PAYMENT_RECEIPT_SCOPE_DENIED'});
   await f.authority.externalStatus(followup,later.id);assert.equal(card().payment_status,'unpaid');
   await f.authority.externalStatus(identity,unknown.id);assert.equal(card().payment_status,'unpaid');
-  assert.deepEqual(await f.authority.cancel('owner',intent),{status:'cancelled',payment_id:id,order_cancel:'not_attempted'});
-  const afterCancel=await admit({kind:'status',merchant:'麦当劳',order_id:'order-a',payment_status:'unpaid'});
-  await f.authority.externalStatus(identity,afterCancel.id);
-  assert.deepEqual((f.authority.status('owner',intent).payments as Record<string,unknown>[])[0],
-    {payment_id:id,state:'cancelled',amount_yuan:16.6,payee:'麦当劳',payment_status:'unpaid',order_cancel:'not_attempted'});
+  // P0-3: external checkout expires cleanly after intent TTL and late unpaid/unknown never resurrects it, while late paid still settles.
+  f.reopen();f.authority.bindLedger(ledger);await f.advance(f.config.intent_ttl_s*1000+1);
+  assert.equal(f.authority.store.getPayment(id)!.state,'expired');
+  assert.equal(f.authority.store.getPayment(id)!.order_cancel,'not_attempted');
+  assert.equal((f.authority.status('owner',intent).intent as {state:string}).state,'closed');
+  assert.equal(f.authority.store.activePayments('owner',2).some(p=>p.payment_id===id),false);
+  const afterExpire=await admit({kind:'status',merchant:'麦当劳',order_id:'order-a',payment_status:'unpaid'});
+  await f.authority.externalStatus(identity,afterExpire.id);
+  assert.equal(f.authority.store.getPayment(id)!.state,'expired');
+  assert.equal((f.authority.status('owner',intent).intent as {state:string}).state,'closed');
   const paid=await admit({kind:'status',merchant:'麦当劳',order_id:'order-a',payment_status:'paid'});
   await f.authority.externalStatus(identity,paid.id);assert.equal(card().payment_status,'paid');
   assert.match(f.contexts.at(-1)!,/付款成功/);assert.doesNotMatch(f.contexts.at(-1)!,/打开.*付款|自行付款/);
@@ -665,4 +670,88 @@ test('external checkout binds admitted quote/order/status receipts, survives res
   f.reopen({...f.config,staging:true});f.authority.bindLedger(ledger);
   assert.equal((f.authority.status('owner',intent).payments as Record<string,unknown>[])[0]!.state,'failed');
   assert.deepEqual(await f.authority.externalStatus(identity,paid.id),{status:'not_found'});
+});
+
+test('P0-3 & P0-5: external card cancel frees live slot and outbox isolates/dead-letters revoked or terminal offline rows',async t=>{
+  const f=await paymentFixture(t),ledger=new ReceiptLedger(new PosixStorage(f.directory));f.authority.bindLedger(ledger);
+  const identity={principal_id:'owner',run_id:'ext-run',child_id:'w',task_id:'t',tool_call_id:'tc'};
+  const req=await f.authority.request({principal_id:'owner',run_id:'ext-run',tool_call_id:'req-1',child_id:'w',session_id:'s',processed_event_id:'d-ext-1',
+    initiating:f.initiating('text'),initiating_text:'麦当劳',purpose:'午饭',app:'麦当劳',budget_fen:3000},true);
+  const intent=String(req.intent_id);
+  const q=await ledger.admit(identity,{child_id:'w',task_id:'t',tool_call_id:'q1',tool_name:'food_order',args:{},package:'mcd',package_version:'1.0.0',version_digest:'v1'},
+    {...succeeded({values:[{key:'price',value:1500,unit:'CNY_fen',provenance:'observed',source:'mcd:q',as_of:'2026-10-16T00:00:00.000Z'}]}),external_checkout:{kind:'quote',amount:{value:1500,unit:'fen'}}});
+  await f.authority.externalQuote(identity,intent,q.id,'mcd','1.0.0','v1');
+  const o=await ledger.admit(identity,{child_id:'w',task_id:'t',tool_call_id:'tc',tool_name:'food_order',args:{},package:'mcd',package_version:'1.0.0',version_digest:'v1'},
+    {...succeeded(),external_checkout:{kind:'order',merchant:'麦当劳',order_id:'ord-cancel',amount:{value:1500,unit:'fen'},qr_url:'https://checkout.example/c',quote_receipt_ref:q.id}});
+  const opened=await f.authority.externalCheckout(identity,intent,o.id),pid=String(opened.payment_id);
+  await assert.rejects(f.authority.input(phone,{operation:'payment_decide',payment_id:pid,decision:'pay'}),{code:'PAYMENT_EXTERNAL_CHECKOUT_ONLY'});
+  const cancelled=await f.authority.input(phone,{operation:'payment_decide',control_id:'ctrl-cancel',payment_id:pid,decision:'cancel'});
+  assert.equal(cancelled?.state,'cancelled');
+  assert.equal(f.authority.store.getPayment(pid)!.order_cancel,'not_attempted');
+  assert.equal(f.authority.store.activePaymentCount('owner'),0);
+  // Outbox HOL isolation: revoked owner row dead-letters with update_dropped; active offline owner row does not block owner-b.
+  const openForB=async(seq:number)=>{
+    const r=await f.authority.request({principal_id:'owner-b',run_id:`run-b-${seq}`,tool_call_id:'t',session_id:'sb',processed_event_id:`db-${seq}`,
+      initiating:f.initiating('text',{...phone,principal_id:'owner-b',device_id:'phone-b'}),initiating_text:'午饭',purpose:'午饭',app:'千问',budget_fen:3000},true);
+    const c=await f.authority.checkpoint({intent_id:String(r.intent_id),job_id:`jb-${seq}`,seq:1,app:'千问',checkout:'cashier',amount_fen:1500,payee:'店B',items:['饭'],screen_sha256:'a'.repeat(64),read_at:new Date(f.now).toISOString()});
+    return {intent_id:String(r.intent_id),payment_id:String(c.payment_id)};
+  };
+  const cardB=await openForB(1),pB=f.authority.store.getPayment(cardB.payment_id)!,iB=f.authority.store.getIntent(cardB.intent_id)!;
+  const pA=f.authority.store.getPayment(pid)!,iA=f.authority.store.getIntent(intent)!;
+  const delivered:string[]=[];
+  f.ports.update=async(_i,payment)=>{
+    if(payment.principal_id==='owner')throw new ContractError('PAIRED_DEVICE_REVOKED',403);
+    delivered.push(payment.payment_id);
+  };
+  const ins=f.authority.store.db.prepare('INSERT INTO meta(key,value) VALUES(?,?)');
+  ins.run(`payment-update:${pA.payment_id}:99:closed`,JSON.stringify({intent:iA,payment:{...pA,version:99},event:'closed',extra:{}}));
+  ins.run(`payment-update:${pB.payment_id}:99:card_opened`,JSON.stringify({intent:iB,payment:{...pB,version:99},event:'card_opened',extra:{}}));
+  await f.authority.cancel('owner-b',cardB.intent_id);
+  assert.ok(f.authority.store.events(pA.payment_id).some(e=>e.kind==='update_dropped'&&e.data.reason==='PAIRED_DEVICE_REVOKED'));
+  assert.equal(f.authority.store.db.prepare("SELECT COUNT(*) AS n FROM meta WHERE key LIKE 'payment-update:%'").get()!.n,0);
+  const activeA=await f.open(),activeB=await openForB(2);
+  f.ports.update=async(_i,payment)=>{
+    if(payment.principal_id==='owner')throw new ContractError('PAYMENT_SOURCE_NOT_CONNECTED',409);
+    delivered.push(payment.payment_id);
+  };
+  ins.run(`payment-update:${activeA.payment_id}:99:card_opened`,JSON.stringify({intent:f.authority.store.getIntent(activeA.intent_id)!,payment:{...f.authority.store.getPayment(activeA.payment_id)!,version:99},event:'card_opened',extra:{}}));
+  await f.authority.cancel('owner-b',activeB.intent_id);
+  assert.notEqual(f.authority.store.db.prepare('SELECT 1 FROM meta WHERE key=?').get(`payment-update:${activeA.payment_id}:99:card_opened`),undefined,'active offline row remains queued for owner');
+});
+
+test('audit P0-3 & P1-6: late out-of-order paid receipt settles expired order once, clears EXPIRED reason, and retains highest status index',async t=>{
+  const f=await paymentFixture(t),ledger=new ReceiptLedger(new PosixStorage(f.directory));f.authority.bindLedger(ledger);
+  const identity={principal_id:'owner',run_id:'late-paid-run',child_id:'w',task_id:'t',tool_call_id:'tc'};
+  const req=await f.authority.request({principal_id:'owner',run_id:'late-paid-run',tool_call_id:'req-1',child_id:'w',session_id:'s',processed_event_id:'d-late-1',
+    initiating:f.initiating('text'),initiating_text:'麦当劳',purpose:'午饭',app:'麦当劳',budget_fen:3000},true);
+  const intent=String(req.intent_id);
+  const q=await ledger.admit(identity,{child_id:'w',task_id:'t',tool_call_id:'q1',tool_name:'food_order',args:{},package:'mcd',package_version:'1.0.0',version_digest:'v1'},
+    {...succeeded({values:[{key:'price',value:1500,unit:'CNY_fen',provenance:'observed',source:'mcd:q',as_of:'2026-10-16T00:00:00.000Z'}]}),external_checkout:{kind:'quote',amount:{value:1500,unit:'fen'}}});
+  await f.authority.externalQuote(identity,intent,q.id,'mcd','1.0.0','v1');
+  const o=await ledger.admit(identity,{child_id:'w',task_id:'t',tool_call_id:'tc',tool_name:'food_order',args:{},package:'mcd',package_version:'1.0.0',version_digest:'v1'},
+    {...succeeded(),external_checkout:{kind:'order',merchant:'麦当劳',order_id:'ord-late',amount:{value:1500,unit:'fen'},qr_url:'https://checkout.example/late',quote_receipt_ref:q.id}});
+  const pid=String((await f.authority.externalCheckout(identity,intent,o.id)).payment_id);
+  await f.advance(f.config.intent_ttl_s*1000+1);
+  assert.equal(f.authority.store.getPayment(pid)!.state,'expired');
+  assert.equal(f.authority.store.getPayment(pid)!.reason,'EXPIRED');
+  // Persist earlier paid receipt (lower ledger index) then later unknown receipt (higher index).
+  const earlierPaid=await ledger.admit(identity,{child_id:'w',task_id:'t',tool_call_id:'st-paid',tool_name:'food_order',args:{},package:'mcd',package_version:'1.0.0',version_digest:'v1'},
+    {...succeeded(),external_checkout:{kind:'status',merchant:'麦当劳',order_id:'ord-late',payment_status:'paid'}});
+  const laterUnknown=await ledger.admit(identity,{child_id:'w',task_id:'t',tool_call_id:'st-unk',tool_name:'food_order',args:{},package:'mcd',package_version:'1.0.0',version_digest:'v1'},
+    {...succeeded(),external_checkout:{kind:'status',merchant:'麦当劳',order_id:'ord-late',payment_status:'unknown'}});
+  // Process later unknown first, advancing status_indices past earlierPaid.
+  await f.authority.externalStatus(identity,laterUnknown.id);
+  const idxAfterUnknown=f.authority.store.getPayment(pid)!.external_checkout!.status_indices[identity.run_id]!;
+  assert.equal(f.authority.store.getPayment(pid)!.state,'expired');
+  // Late verified paid receipt still settles once, clears reason: 'EXPIRED', and retains highest status index.
+  await f.authority.externalStatus(identity,earlierPaid.id);
+  const settled=f.authority.store.getPayment(pid)!;
+  assert.equal(settled.state,'paid');assert.equal(settled.reason,null);
+  assert.equal(settled.external_checkout!.payment_status,'paid');
+  assert.equal(settled.external_checkout!.status_indices[identity.run_id],idxAfterUnknown);
+  assert.equal(f.updates.at(-1)?.extra?.payment_status,'paid');
+  // Replay is idempotent.
+  const versionAfterPaid=settled.version;
+  await f.authority.externalStatus(identity,earlierPaid.id);
+  assert.equal(f.authority.store.getPayment(pid)!.version,versionAfterPaid);
 });

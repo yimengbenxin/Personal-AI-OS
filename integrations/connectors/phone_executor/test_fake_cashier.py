@@ -56,7 +56,7 @@ class FakeCashierTests(unittest.IsolatedAsyncioTestCase):
                 cashier = SimpleNamespace(scenario={}, status='unknown', read=read, tap=AsyncMock())
                 with patch.dict(os.environ, PAIOS_ERRAND_SPOOL=tmp), patch.object(fake, 'LOG', os.devnull), \
                      patch.object(fake, '_cashier', cashier), patch.object(fake, '_cashier_scope', ('fixture-owner', '千问')):
-                    job = (await fake.phone_task('从当前页面继续：只读核对原订单', app='千问', principal_id='fixture-owner', effect={"kind": "read", "task_type": "read_app", "requested": True}))['job_id']
+                    job = (await fake.phone_task('从当前页面继续：只读核对原订单', app='千问', principal_id='fixture-owner', task_type='read_app'))['job_id']
                     if started:
                         await asyncio.wait_for(entered.wait(), 1)
                     progress = json.loads((Path(tmp) / f'{job}.running.json').read_text())
@@ -89,7 +89,7 @@ class FakeCashierTests(unittest.IsolatedAsyncioTestCase):
                  patch.object(cashier, 'tap', new_callable=AsyncMock) as tap:
                 for intent in (None, 'pi-owner-b'):
                     started = await fake.phone_task('从当前页面继续：核对原订单', payment_intent=intent,
-                                                    app='千问', principal_id='owner-b', tier='careful', effect={"kind": "read", "task_type": "read_app", "requested": True})
+                                                    app='千问', principal_id='owner-b', tier='careful', task_type='read_app')
                     job = started['job_id']
                     await fake._jobs[job]['task']
                     result = json.loads((Path(tmp) / f'{job}.done.json').read_text())
@@ -142,7 +142,7 @@ class FakeCashierTests(unittest.IsolatedAsyncioTestCase):
                  patch.object(module, 'PaymentCheckpoint', Checkpoint), \
                  patch.object(module.CheckpointConfig, 'from_env', return_value=object()), \
                  patch.object(module.PaymentHTTPClient, 'from_env', return_value=object()):
-                started = await fake.phone_task('点「支付宝付款」付款', payment_intent='pi-test', app='千问', principal_id='owner', effect={"kind": "external", "task_type": "purchase_errand", "requested": True})
+                started = await fake.phone_task('点「支付宝付款」付款', payment_intent='pi-test', app='千问', principal_id='owner', task_type='purchase_errand')
                 job_id = started['job_id']
                 task = fake._jobs[job_id]['task']
                 waiting = Path(tmp) / f'{job_id}.running.json'
@@ -230,7 +230,7 @@ class FakeCashierTests(unittest.IsolatedAsyncioTestCase):
                      patch.object(module, 'PaymentCheckpoint', Checkpoint), \
                      patch.object(module.CheckpointConfig, 'from_env', return_value=object()), \
                      patch.object(module.PaymentHTTPClient, 'from_env', return_value=object()):
-                    started = await fake.phone_task('测试付款', payment_intent='pi-owner', app='千问', principal_id='owner', effect={"kind": "external", "task_type": "purchase_errand", "requested": True})
+                    started = await fake.phone_task('测试付款', payment_intent='pi-owner', app='千问', principal_id='owner', task_type='purchase_errand')
                     jid = started['job_id']
                     job = fake._jobs[jid]
                     self.assertEqual(job['payment_intent'], 'pi-owner')
@@ -250,12 +250,12 @@ class FakeCashierTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_no_intent_preserves_nonpayment_fake(self):
         self.assertNotIn('pay_limit_yuan', inspect.signature(fake.phone_task).parameters)
-        effect = inspect.signature(fake.phone_task).parameters['effect']
-        self.assertEqual(effect.kind, inspect.Parameter.KEYWORD_ONLY)
-        self.assertIs(effect.default, inspect.Parameter.empty)
+        task_type = inspect.signature(fake.phone_task).parameters['task_type']
+        self.assertEqual(task_type.kind, inspect.Parameter.KEYWORD_ONLY)
+        self.assertIs(task_type.default, inspect.Parameter.empty)
         for goal in ('看看微信', '从当前页面继续：看看微信'):
             with patch.dict(os.environ, {}, clear=True):
-                result = await fake.phone_task(goal, app='微信', principal_id='owner', effect={"kind": "read", "task_type": "read_app", "requested": True})
+                result = await fake.phone_task(goal, app='微信', principal_id='owner', task_type='read_app')
             self.assertEqual(result['status'], 'started')
             self.assertNotIn('task', fake._jobs.pop(result['job_id']))
 

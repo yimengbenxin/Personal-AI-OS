@@ -32,7 +32,11 @@ import UserNotifications
     @Published var grants: [FileGrant] = []
     @Published var folders: [AuthorizedFolder] = []
     @Published var listening = false
-    @Published private(set) var callEngine: DesktopCallEngine?
+    let skyHarness: SkyHarnessAgent
+    private let skyFloor = DesktopSkyFloor()
+    @Published private(set) var callEngine: DesktopCallEngine? {
+        didSet { skyFloor.engine = callEngine }
+    }
     private(set) var callSnapshot: AssistantSessionSnapshot? {
         willSet {
             var previous = callSnapshot
@@ -60,7 +64,7 @@ import UserNotifications
         if pause.paused { return "已暂停操作电脑" }
         if listening { return "在听你说" }
         if inFlight > 0 || !errands.isEmpty { return "正在电脑上做事" }
-        if canConfirmVoice && voiceConfirmations.contains(where: { $0.deadline > Date() }) { return "等你确认" }
+        if voiceConfirmations.contains(where: { $0.deadline > Date() }) { return "等你确认" }
         if !confirmations.isEmpty { return "等你确认" }
         return "在呢"
     }
@@ -79,11 +83,35 @@ import UserNotifications
     private var ownerSSH: DesktopOwnerSSH?
     private(set) var androidHost: DesktopAndroidHost?
     var sshAuditURL: URL? { ownerSSH?.auditURL }
+    nonisolated private static let defaultStoreURL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/依米/desktop", isDirectory: true)
+    static let wakeEnabledDefaultsKey = "desktop.wakeEnabled"
+    private let wakeDefaults: UserDefaults?
+    private let injectedBootstrapProvider: (any AssistantBootstrapProviding)?
+    private let mediaPermissions: any MediaPermissionProviding
+    let hostSideServicesEnabled: Bool
+    private let silentAudioBridge: DesktopSilentAudioBridge?
+    private var terminating = false
     private let storeURL: URL
     private let cacheWriter = CentralTerminalCacheWriter()
     private var cacheVersion: UInt64 = 0
+    private(set) var retainedARTC: (any ARTCCallClient)?
+    private(set) var retainedRoom: SystemLiveKitRoomOperator?
+    private(set) var retainedRealtime: LiveKitSessionAdapter?
+    var sessionRealtime: (any AssistantRealtimeTransporting)?
+    private(set) var retainedCoordinator: AssistantSessionCoordinator?
+    private var sessionObserversWired = false
+    private var terminalCacheLoaded = false
+    private var observerConnectionID: UUID?
+    private var activationTask: Task<Void, Never>?
+    private var pendingConnect: Task<Void, Never>?
+    private(set) var hasActivated = false
+    private var lastNetworkPath: AssistantNetworkPathState?
+    private(set) var appActive: Bool
     /// Each coordinator numbers its own snapshots.
-    var session: AssistantSessionCoordinator? { didSet { snapshotRevision = 0 } }
+    var session: AssistantSessionCoordinator? {
+        didSet { if session !== oldValue { snapshotRevision = 0 } }
+    }
     private var transport: DesktopSessionTransport?
     private var desktopTransition: Task<Void, Never>?
     private var terminalTransition: Task<Void, Never>?
@@ -93,6 +121,8 @@ import UserNotifications
     private var networkObservation: Task<Void, Never>?
     private var paymentObservation: Task<Void, Never>?
     private var press: UInt64 = 0
+    private var releasedVoicePress: UInt64 = 0
+    private var backgroundVoicePress: (id: UInt64, open: Bool, realtime: any AssistantRealtimeTransporting)?
     private var autoSend = false
     /// The press window as central reports it: speech is captured only once it is `.recording`.
     @Published private(set) var lastVoicePhase: CentralVoiceTurn.Phase?
@@ -126,14 +156,25 @@ import UserNotifications
     private let notifications: DesktopNotifications?
     private let networkMonitor: any AssistantNetworkPathMonitoring
 
-    init(desktop: (any DesktopControl)? = nil, pairingController: DesktopPairingController? = nil, storeURL: URL = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/依米/desktop", isDirectory: true),
+    init(desktop: (any DesktopControl)? = nil, pairingController: DesktopPairingController? = nil,
+        storeURL: URL = DesktopAppModel.defaultStoreURL,
         ownerSSH: DesktopOwnerSSH? = nil,
         loginItem: DesktopLoginItem? = nil,
         sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         networkMonitor: any AssistantNetworkPathMonitoring = NetworkPathMonitor(),
         ownerUnlockEnabled: Bool = false,
+        hostSideServicesEnabled: Bool = true, silentAudioBridge: DesktopSilentAudioBridge? = nil,
+        wakeDefaults: UserDefaults? = nil,
+        workspaceNotifications: NotificationCenter? = nil,
+        bootstrapProvider: (any AssistantBootstrapProviding)? = nil,
+        mediaPermissions: any MediaPermissionProviding = DesktopMediaPermissionProvider(),
         authenticateOwner: @escaping @Sendable () async throws -> Void = { try await DesktopOwnerAuthentication.touchID() }) throws {
+        self.hostSideServicesEnabled = hostSideServicesEnabled
+        self.silentAudioBridge = silentAudioBridge
+        self.wakeDefaults = wakeDefaults ?? (hostSideServicesEnabled && desktop == nil ? .standard : nil)
+        self.injectedBootstrapProvider = bootstrapProvider
+        self.mediaPermissions = mediaPermissions
+        self.appActive = silentAudioBridge != nil || (NSApp?.isActive ?? false)
         let windowSharing = WindowSharing(); self.windowSharing = windowSharing
         self.storeURL = storeURL; self.sleep = sleep; self.networkMonitor = networkMonitor; self.authenticateOwner = authenticateOwner; self.loginItem = loginItem ?? DesktopLoginItem()
         let keyDirectory = storeURL.appendingPathComponent("secure-enclave-keys", isDirectory: true)
@@ -145,16 +186,34 @@ import UserNotifications
         }
         self.makeSecureStorage = makeSecureStorage
         payment = DesktopPaymentModel(makeKeys: makeSecureKeys)
-        self.desktop = try desktop ?? Desktop(store: storeURL, resources: Bundle.main.resourceURL!, windowSharing: windowSharing)
-        composer = DesktopComposer(desktop: self.desktop)
+        self.pairingController = try pairingController ?? (desktop == nil ? DesktopPairingController(store: DesktopPairingStore(), ownerUnlockEnabled: ownerUnlockEnabled) : nil)
+        let sshDirectory = storeURL.appendingPathComponent("owner-ssh")
+        let cua = EmbeddedCUA(directory: sshDirectory)
+        let audio: SkyAudioIOPort = silentAudioBridge?.skyAudio ?? NativeAVAudioIOAdapter()
+        skyHarness = SkyHarnessAgent(cua: cua, audio: audio, floor: skyFloor) { [weak controller = self.pairingController] in
+            await controller?.pairing.map { ($0.origin, $0.token) }
+        }
+        self.desktop = try desktop ?? Desktop(store: storeURL, resources: Bundle.main.resourceURL!,
+                                              windowSharing: windowSharing, skyHarness: skyHarness)
+        let usesProductionStore = storeURL.standardizedFileURL == Self.defaultStoreURL.standardizedFileURL && hostSideServicesEnabled && desktop == nil
+        composer = usesProductionStore
+            ? DesktopComposer(desktop: self.desktop)
+            : DesktopComposer(desktop: self.desktop, attachments: storeURL.appendingPathComponent("附件", isDirectory: true))
         wechatPreview = try DesktopWeChatPreview(file: storeURL.appendingPathComponent("wechat-preview.json"))
-        notifications = desktop == nil ? DesktopNotifications(isChatFront: {
+        notifications = hostSideServicesEnabled && desktop == nil ? DesktopNotifications(isChatFront: {
             NSApp?.isActive == true && NSApp?.keyWindow?.title == "依米"
         }, openChat: { NotificationCenter.default.post(name: Notification.Name("desktop.openChat"), object: nil) }) : nil
-        self.pairingController = try pairingController ?? (desktop == nil ? DesktopPairingController(store: DesktopPairingStore(), ownerUnlockEnabled: ownerUnlockEnabled) : nil)
-        self.ownerSSH = ownerSSH ?? (desktop == nil ? DesktopOwnerSSH(directory: storeURL.appendingPathComponent("owner-ssh")) : nil)
-        androidHost = desktop == nil ? DesktopAndroidHost() : nil
-        NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification).sink { [weak self] _ in self?.ownerSSH?.shutdown() }.store(in: &bag)
+        if hostSideServicesEnabled {
+            self.ownerSSH = ownerSSH ?? (desktop == nil ? DesktopOwnerSSH(directory: sshDirectory, embedded: cua) : nil)
+            androidHost = desktop == nil ? DesktopAndroidHost() : nil
+            NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification).sink { [weak self] _ in self?.ownerSSH?.shutdown() }.store(in: &bag)
+        }
+        let wakeCenter = workspaceNotifications ?? (hostSideServicesEnabled ? NSWorkspace.shared.notificationCenter : nil)
+        wakeCenter?.publisher(for: NSWorkspace.didWakeNotification).sink { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.reconnectAfterNetworkOrWake(reason: "system_wake")
+            }
+        }.store(in: &bag)
         pairing = self.pairingController?.pairing
         if pairing != nil { connectionLabel = "" }
         restoreConversation()
@@ -178,32 +237,74 @@ import UserNotifications
             defer { context.invalidate() }
             return try makeSecureKeys(deviceID).sign(bytes, role: .modelSettings, context: context)
         }
+        modelSettings.clientModelsObserver = { [weak self] snapshot, binding in
+            guard let self, let coordinator = self.session ?? self.retainedCoordinator else { return }
+            Task { await coordinator.applyWakeModel(snapshot, binding: binding) }
+        }
+    }
+    func setAppActive(_ active: Bool) async {
+        appActive = silentAudioBridge != nil || active
+        if let coordinator = session ?? retainedCoordinator {
+            await coordinator.setAppActive(appActive)
+        }
     }
     func activate() async {
+        guard !terminating, !hasActivated else { return }
+        if let activationTask {
+            await activationTask.value
+            return
+        }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performActivation()
+            self.activationTask = nil
+        }
+        activationTask = task
+        await task.value
+    }
+    private func performActivation() async {
+        guard !terminating else { return }
         do {
             if let pairing, try ownerSSH?.hasPendingRevocation(pairing) == true { await clearPairing() }
         } catch { self.error = DesktopUserFacingError.message(error); return }
+        guard !terminating else { return }
+        hasActivated = true
         resumeRevocations()
-        wechatPreview.activate { [weak self] in
-            let reason = self?.call.isActive == true ? "通话中，结束后继续整理" : self?.pause.reasons.contains(.manual) == true ? "已手动暂停，恢复电脑操作后继续整理" : nil
-            return (self?.pairing, self?.connected == true, self?.connectionLabel.isEmpty == false, reason)
+        if hostSideServicesEnabled {
+            wechatPreview.activate { [weak self] in
+                let reason = self?.call.isActive == true ? "通话中，结束后继续整理" : self?.pause.reasons.contains(.manual) == true ? "已手动暂停，恢复电脑操作后继续整理" : nil
+                return (self?.pairing, self?.connected == true, self?.connectionLabel.isEmpty == false, reason)
+            }
         }
         if networkObservation == nil {
             networkObservation = Task { [weak self, networkMonitor] in
-                for await path in networkMonitor.updates() where path.status == .satisfied {
-                    guard let self, !self.connected else { continue }
-                    if self.connectionInProgress { self.networkChangedDuringAttempt = true }
-                    else if self.reconnect != nil { await self.connect() }
+                for await path in networkMonitor.updates() {
+                    guard let self, !self.terminating else { break }
+                    let transition = NetworkPathMonitor.transition(from: self.lastNetworkPath, to: path)
+                    self.lastNetworkPath = path
+                    if let coordinator = self.session ?? self.retainedCoordinator {
+                        await coordinator.handleNetworkPath(path)
+                    }
+                    guard !self.terminating, path.status == .satisfied else { continue }
+                    if !self.connected {
+                        if self.connectionInProgress || self.pendingConnect != nil { self.networkChangedDuringAttempt = true }
+                        else if self.reconnect != nil { self.requestConnect() }
+                    } else if transition == .interfaceChanged {
+                        Task { @MainActor [weak self] in
+                            await self?.reconnectAfterNetworkOrWake(reason: "network_interface_changed")
+                        }
+                    }
                 }
             }
         }
         if observation == nil {
             do { try androidHost?.activate() } catch { self.error = error.localizedDescription }
             pause = await desktop.pauseState(); syncOwnerSSH()
+            guard !terminating else { return }
             let events = desktop.subscribe()
             observation = Task { [weak self] in
                 for await event in events {
-                    guard let self else { break }
+                    guard let self, !self.terminating else { break }
                     switch event {
                     case .ready(let ready): desktopReady = ready
                     case .pause(let state): pause = state; syncOwnerSSH()
@@ -218,70 +319,146 @@ import UserNotifications
         }
         toolLockReason = await desktop.toolLockReason()
         pause = await desktop.pauseState()
-        await refreshFolders(); await refreshActivity(); await connect()
+        await refreshFolders(); await refreshActivity()
+        guard !terminating else { return }
+        await connect()
     }
-    deinit { networkObservation?.cancel() }
-    func connect() async {
-        guard !connectionInProgress else { return }
+    deinit {
+        pendingConnect?.cancel()
+        networkObservation?.cancel()
+        paymentObservation?.cancel()
+    }
+    private func requestConnect() {
+        guard !terminating, pairing != nil, !connected else { return }
+        if connectionInProgress || pendingConnect != nil {
+            networkChangedDuringAttempt = true
+            return
+        }
         reconnect?.cancel(); reconnect = nil
-        guard !connected, let controller = pairingController, pairing != nil else { return }
-        if let pairing {
-            do { if try ownerSSH?.hasPendingRevocation(pairing) == true { await clearPairing(); return } }
-            catch { self.error = DesktopUserFacingError.message(error); return }
+        pendingConnect = Task { @MainActor [weak self] in
+            self?.pendingConnect = nil
+            await self?.connect()
         }
-        let generation = UUID(); connectionID = generation; terminalHistoryGeneration = 0
-        connectionInProgress = true
-        showConnectionFailureAfterDelay()
-        defer {
-            connectionInProgress = false
-            let networkChanged = networkChangedDuringAttempt; networkChangedDuringAttempt = false
-            if connectionID != generation, pairing != nil, !connected { Task { [weak self] in await self?.connect() } }
-            else if networkChanged, pairing != nil, !connected {
-                retryAfterAttempt = false; Task { [weak self] in await self?.connect() }
+    }
+    private func stopCoordinators(active: AssistantSessionCoordinator?, retained: AssistantSessionCoordinator?,
+                                  reason: String, disableWake: Bool, onlyIfCanStop: Bool = false) async {
+        if let active, active !== retained {
+            if disableWake { try? await active.setWakeEnabled(false) }
+            _ = await active.stop(reasonCode: reason)
+        }
+        if let retained {
+            let shouldStop = onlyIfCanStop ? (await retained.snapshot().canStop) : true
+            if shouldStop {
+                if disableWake { try? await retained.setWakeEnabled(false) }
+                _ = await retained.stop(reasonCode: reason)
             }
-            else if retryAfterAttempt, pairing != nil, !connected { retryAfterAttempt = false; scheduleReconnect() }
         }
-        await screenSharing?.stop()
-        guard connectionID == generation else { return }
-        screenSharing = nil
-        beginCentralSession()
-        let old = session, oldWire = transport; session = nil; transport = nil; oldWire?.finish()
-        let stopped = transitionDesktop(active: false)
-        do {
-            if let old { _ = await old.stop(reasonCode: "desktop_reconnect") }
-            await stopped.value
-            try await oldWire?.removeTemporaryFiles()
-            guard connectionID == generation else { return }
-            let pairing = try await controller.declareCapabilities()
-            guard connectionID == generation else { return }
+    }
+    func reconnectAfterNetworkOrWake(reason: String) async {
+        guard !terminating, pairing != nil else { return }
+        reconnect?.cancel(); reconnect = nil; reconnectAttempt = 0
+        if connectionInProgress || pendingConnect != nil {
+            networkChangedDuringAttempt = true
+            return
+        }
+        if connected {
+            observerConnectionID = nil
+            connected = false
+            desktopReady = false
+            transport?.finish()
+            await stopCoordinators(active: session, retained: retainedCoordinator,
+                                   reason: reason, disableWake: false, onlyIfCanStop: true)
+        }
+        guard !terminating, pairing != nil else { return }
+        if pairingController != nil {
+            await connect()
+        } else {
+            scheduleReconnect()
+        }
+    }
+    private func ensureSession(controller: DesktopPairingController) async -> (AssistantSessionCoordinator, SystemLiveKitRoomOperator) {
+        let coordinator: AssistantSessionCoordinator
+        let room: SystemLiveKitRoomOperator
+        if let existingCoordinator = retainedCoordinator, let existingRoom = retainedRoom {
+            coordinator = existingCoordinator
+            room = existingRoom
+        } else {
             let settings = UserDefaultsSettingsStore()
-            try await settings.saveSettings(AppSettings(endpoint: pairing.origin))
-            guard connectionID == generation else { return }
             let identity = DesktopIdentity(store: controller.store)
-            let control = ProductionRealtimePublicControlProvider(settingsStore: settings,
+            let productionControl = injectedBootstrapProvider == nil ? ProductionRealtimePublicControlProvider(
+                settingsStore: settings,
                 credentialStore: PairedRealtimeCredentialStore(store: controller.store, identity: identity),
-                canonicalBodyProvider: PairedRealtimeRequestBodyProvider(store: controller.store), recipientKeyStore: controller.store)
-            let room = SystemLiveKitRoomOperator(encryptionProvider: ProductionLiveKitEncryptionOptionsProvider(control: control),
-                videoTrackObserver: { [weak callPreview] update in callPreview?.update(update) })
-            let wire = try DesktopSessionTransport(room: room, temporary: storeURL.appendingPathComponent("incoming"))
-            let media = DesktopMediaPermissionProvider()
-            let coordinator = AssistantSessionCoordinator(bootstrapProvider: control, realtime: LiveKitSessionAdapter(roomOperator: room),
-                mediaPermissions: media, locationService: DesktopLocationProvider(), receipts: AppleReceiptStore(),
-                artc: AliyunARTCCallClient(preview: callPreview),
-                voiceIdentityAuth: "touch_id", authenticateVoiceIdentity: authenticateOwner,
-                careIdentity: { (CentralOwnerDataIdentity.pairing(pairing), pairing.deviceID) })
-            session = coordinator; transport = wire
+                canonicalBodyProvider: PairedRealtimeRequestBodyProvider(store: controller.store),
+                session: controller.session,
+                recipientKeyStore: controller.store
+            ) : nil
+            let bootstrap: any AssistantBootstrapProviding = injectedBootstrapProvider ?? productionControl!
+            let encryptionProvider: any LiveKitEncryptionOptionsProviding = productionControl.map { ProductionLiveKitEncryptionOptionsProvider(control: $0) }
+                ?? UnavailableLiveKitEncryptionOptionsProvider()
+            let createdRoom = SystemLiveKitRoomOperator(
+                encryptionProvider: encryptionProvider,
+                videoTrackObserver: { [weak callPreview] update in callPreview?.update(update) },
+                silentCentralVoiceOutput: silentAudioBridge.map { bridge in { @Sendable url in bridge.recordCentralVoiceFile(url) } }
+            )
+            let artc = retainedARTC ?? AliyunARTCCallClient(preview: callPreview)
+            retainedARTC = artc
+            let store = controller.store
+            let createdRealtime = LiveKitSessionAdapter(roomOperator: createdRoom)
+            let createdCoordinator = AssistantSessionCoordinator(
+                bootstrapProvider: bootstrap,
+                realtime: createdRealtime,
+                mediaPermissions: mediaPermissions,
+                locationService: DesktopLocationProvider(),
+                receipts: AppleReceiptStore(),
+                ownerDataPairing: {
+                    try store.loadPairingData().map(RealtimeDevicePairing.decode)
+                },
+                wakeModelPairingStore: store,
+                ringback: silentAudioBridge?.ringback,
+                artc: artc,
+                voiceIdentityAuth: "touch_id",
+                authenticateVoiceIdentity: authenticateOwner,
+                careIdentity: {
+                    guard let current = try store.loadPairingData().map(RealtimeDevicePairing.decode) else { return nil }
+                    return (CentralOwnerDataIdentity.pairing(current), current.deviceID)
+                },
+                microphoneMode: { [silentAudioBridge] in VoiceAudioRouteTrace.microphoneMode(prompt: $0 && silentAudioBridge == nil) }
+            )
+            retainedRoom = createdRoom
+            retainedRealtime = createdRealtime
+            retainedCoordinator = createdCoordinator
+            room = createdRoom
+            coordinator = createdCoordinator
+        }
+        if !sessionObserversWired {
+            sessionObserversWired = true
             modelSettings.connect(coordinator)
-            payment.connect(coordinator, pairing: pairing, recipient: { [store = pairingController?.store] in
-                guard let store else { throw CentralTextError.unavailable }
-                return try store.loadOrCreateRecipientPrivateKey()
-            })
+            await coordinator.setObserver { [weak self] snapshot in
+                Task { @MainActor in
+                    guard let self, let active = self.observerConnectionID, self.connectionID == active else { return }
+                    await self.accept(snapshot)
+                }
+            }
+            await coordinator.setCentralTextObserver { [weak self] consumer in
+                Task { @MainActor in
+                    guard let self, let active = self.observerConnectionID, self.connectionID == active else { return }
+                    await self.accept(consumer)
+                }
+            }
+            await coordinator.setTerminalObserver { [weak self] state in
+                Task { @MainActor in
+                    guard let self, let active = self.observerConnectionID, self.connectionID == active else { return }
+                    self.enqueueTerminal(state, connection: active)
+                }
+            }
+        }
+        if paymentObservation == nil {
             let (payments, continuation) = AsyncStream<AssistantPaymentEvent>.makeStream()
             await coordinator.paymentChannel.setObserver { continuation.yield($0) }
-            guard connectionID == generation else { continuation.finish(); return }
             paymentObservation = Task { [weak self] in
                 for await event in payments {
-                    guard let self, self.connectionID == generation else { return }
+                    guard !Task.isCancelled, let self else { return }
+                    guard self.observerConnectionID != nil, self.pairing != nil else { continue }
                     self.payment.receive(event)
                     switch event {
                     case .attached: break
@@ -298,20 +475,85 @@ import UserNotifications
                     }
                 }
             }
-            callEngine = DesktopCallEngine(coordinator: coordinator)
+        }
+        return (coordinator, room)
+    }
+    private func restorePersistedWakeIfNeeded(on coordinator: AssistantSessionCoordinator) async {
+        guard !terminating, wakeDefaults?.bool(forKey: Self.wakeEnabledDefaultsKey) == true,
+              await coordinator.presentationSnapshot().media.wakeArmed != true else { return }
+        try? await coordinator.setWakeEnabled(true)
+    }
+    func connect() async {
+        guard !terminating, !connectionInProgress else { return }
+        pendingConnect?.cancel(); pendingConnect = nil
+        reconnect?.cancel(); reconnect = nil
+        guard !connected, let controller = pairingController, pairing != nil else { return }
+        if let pairing {
+            do { if try ownerSSH?.hasPendingRevocation(pairing) == true { await clearPairing(); return } }
+            catch { self.error = DesktopUserFacingError.message(error); return }
+        }
+        guard !terminating else { return }
+        let generation = UUID(); connectionID = generation; terminalHistoryGeneration = 0
+        connectionInProgress = true
+        showConnectionFailureAfterDelay()
+        defer {
+            connectionInProgress = false
+            let networkChanged = networkChangedDuringAttempt; networkChangedDuringAttempt = false
+            if !terminating, pairing != nil, !connected {
+                if connectionID != generation || networkChanged {
+                    retryAfterAttempt = false; Task { [weak self] in await self?.connect() }
+                } else if retryAfterAttempt {
+                    retryAfterAttempt = false; scheduleReconnect()
+                }
+            }
+        }
+        await screenSharing?.stop()
+        guard connectionID == generation, !terminating else { return }
+        screenSharing = nil
+        beginCentralSession()
+        observerConnectionID = nil
+        let old = session, oldWire = transport
+        transport = nil; oldWire?.finish()
+        let stopped = transitionDesktop(active: false)
+        do {
+            await stopCoordinators(active: old, retained: retainedCoordinator,
+                                   reason: "desktop_reconnect", disableWake: true, onlyIfCanStop: true)
+            await stopped.value
+            try await oldWire?.removeTemporaryFiles()
+            guard connectionID == generation, !terminating else { return }
+            let pairing = try await controller.declareCapabilities()
+            guard connectionID == generation, !terminating else { return }
+            if hostSideServicesEnabled {
+                try await UserDefaultsSettingsStore().saveSettings(AppSettings(endpoint: pairing.origin))
+            }
+            guard connectionID == generation, !terminating else { return }
+            let (coordinator, room) = await ensureSession(controller: controller)
+            guard connectionID == generation, !terminating else { return }
+            let wire = try DesktopSessionTransport(room: room, temporary: storeURL.appendingPathComponent("incoming"))
+            session = coordinator; transport = wire
+            await coordinator.setAppActive(appActive)
+            payment.connect(coordinator, pairing: pairing, recipient: { [store = controller.store] in
+                try store.loadOrCreateRecipientPrivateKey()
+            })
+            callEngine = DesktopCallEngine(coordinator: coordinator, silentAudioMode: silentAudioBridge != nil)
             screenSharing = DesktopScreenSharing(grant: windowSharing)
-            let cache = storeURL.appendingPathComponent("conversation.json")
-            if FileManager.default.fileExists(atPath: cache.path) { try await coordinator.setTerminalCache(data: Data(contentsOf: cache)) }
-            await coordinator.setObserver { [weak self] snapshot in Task { @MainActor in guard self?.connectionID == generation else { return }; await self?.accept(snapshot) } }
-            await coordinator.setCentralTextObserver { [weak self] consumer in Task { @MainActor in guard self?.connectionID == generation else { return }; await self?.accept(consumer) } }
-            await coordinator.setTerminalObserver { [weak self] state in Task { @MainActor in self?.enqueueTerminal(state, connection: generation) } }
-            guard connectionID == generation else { return }
+            if !terminalCacheLoaded {
+                terminalCacheLoaded = true
+                let cache = storeURL.appendingPathComponent("conversation.json")
+                if FileManager.default.fileExists(atPath: cache.path) {
+                    try await coordinator.setTerminalCache(data: Data(contentsOf: cache))
+                }
+            }
+            await restorePersistedWakeIfNeeded(on: coordinator)
+            guard connectionID == generation, !terminating else { return }
             await transitionDesktop(active: true).value
-            guard connectionID == generation else { return }
+            guard connectionID == generation, !terminating else { return }
+            observerConnectionID = generation
             try await coordinator.start(AssistantStartIntent(userInitiated: true))
-            guard connectionID == generation else { return }
+            guard connectionID == generation, !terminating else { return }
         } catch {
-            guard connectionID == generation else { return }
+            guard connectionID == generation, !terminating else { return }
+            observerConnectionID = nil
             connected = false
             switch error {
             case let network as URLError where [.notConnectedToInternet, .networkConnectionLost, .timedOut,
@@ -326,22 +568,22 @@ import UserNotifications
                 if !connectionLabel.isEmpty { self.error = connectionFailure }
             }
             await transitionDesktop(active: false).value
-            guard connectionID == generation else { return }
+            guard connectionID == generation, !terminating else { return }
             let failedWire = transport; transport = nil; failedWire?.finish()
             do { try await failedWire?.removeTemporaryFiles() } catch { self.error = DesktopUserFacingError.message(error) }
-            guard connectionID == generation else { return }
+            guard connectionID == generation, !terminating else { return }
             if (error as? RealtimePublicControlAdapterError)?.isPairingRevoked == true { await clearPairing() }
             else { scheduleReconnect() }
         }
     }
     /// One pending retry at a time, on the shared AssistantReconnectBackoff (0.5–1 s doubling to 30 s, jittered).
     private func scheduleReconnect() {
-        guard reconnect == nil else { return }
+        guard !terminating, reconnect == nil else { return }
         showConnectionFailureAfterDelay()
         let delay = AssistantReconnectBackoff.delay(attempt: reconnectAttempt); reconnectAttempt += 1
         reconnect = Task { [weak self, sleep] in
             do { try await sleep(delay) } catch { return }
-            guard let self, !Task.isCancelled else { return }
+            guard let self, !Task.isCancelled, !self.terminating else { return }
             reconnect = nil
             if connectionInProgress { retryAfterAttempt = true; return }
             await connect()
@@ -390,15 +632,23 @@ import UserNotifications
                 resent = Set(pending.map { $0.id })
                 Task { for (_, prompt) in pending where connectionID == generation { await submit(prompt, session: session) } }
             }
+            if attach, let session {
+                Task {
+                    guard connectionID == generation, !terminating else { return }
+                    await restorePersistedWakeIfNeeded(on: session)
+                    _ = await acceptCurrentSnapshot(from: session, generation: generation)
+                }
+            }
             return
         }
         if connected { connected = false }
         if desktopReady { desktopReady = false }
+        guard !terminating else { return }
         showConnectionFailureAfterDelay()
         if case .failed(let code) = snapshot.state {
             transport?.finish()
             await transitionDesktop(active: false).value
-            guard connectionID == generation, snapshot.revision == snapshotRevision else { return }
+            guard connectionID == generation, snapshot.revision == snapshotRevision, !terminating else { return }
             if code == "realtime_pairing_revoked" { error = "这台电脑已解除配对" }
             if code == "realtime_pairing_revoked" { await clearPairing() }
         }
@@ -410,7 +660,8 @@ import UserNotifications
     func beginCentralSession() {
         for (id, _) in outbox where resent.contains(id) { setDelivery(id, .failed) }
         resent = []
-        paymentObservation?.cancel(); paymentObservation = nil; externalCheckouts = []; payment.receive(.detached)
+        backgroundVoicePress = nil
+        externalCheckouts = []; payment.receive(.detached)
         central = AssistantCentralTextConsumer(); activities = []; lastVoicePhase = nil; autoSend = false
         voiceConfirmations = []; confirmingVoice = []; voiceConfirmationError = nil
         voiceEnrollment = CentralVoiceEnrollment()
@@ -480,12 +731,14 @@ import UserNotifications
         terminalHistoryGeneration = state.historyGeneration
         let connection = connectionID
         if let reset = state.historyResetID, reset != conversation.historyResetID {
+            await composer.clear()?.value
             do {
+                try composer.purgeStagedAttachments()
                 if let epoch = state.historyEpoch {
                     try await ownerSSH?.acceptTrustedHistoryEpoch(epoch)
                     try await transport?.retireHistoryFiles()
                     try await (desktop as? Desktop)?.acceptTrustedHistoryEpoch(epoch)
-                    try await wechatPreview.acceptTrustedHistoryEpoch(epoch)
+                    if hostSideServicesEnabled { try await wechatPreview.acceptTrustedHistoryEpoch(epoch) }
                     syncOwnerSSH()
                 }
             } catch { self.error = DesktopUserFacingError.message(error); return }
@@ -587,7 +840,7 @@ import UserNotifications
         if consumer.ownerVoice.confirmationError != previousError { voiceConfirmationError = consumer.ownerVoice.confirmationError.map { DesktopUserFacingError.code($0) } }
         if voiceEnrollment != consumer.ownerVoice.enrollment { voiceEnrollment = consumer.ownerVoice.enrollment }
         if call != consumer.call { call = consumer.call }
-        if consumer.call.activeMicrophoneMode != nil {
+        if consumer.call.id != nil {
             let before = conversation.timeline.revision
             conversation.timeline.accept(consumer.call, ownerIdentity: consumer.ownerPairingIdentity)
             if conversation.timeline.revision != before {
@@ -752,10 +1005,12 @@ import UserNotifications
         _ = await acceptCurrentSnapshot(from: session, generation: generation)
     }
     func setWakeEnabled(_ enabled: Bool) async {
+        if !enabled { wakeDefaults?.set(false, forKey: Self.wakeEnabledDefaultsKey) }
         guard let session else { return }
         let generation = connectionID
         do {
             try await session.setWakeEnabled(enabled)
+            if enabled { wakeDefaults?.set(true, forKey: Self.wakeEnabledDefaultsKey) }
             _ = await acceptCurrentSnapshot(from: session, generation: generation)
         } catch {
             guard await acceptCurrentSnapshot(from: session, generation: generation) else { return }
@@ -766,14 +1021,70 @@ import UserNotifications
         guard connected, !listening, let session else { return }
         let generation = connectionID
         press &+= 1; let current = press; listening = true; autoSend = false; error = nil; listeningText = ""; voiceFeedback = "已发给依米"
-        do { try await session.pressVoiceTurn(current) } catch { if connectionID == generation { self.error = DesktopUserFacingError.message(error); voiceFeedback = DesktopUserFacingError.message(error); listening = false } }
+        let canCoordinatorCaptureMic = appActive || call.isActive || callSnapshot?.media.wakeArmed == true || callSnapshot?.media.microphone == .on
+        if !canCoordinatorCaptureMic, let realtime = sessionRealtime ?? retainedRealtime {
+            backgroundVoicePress = (current, false, realtime)
+            var micPublished = false, opened = false
+            do {
+                _ = try await mediaPermissions.authorize(source: .microphone, userInitiated: true)
+                guard connectionID == generation, current > releasedVoicePress, backgroundVoicePress?.id == current else {
+                    throw AssistantSessionCoordinatorError.superseded
+                }
+                if central.voiceTurn.phase == .ready { try? await session.closeVoiceTurn() }
+                try await realtime.setMedia(source: .microphone, enabled: true, userInitiated: true, keepPublished: false)
+                micPublished = true
+                guard connectionID == generation, current > releasedVoicePress, backgroundVoicePress?.id == current else {
+                    throw AssistantSessionCoordinatorError.superseded
+                }
+                opened = true
+                try await session.openVoiceTurn(operationID: "voice-" + UUID().uuidString.lowercased())
+                guard connectionID == generation, current > releasedVoicePress, backgroundVoicePress?.id == current else {
+                    throw AssistantSessionCoordinatorError.superseded
+                }
+                backgroundVoicePress = (current, true, realtime)
+            } catch {
+                if backgroundVoicePress?.id == current { backgroundVoicePress = nil }
+                if opened { try? await session.closeVoiceTurn() }
+                if micPublished {
+                    try? await realtime.setMedia(source: .microphone, enabled: false, userInitiated: true, keepPublished: call.isActive)
+                }
+                if connectionID == generation, current > releasedVoicePress {
+                    let message = DesktopUserFacingError.message(error)
+                    self.error = message; voiceFeedback = message; listening = false
+                }
+            }
+            return
+        }
+        do { try await session.pressVoiceTurn(current) } catch {
+            if connectionID == generation, current > releasedVoicePress {
+                let message = DesktopUserFacingError.message(error)
+                self.error = message; voiceFeedback = message; listening = false
+            }
+        }
     }
     func holdEnd() async {
         guard listening, let session else { return }
-        let generation = connectionID
+        let generation = connectionID, current = press
+        releasedVoicePress = max(releasedVoicePress, current)
         listening = false; autoSend = true; voiceFeedback = "正在识别…"; error = nil
+        if let bg = backgroundVoicePress, bg.id == current {
+            backgroundVoicePress = nil
+            guard bg.open else {
+                autoSend = false; voiceFeedback = "没听清，请按住再说一次"
+                return
+            }
+            do {
+                try await session.commitVoiceTurn()
+            } catch {
+                if connectionID == generation {
+                    self.error = DesktopUserFacingError.message(error); autoSend = false; voiceFeedback = "未能发送，请再试一次"
+                }
+            }
+            try? await bg.realtime.setMedia(source: .microphone, enabled: false, userInitiated: true, keepPublished: call.isActive)
+            return
+        }
         do {
-            let committed = try await session.releaseVoiceTurn(press, cancel: false)
+            let committed = try await session.releaseVoiceTurn(current, cancel: false)
             guard connectionID == generation else { return }
             if !committed { autoSend = false; voiceFeedback = "没听清，请按住再说一次" }
         } catch {
@@ -782,9 +1093,20 @@ import UserNotifications
         }
     }
     func holdCancel() async {
-        let generation = connectionID
+        let generation = connectionID, current = press
+        releasedVoicePress = max(releasedVoicePress, current)
         listening = false; autoSend = false; voiceFeedback = "已取消"
-        do { _ = try await session?.releaseVoiceTurn(press, cancel: true) } catch { if connectionID == generation { self.error = DesktopUserFacingError.message(error) } }
+        if let bg = backgroundVoicePress, bg.id == current {
+            backgroundVoicePress = nil
+            if bg.open {
+                do { try await session?.closeVoiceTurn() }
+                catch { if connectionID == generation { self.error = DesktopUserFacingError.message(error) } }
+                try? await bg.realtime.setMedia(source: .microphone, enabled: false, userInitiated: true, keepPublished: call.isActive)
+            }
+            return
+        }
+        do { _ = try await session?.releaseVoiceTurn(current, cancel: true) }
+        catch { if connectionID == generation { self.error = DesktopUserFacingError.message(error) } }
     }
     private func syncOwnerSSH() {
         ownerSSH?.update(pairing: pairing, paused: pause.paused) { [weak self] message in
@@ -904,28 +1226,69 @@ import UserNotifications
         desktopTransition = next
         return next
     }
+    func shutdownSilentTestSession() async {
+        terminating = true
+        observerConnectionID = nil
+        connectionID = UUID()
+        pendingConnect?.cancel(); pendingConnect = nil
+        reconnect?.cancel(); reconnect = nil
+        connectionNotice?.cancel(); connectionNotice = nil
+        networkObservation?.cancel(); networkObservation = nil
+        observation?.cancel(); observation = nil
+        paymentObservation?.cancel(); paymentObservation = nil
+        await screenSharing?.stop()
+        transport?.finish()
+        await stopCoordinators(active: session, retained: retainedCoordinator, reason: "silent_test_quit", disableWake: true)
+        await transitionDesktop(active: false).value
+        session = nil; transport = nil; screenSharing = nil; callEngine = nil
+        connected = false
+    }
     func prepareForTermination() async throws {
+        terminating = true
+        observerConnectionID = nil
+        connectionID = UUID()
+        pendingConnect?.cancel(); pendingConnect = nil
+        reconnect?.cancel(); reconnect = nil
+        connectionNotice?.cancel(); connectionNotice = nil
+        networkObservation?.cancel(); networkObservation = nil
+        observation?.cancel(); observation = nil
         wechatPreview.stop()
         if pairing != nil { _ = await persistConversation().value }
-        guard await androidHost?.requiresShutdown() == true else { return }
-        connectionID = UUID(); reconnect?.cancel(); reconnect = nil
-        ownerSSH?.shutdown(); transport?.finish()
+        await composer.clear()?.value
+        ownerSSH?.shutdown()
+        let wire = transport
+        wire?.finish()
         let stopped = transitionDesktop(active: false)
+        transport = nil
         await screenSharing?.stop()
-        _ = await session?.stop(reasonCode: "user_stop"); await stopped.value
-        try await androidHost?.shutdown()
+        screenSharing = nil
+        await stopCoordinators(active: session, retained: retainedCoordinator, reason: "user_stop", disableWake: true)
+        session = nil
+        connected = false
+        await stopped.value
+        try await wire?.removeTemporaryFiles()
+        if await androidHost?.requiresShutdown() == true {
+            try await androidHost?.shutdown()
+        }
     }
     private func clearPairing() async {
         connectionNotice?.cancel(); connectionNotice = nil; connectionFailure = nil; retryAfterAttempt = false
-        resent = []; sending = false
-        paymentObservation?.cancel(); paymentObservation = nil; externalCheckouts = []; payment.receive(.detached)
+        resent = []; sending = false; backgroundVoicePress = nil
+        externalCheckouts = []; payment.receive(.detached)
         wechatPreview.stop(); ownerSSH?.shutdown()
+        observerConnectionID = nil
+        terminalCacheLoaded = false
+        wakeDefaults?.removeObject(forKey: Self.wakeEnabledDefaultsKey)
         let clearing = UUID(); connectionID = clearing
+        pendingConnect?.cancel(); pendingConnect = nil
         reconnect?.cancel(); reconnect = nil; reconnectAttempt = 0
-        let old = session, oldWire = transport, oldScreen = screenSharing
+        let old = session, singleton = retainedCoordinator, oldWire = transport, oldScreen = screenSharing
         session = nil; transport = nil; screenSharing = nil; oldWire?.finish()
         YimiAvatarStore.shared.bind(nil)
-        composer.clear(); conversation = CentralTerminalState(); unacknowledged = [:]; shownTexts = [:]; outgoing = [:]; central = AssistantCentralTextConsumer(); lastTerminalReceiptID = nil
+        let clearDraft = composer.clear()
+        await clearDraft?.value
+        do { try composer.purgeStagedAttachments() } catch { self.error = DesktopUserFacingError.message(error) }
+        conversation = CentralTerminalState(); unacknowledged = [:]; shownTexts = [:]; outgoing = [:]; central = AssistantCentralTextConsumer(); lastTerminalReceiptID = nil
         listening = false; listeningText = ""; autoSend = false; lastVoicePhase = nil
         callEngine = nil; callSnapshot = nil; call = CentralCall(); callPreview.update(.cleared)
         voiceEnrollment = CentralVoiceEnrollment()
@@ -941,7 +1304,8 @@ import UserNotifications
         let stopped = transitionDesktop(active: false)
         let teardown = Task { [weak self] in
             await oldScreen?.stop()
-            _ = await old?.stop(reasonCode: "desktop_unpaired"); await stopped.value
+            await self?.stopCoordinators(active: old, retained: singleton, reason: "desktop_unpaired", disableWake: true)
+            await stopped.value
             do { try await oldWire?.removeTemporaryFiles() } catch { self?.error = DesktopUserFacingError.message(error) }
             guard let self, connectionID == clearing else { return }
             do { try await wechatPreview.reset() } catch { self.error = error.localizedDescription }
@@ -974,6 +1338,30 @@ enum DesktopChatEntry: Identifiable {
         case .message(let item): item.id == itemID
         case .call(let section): section.members.contains { $0.id == itemID }
         default: false
+        }
+    }
+}
+
+@MainActor final class DesktopSkyFloor: SkyCallFloorHostPort {
+    weak var engine: DesktopCallEngine?
+    private var restore = false
+
+    func setSkyMuted(_ muted: Bool, callID: String) async throws {
+        guard let engine else { throw CentralTextError.unavailable }
+        let call = await engine.coordinator.centralTextSnapshot().call
+        guard call.id == callID, call.isActive else {
+            if muted { throw CentralTextError.unavailable }
+            return
+        }
+        if muted {
+            restore = await engine.coordinator.presentationSnapshot().media.callMicrophone == .on
+            try await engine.setMuted(true)
+            guard await engine.coordinator.presentationSnapshot().media.callMicrophone == .off else {
+                throw CentralTextError.unavailable
+            }
+        } else if restore {
+            restore = false
+            try await engine.setMuted(false)
         }
     }
 }

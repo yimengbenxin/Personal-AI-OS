@@ -1,5 +1,6 @@
 import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import assert from 'node:assert/strict';
+import {scope} from './support/harness.ts';
 import test from 'node:test';
 import {promises as fs} from 'node:fs';
 import {basename, join} from 'node:path';
@@ -78,15 +79,15 @@ interface FixtureOptions {
 
 async function fixture(t: test.TestContext, options: FixtureOptions = {}) {
   const directory = await fs.mkdtemp(join(tmpdir(), 'paios-coverage-controlled-'));
-  let runtime: PersonalAIOSRuntime | undefined;
-  t.after(async () => {
-    await runtime?.close();
-    if (evidenceRoot) {
+  const {defer} = scope(t);
+  defer(() => fs.rm(directory, {recursive: true, force: true}));
+  if (evidenceRoot) {
+    defer(async () => {
       await fs.mkdir(evidenceRoot, {recursive: true});
       await fs.cp(directory, join(evidenceRoot, basename(directory)), {recursive: true});
-    }
-    await fs.rm(directory, {recursive: true, force: true});
-  });
+    });
+  }
+  let runtime: PersonalAIOSRuntime | undefined;
 
   const storage = new PosixStorage(join(directory, 'storage'));
   const archiveBudget = {
@@ -204,6 +205,7 @@ async function fixture(t: test.TestContext, options: FixtureOptions = {}) {
       }, ...structuredClone(options.maps ?? [])],
     }),
   });
+  defer(() => runtime?.close());
   const device = await runtime.authenticate('token');
   const ownedRuntime = runtime;
   const raw = (payload: Buffer): RawEvent => ({
@@ -425,7 +427,6 @@ test('supplied invalid and foreign clock maps remain denied at original owners',
 
 test('queued candidates retain their own map scope while an earlier candidate is still processing', async t => {
   const gate = Promise.withResolvers<void>();
-  t.after(() => gate.resolve());
   let entered = false;
   const maps: ClockMap[] = [];
   const requests: WorkerRequest[] = [];
@@ -447,6 +448,7 @@ test('queued candidates retain their own map scope while an earlier candidate is
       },
     },
   });
+  scope(t).defer(() => gate.resolve());
   await f.visual(0, 0);
   await f.append(speech(), 0, 0);
   await until(() => entered);

@@ -1,5 +1,11 @@
+/* AI_NATIVE_SPEC
+ * role: infra
+ * responsibility: Authenticate terminal credentials and bind media capture to registered devices.
+ * invariants: Revalidation follows the authority that issued the source.
+ * forbidden: Do not trust caller-supplied device records as credentials.
+ * entry_usage: Use FormalSourceAuthority.authenticate(credential) before captureSource(source).
+ */
 import { createHash } from 'node:crypto';
-import { AsyncLocalStorage } from 'node:async_hooks';
 import type { CredentialFenceAdmissionClient } from '../../../services/platform-data/src/realtime-credential-fence-entry.ts';
 import { canonical, check, digest } from '../../../services/personal-aios-integration/src/contracts.ts';
 import { WATCH_CAPABILITIES, terminalCapabilities, hasTerminalCapability, type TerminalCapability, sourceSnapshot, type RegisteredDevice, type SourceDeviceAuthority } from '../../../services/personal-aios-integration/src/source-authority.ts';
@@ -18,7 +24,7 @@ export interface FormalSourceOptions {
   sameRef: (left: unknown, right: unknown) => boolean;
   // Existing device/source owner supplies this projection; never copy wire/body identity or route fields.
   resolveSource: (owner: T11bOwnerContext, current: RealtimeCurrentBindingProjection, input: RealtimeBootstrapConnectedInput, client?:CredentialFenceAdmissionClient) => Promise<Omit<RegisteredDevice, 'principal_id' | 'device_id'>>;
-  readCurrentBindingInAdmission?: (client: import('../../../services/platform-data/src/realtime-credential-fence-entry.ts').CredentialFenceAdmissionClient, lookup: CurrentBindingLookup) => Promise<RealtimeCurrentBindingProjection | undefined>;
+  readCurrentBindingInAdmission?: (client: import('../../../services/platform-data/src/realtime-credential-fence-entry.ts').CredentialFenceAdmissionClient, lookup: CurrentBindingLookup, readOptions?: { readonly readOnly?: boolean }) => Promise<RealtimeCurrentBindingProjection | undefined>;
   watchSnapshot?: import('./apple-production-enrollment-owner.ts').AppleCurrentBindingSnapshotProvider;
   now?: () => number;
 }
@@ -30,7 +36,6 @@ const fingerprint = (input: RealtimeBootstrapConnectedInput) => digest(JSON.pars
 })));
 // Source identity owner; no second session or media-permission implementation.
 export class FormalSourceAuthority implements SourceDeviceAuthority {
-  private readonly watchAdmission = new AsyncLocalStorage<{token:string;client:CredentialFenceAdmissionClient;active:boolean}>();
   private readonly watchCredentials = new WeakMap<object,string>();
   private readonly directWatchSources = new WeakMap<RegisteredDevice,DirectWatchContext>();
   private readonly placeCredentials = new WeakMap<object,string>();
@@ -46,8 +51,7 @@ export class FormalSourceAuthority implements SourceDeviceAuthority {
   }
   private async readDirectWatch(token:string, client?:CredentialFenceAdmissionClient, expected?:DirectWatchContext):Promise<RegisteredDevice> {
     check(this.options.watchCredentials,'WATCH_CREDENTIAL_OWNER_REQUIRED',503);
-    const admitted=this.watchAdmission.getStore();
-    const {binding,governance,continuityId}=await this.options.watchCredentials.resolveCredential(token,client??(admitted?.active&&admitted.token===token?admitted.client:undefined));
+    const {binding,governance,continuityId}=await this.options.watchCredentials.resolveCredential(token,client);
     check(!expected || (expected.continuityId===continuityId && expected.pairVersion===binding.pairVersion),'service_unavailable',503);
     const refs=governance.consent_record_refs as {ref_type?:string;ref_id?:string}[];
     check(refs?.length===1&&refs[0]?.ref_type==='ConsentRecord'&&typeof refs[0].ref_id==='string','SOURCE_T03_CONSENT_REQUIRED',403);
@@ -172,13 +176,13 @@ export class FormalSourceAuthority implements SourceDeviceAuthority {
     if(d.source.channel==='watch_https'){
       check(this.options.watchCredentials,'WATCH_CREDENTIAL_OWNER_REQUIRED',503);
       // Binding precedes the primary fence/session locks, as in direct final admission and pair mutation.
-      await this.options.watchCredentials.withWatchAdmission(primary.principal_id,primary.device_id,d.device_id,async binding=>{
+      await this.options.watchCredentials.withWatchAdmission(primary.principal_id,primary.device_id,d.device_id,async(binding,outerClient)=>{
         check(sourceRouteVersion===`route:watch:https:${digest({binding:binding.bindingId,pair:binding.pairVersion})}`,'SOURCE_CONTROL_BINDING_CHANGED',403);
         await permission.withPermission(captured.binding,'data',async()=>undefined,async client=>{
           check(client,'SOURCE_CONTROL_ADMISSION_CLIENT_REQUIRED',503);
           const current=(await this.read(provenance,client)).source;
           check(canonical(current)===canonical(primary),'SOURCE_CONTROL_BINDING_CHANGED',403);
-        });
+        },outerClient);
       });
       return;
     }
@@ -195,16 +199,11 @@ export class FormalSourceAuthority implements SourceDeviceAuthority {
     if(direct){
       const {token}=direct;
       check(this.options.watchCredentials,'WATCH_CREDENTIAL_OWNER_REQUIRED',503);
-      const action=async(client:CredentialFenceAdmissionClient)=>{
+      await this.options.watchCredentials.withCredentialAdmission(token,async(_resolved,client)=>{
         const current=await this.readDirectWatch(token,client,direct);
-        check(canonical(current)===canonical(source),'VOICE_SOURCE_CHANGED',403);return consume();
-      };
-      const admitted=this.watchAdmission.getStore();
-      if(admitted?.active&&admitted.token===token)return action(admitted.client);
-      return this.options.watchCredentials.withCredentialAdmission(token,async(_resolved,client)=>{
-        const context={token,client,active:true};
-        return this.watchAdmission.run(context,async()=>{try{return await action(client);}finally{context.active=false;}});
+        check(canonical(current)===canonical(source),'VOICE_SOURCE_CHANGED',403);
       });
+      return consume();
     }
     const provenance=this.sources.get(source);
     check(provenance && !provenance.watch,'VOICE_PRIMARY_SOURCE_REQUIRED',403);
@@ -239,8 +238,7 @@ export class FormalSourceAuthority implements SourceDeviceAuthority {
     const direct=this.directWatchSources.get(source);
     if(direct){
       const current=await this.readDirectWatch(direct.token,undefined,direct);
-      const admitted=this.watchAdmission.getStore();
-      const resolved=await this.options.watchCredentials!.resolveCredential(direct.token,admitted?.active&&admitted.token===direct.token?admitted.client:undefined);
+      const resolved=await this.options.watchCredentials!.resolveCredential(direct.token);
       const binding=resolved.binding;
       check(resolved.continuityId===direct.continuityId && binding.pairVersion===direct.pairVersion,'service_unavailable',503);
       const active=await this.options.readCurrentBinding({realtimeSessionRef:resolved.realtimeSessionRef});

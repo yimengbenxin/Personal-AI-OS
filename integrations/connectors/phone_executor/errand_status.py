@@ -1,3 +1,9 @@
+# AI_NATIVE_SPEC
+# role: core
+# responsibility: Combine running phone errands and terminal spool records for one principal.
+# invariants: Status filters by principal and optional job ID and rejects unresolved orphan records.
+# forbidden: Do not infer success from a missing running job.
+# entry_usage: Call job_status(spool, running, principal_id, job_id=job_id).
 """The executor's durable terminal reader, shared by deduplication and status queries."""
 import json
 import re

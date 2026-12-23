@@ -19,6 +19,9 @@ from dotenv import dotenv_values, unset_key
 
 SECRETS = Path('/run/secrets')
 ACCESS = Path('/run/workshop-access')
+NATIVE_SCOPE = Path('/opt/paios/capability/contracts/native-tool-scope.v1.json')
+if not NATIVE_SCOPE.exists():
+    NATIVE_SCOPE = Path(__file__).resolve().parents[2] / 'capability/contracts/native-tool-scope.v1.json'
 
 
 # Imported homes retain runtime choices. Model transport belongs to the settings authority.
@@ -395,8 +398,9 @@ def scope_profiles(home, config, build, integration):
             scoped = copy.deepcopy(build)
         else:
             scoped = transport({field: copy.deepcopy(config[field]) for field in
-                ('agent', 'network', 'security', 'approvals', 'timezone', 'compression', 'tools', 'display')
+                ('agent', 'network', 'security', 'approvals', 'timezone', 'compression', 'display')
                 if field in config}, os.environ['PAIOS_MODEL_SETTINGS_PROJECTION'])
+            scoped['tools'] = {'tool_search': {'enabled': 'off'}}
             scoped['terminal'] = {'backend': 'local', 'cwd': str(workspace)}
             scoped['skills'] = {'external_dirs': [], 'inline_shell': False, 'create_dir': '', 'guard_agent_created': True}
             scoped['platform_toolsets'] = {'api_server': ['memory', 'session_search', 'skills', 'delegation', 'web']}
@@ -406,7 +410,7 @@ def scope_profiles(home, config, build, integration):
             native_tools.append('personal_aios')
         scoped.update(memory={'provider': config['memory']['provider'], 'memory_enabled': False, 'user_profile_enabled': False},
                       sync={'enabled': False}, platforms={'api_server': {'enabled': True}})
-        scoped.setdefault('auxiliary', {}).setdefault('background_review', {})['enabled'] = False
+        model_transport_policy()[1].apply_scoped_profile_policy(scoped, profile)
         derived = {kind: hmac.new(key.encode(), f'paios.hermes.profile.v1:{profile}'.encode(),
                                  hashlib.sha256).hexdigest() for kind, key in keys.items()}
         key_file = target / 'gateway-internal.key'
@@ -434,6 +438,16 @@ def scope_profiles(home, config, build, integration):
 
 
 def initialize(home, integration, product_config):
+    try:
+        exposure = json.loads(NATIVE_SCOPE.read_text())['tool_exposure']
+        scopes = exposure['scopes']
+        bridges = exposure['bridge_tools']
+        if (exposure['listing'] != 'off' or not isinstance(bridges, list) or len(bridges) != 3
+                or any(scopes[name]['mode'] != 'direct' for name in ('guest', 'owner_uncertain', 'care'))):
+            raise ValueError('invalid tool_exposure policy')
+        searches = {name: tool_search(exposure, name) for name in ('owner', 'build')}
+    except (OSError, KeyError, TypeError, json.JSONDecodeError) as error:
+        raise ValueError('missing or malformed tool_exposure') from error
     single_host = os.environ.get('PAIOS_DEPLOYMENT') == 'single-host'
     # Authority bootstraps independently of the model and publishes both generations before inference starts.
     deadline = time.monotonic() + 90
@@ -448,6 +462,8 @@ def initialize(home, integration, product_config):
     original_config = config_file.read_bytes() if config_file.exists() else None
     config = compose_config(native, yaml.safe_load(original_config) if original_config else {})
     config = transport(config, os.environ['PAIOS_MODEL_SETTINGS_PROJECTION'])
+    config.setdefault('tools', {})['tool_search'] = searches['owner']
+    config['skills']['guard_agent_created'] = False
     if os.environ.get('PAIOS_STAGE') != 'staging':
         # Upstream setup seeds this key even for fresh homes. Hermes dotenv
         # overrides the mounted key injected by hermes-start, breaking gateway auth.
@@ -500,16 +516,10 @@ def initialize(home, integration, product_config):
     packages = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(packages)
     provider = os.environ.get('PAIOS_PHONE_PROVIDER', 'off' if single_host else 'agentbay')
-    if provider == 'mac-android' and os.environ.get('PAIOS_STAGE') != 'staging':
-        selection = product.setdefault('capability_packages', {})
-        for key in ('enabled', 'gateway'):
-            names = selection.setdefault(key, [])
-            if 'phone' not in names:
-                names.append('phone')
     phone = None if os.environ.get('PAIOS_STAGE') == 'staging' else phone_runtime(home, integration, provider,
         time_zone=product['time_zone'], packaged='phone' in product.get('capability_packages', {}).get('gateway', []))
     package_servers, package_skills, package_tools = packages.load_packages(integration.parents[2], product, home,
-        staging=os.environ.get('PAIOS_STAGE') == 'staging', single_host=single_host, environ=os.environ,
+        staging=os.environ.get('PAIOS_STAGE') == 'staging', environ=os.environ,
         runtime_bindings={'phone': phone} if phone else {}, secrets_dir=SECRETS / 'capability')
     config['personal_aios']['capability_tools'] = package_tools
     from capability.packages.selection import credentialed
@@ -523,30 +533,14 @@ def initialize(home, integration, product_config):
     config['skills']['external_dirs'] = package_skills
     if single_host:
         disabled = set(config['skills'].get('disabled', []))
-        if os.environ.get('PAIOS_ENABLE_WECHAT', '0') == '1':
+        if 'wechat-mac' in selection.get('enabled', []):
             disabled.discard('personal_aios:wechat')
         else:
             disabled.add('personal_aios:wechat')
         config['skills']['disabled'] = sorted(disabled)
-    config['terminal'] = {'backend': 'yimi-workshop', 'ssh_host': os.environ['PAIOS_WORKSHOP_HOST'],
-        'ssh_user': 'root', 'ssh_port': 2222, 'ssh_key': str(home / 'workshop-ssh/owner_ed25519'),
-        'cwd': '/workshop', 'ssh_isolated': True, 'owner_out': True}
-    authorized = []
-    for name, command in [('id_ed25519', '/usr/local/bin/workshop-scope'),
-                          ('owner_ed25519', '/usr/local/bin/workshop-scope --offline')]:
-        key = home / 'workshop-ssh' / name
-        key.parent.mkdir(mode=0o700, exist_ok=True)
-        if not key.exists():
-            subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(key)], check=True)
-        for path in (key.parent, key, key.with_suffix('.pub')):
-            os.chown(path, 10000, 10000)
-        authorized.append(f'restrict,command="{command}" '.encode() + key.with_suffix('.pub').read_bytes())
-    (ACCESS / 'authorized_keys').write_bytes(b''.join(authorized))
-    os.chmod(ACCESS / 'authorized_keys', 0o644)
     spec = importlib.util.spec_from_file_location('paios_cron_policy', integration / 'cron.py')
     policy = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(policy)
-    growth = policy.GROWTH_TOOLSETS
     # Replace imported Mac commands with image-owned MCP servers.
     config['mcp_servers'] = package_servers
     if os.environ.get('PAIOS_STAGE') == 'staging':
@@ -579,8 +573,6 @@ def initialize(home, integration, product_config):
         else:
             config['mcp_servers'].pop('phone', None)
     desktop_enabled = json.loads(Path(os.environ['PAIOS_PRODUCT_CONFIG']).read_text()).get('desktop', {}).get('enabled') is True
-    if single_host and os.environ.get('PAIOS_ENABLE_OWNER_MAC', '0') != '1':
-        desktop_enabled = False
     if desktop_enabled:
         if 'owner_mac' in config['mcp_servers']:
             config['mcp_servers']['owner_mac']['command'] = '/opt/hermes/.venv/bin/python'
@@ -603,15 +595,35 @@ def initialize(home, integration, product_config):
         for platform, tools in config['platform_toolsets'].items():
             config['platform_toolsets'][platform] = [name for name in tools if name not in unavailable]
     # Native children inherit the parent's enabled toolsets; the platform owns the conversation wire catalog.
-    execution = set(policy.GROWTH_TOOLSETS) | {'effects', 'paios_schedule', 'kanban', 'personal_aios'} | set(config['mcp_servers'])
+    growth = policy.GROWTH_TOOLSETS
+    execution = set(growth) | {'effects', 'paios_schedule', 'kanban', 'personal_aios'} | set(config['mcp_servers'])
     for platform in ('api_server', 'api_server_background', 'cron'):
-        config['platform_toolsets'][platform] = sorted(set(config['platform_toolsets'].get(platform, [])) | execution)
+        tools = set(config['platform_toolsets'].get(platform, [])) | execution
+        if platform == 'api_server':
+            tools.add('clarify')
+        config['platform_toolsets'][platform] = sorted(tools)
     if 'disabled_toolsets' in config['agent']:
         config['agent']['disabled_toolsets'] = [name for name in config['agent']['disabled_toolsets'] if name not in execution]
     if 'phone' in config['mcp_servers']:
         config['mcp_servers']['phone']['env'].update(payment_environment())
     for server in config['mcp_servers'].values():
         server.setdefault('tools', {}).update(resources=False, prompts=False)
+    config['terminal'] = {'backend': 'yimi-workshop', 'ssh_host': os.environ['PAIOS_WORKSHOP_HOST'],
+        'ssh_user': 'root', 'ssh_port': 2222, 'ssh_key': str(home / 'workshop-ssh/owner_ed25519'),
+        'cwd': '/workshop', 'ssh_isolated': True, 'owner_out': True}
+    authorized = []
+    for name, command in [('id_ed25519', '/usr/local/bin/workshop-scope'),
+                          ('owner_ed25519', '/usr/local/bin/workshop-scope --owner-files'),
+                          ('capability_ed25519', '/usr/local/bin/workshop-scope --capability-sandbox')]:
+        key = home / 'workshop-ssh' / name
+        key.parent.mkdir(mode=0o700, exist_ok=True)
+        if not key.exists():
+            subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(key)], check=True)
+        for path in (key.parent, key, key.with_suffix('.pub')):
+            os.chown(path, 10000, 10000)
+        authorized.append(f'restrict,command="{command}" '.encode() + key.with_suffix('.pub').read_bytes())
+    (ACCESS / 'authorized_keys').write_bytes(b''.join(authorized))
+    os.chmod(ACCESS / 'authorized_keys', 0o644)
     # A native profile is the data boundary: only model transport and build machinery cross.
     build_home = home / 'profiles/yimi-build'
     build_home.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -628,10 +640,8 @@ def initialize(home, integration, product_config):
     if os.environ.get('PAIOS_BUILDER_URL'):
         # Remote builder requests own their HTTP deadlines; keep waiting for their bounded result.
         build['timeouts'] = {'tools': {'sequential_call': 0, 'concurrent_batch': 0}}
-        # Remote development leaves this profile as discovery and release control.
-        growth = [tool for tool in growth if tool not in {'terminal', 'file', 'code_execution'}]
     build.update(skills={'external_dirs': [], 'inline_shell': False, 'create_dir': '', 'guard_agent_created': True},
-        tools={'tool_search': {'enabled': 'off'}}, platform_toolsets={'api_server': growth},
+        tools={'tool_search': searches['build']}, platform_toolsets={'api_server': growth},
         sync={'enabled': False})
     if 'platform_ts' in config['mcp_servers']:
         build['mcp_servers'] = {'platform_ts': copy.deepcopy(config['mcp_servers']['platform_ts'])}
@@ -662,6 +672,17 @@ def initialize(home, integration, product_config):
     backups.mkdir(parents=True, exist_ok=True)
     for path in [backups.parent, backups, *backups.iterdir()]:
         os.chown(path, 10000, 10000)
+
+
+def tool_search(exposure: dict, name: str) -> dict:
+    scope = exposure['scopes'][name]
+    direct, deferred = scope['direct_core_tools'], scope['deferred_core_tools']
+    if scope['mode'] != 'two_layer' or not all(isinstance(group, list) and group for group in (direct, deferred)):
+        raise ValueError(f'invalid tool_exposure for {name}')
+    names = exposure['bridge_tools'] + direct + deferred
+    if not all(isinstance(tool, str) and tool for tool in names) or len(set(names)) != len(names):
+        raise ValueError(f'invalid tool_exposure names for {name}')
+    return {'enabled': 'on', 'listing': exposure['listing'], 'defer': list(deferred)}
 
 
 def main():

@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import {waitForCondition as until} from './native-run-stream-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -12,6 +13,7 @@ import {UnifiedIngress} from '../src/ingress.ts';
 import {OutputAuthority} from '../src/output.ts';
 import {MAC_CAPABILITIES,PHONE_CAPABILITIES,sourceSnapshot,type RegisteredDevice} from '../src/source-authority.ts';
 import {EVENT_SCHEMA,ContractError,digest,principalAttribution,runScope,ownerActionGrant,type RawEvent} from '../src/contracts.ts';
+import {decideSend} from '../src/capability/send-consent.ts';
 
 const policy={max_pending_events:8,max_pending_bytes:100000,max_event_age_ms:100000,poll_interval_ms:5,native_idempotency_retention_ms:100000,policy_version:'review'};
 async function fixture(t:test.TestContext){
@@ -26,7 +28,7 @@ async function fixture(t:test.TestContext){
   const native={create:async(body:{session_id:string;input:string})=>{requests.push(body);created.push(JSON.parse(body.input));const run={run_id:`run-${created.length}`,conversation_session_id:body.session_id,session_id:body.session_id,status:'running'};runs.set(run.run_id,run);return run;},status:async(id:string)=>runs.get(id)!,cancel:async(id:string)=>({...runs.get(id)!,status:'cancelled'})};
   let admission:RunAdmission;
   const open=async()=>{const runtime=new PersonalAIOSRuntime({storage,archive:new RawArchive(storage,8192),admission:admission=new RunAdmission(storage,native,policy),native,output:new OutputAuthority(storage,{listRunReceipts:async()=>({sources:[]})}),sourceAuthority,skill:'fixed',max_read_bytes:8192});await runtime.configureTimeline({directory:join(root,'timeline')});return runtime;};
-  let runtime=await open();t.after(async()=>{await runtime.close();await rm(root,{recursive:true,force:true});});
+  let runtime=await open();scope(t).defer(()=>rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{await runtime.close();});
   const reopen=async()=>{await runtime.close();runtime=await open();return runtime;};
   const raw=(source:RegisteredDevice,id:string):RawEvent=>({schema_version:EVENT_SCHEMA,event_id:id,device_id:source.device_id,device_type:source.device_type,captured_at:new Date().toISOString(),source:{channel:'text'},media_type:'text',mime:'text/plain;charset=utf-8',representation:'uploaded_original',payload:Buffer.from('owner request')});
   const grants=async(index:number)=>{const d=created[index],binding=await admission.getNativeBinding('owner',requests[index]!.session_id,d.processed_event_id);
@@ -41,7 +43,7 @@ test('R2 original revoked-source probe: no new admission, then valid source reco
   const publish=f.storage.publish.bind(f.storage);let interrupt=true;
   f.storage.publish=async(namespace,key,bytes)=>{const saved=await publish(namespace,key,bytes);if(interrupt&&namespace==='processed-events'){interrupt=false;throw Error('interrupted before admission');}return saved;};
   await assert.rejects(f.runtime.desktopReady(old),/interrupted before admission/);assert.equal(f.created.length,0);f.storage.publish=publish;
-  const runtime=await f.reopen(),currentOld=await runtime.authenticate('mac-old'),stop=await runtime.watchCare(currentOld,async()=>false);t.after(stop);
+  const runtime=await f.reopen(),currentOld=await runtime.authenticate('mac-old'),stop=await runtime.watchCare(currentOld,async()=>false);scope(t).defer(stop);
   f.revoked.add('mac-old');await assert.rejects(runtime.submit(f.raw(old,'must-deny'),old,'denied-session',true),/SOURCE_REVOKED/);
   await runtime.desktopReady(await runtime.authenticate('mac-new'));assert.equal(f.created.length,0);
   const read=()=>{const db=new DatabaseSync(join(f.root,'timeline/timeline.sqlite'),{readOnly:true});try{return {...db.prepare('SELECT admitted_device_id,state FROM desktop_queue WHERE queue_id=?').get(row.queue_id)};}finally{db.close();}};
@@ -142,13 +144,13 @@ test('errand result retries the owner request through durable job lineage after 
   const result=await errandRun(f,source,job);
   const resolve=(d:any)=>(runtime as any).ownerOrigin(d);
   assert.equal((await resolve(result.d)).processed_event_id,accepted.processed_event.processed_event_id);
+  const ports={admission:runtime.admission,storage:f.storage,ownerOrigin:resolve};
   assert.deepEqual(await ownerActionGrant(result.d,resolve),['desktop','terminal','file']);
-  assert.deepEqual(await runtime.effectConsent(result.context,{kind:'read',task_type:'food_search',requested:true}),{status:'allowed'});
   const retry=await runtime.phoneTaskContext(result.context);
   assert.equal(retry.origin_processed_event_id,result.d.processed_event_id);
   const again=await errandRun(f,source,retry,'second-result');
-  assert.deepEqual(await runtime.effectConsent(again.context,{kind:'read',task_type:'food_search',requested:true}),{status:'allowed'});
-  assert.deepEqual(await runtime.effectConsent(result.context,{kind:'send',task_type:'send_message',recipient:'new-person',requested:true}),
+  assert.deepEqual(await ownerActionGrant(again.d,resolve),['desktop','terminal','file']);
+  assert.deepEqual(await decideSend(ports,undefined,result.context,{task_type:'send_message',recipient:'new-person'}),
     {status:'confirmation_required',scope:{principal_id:'owner',kind:'send',task_type:'send_message',recipient:'new-person'}});
   const paymentResult=await errandRun(f,source,await runtime.phoneTaskContext({...result.context,tool_call_id:'payment-task'}),'payment-result',{payment_intent:'pi-existing'});
   assert.deepEqual(await ownerActionGrant(paymentResult.d,resolve,{payment_source:{...source,chat_ui:true}}),[]);
@@ -164,7 +166,7 @@ test('errand origins reject forged, cross-principal and unbound result producers
   const job=await f.runtime.phoneTaskContext({run_id:f.admission.get('owner',passive.admission.session_id,passive.processed_event.processed_event_id)!.run_id!,session_id:passive.admission.session_id,tool_call_id:'care-task'});
   const result=await errandRun(f,phone,job);
   assert.deepEqual(await ownerActionGrant(result.d,d=>(f.runtime as any).ownerOrigin(d)),[]);
-  await assert.rejects(f.runtime.effectConsent(result.context,{kind:'read',task_type:'food_search',requested:true}),/OWNER_REQUEST_REQUIRED/);
+  await assert.rejects(decideSend({admission:f.runtime.admission,storage:f.storage,ownerOrigin:d=>(f.runtime as any).ownerOrigin(d)},undefined,result.context,{recipient:'new-person',task_type:'send_message'}),/OWNER_REQUEST_REQUIRED/);
   for(const forged of [{...job,origin_processed_event_id:owner.processed_event.processed_event_id},{job_id:'job-000000000000',origin_processed_event_id:owner.processed_event.processed_event_id}])
     await assert.rejects(errandRun(f,phone,forged),/ERRAND_REPLAY_CONFLICT/);
   const archive=f.runtime.existingArchive(),legacyApp={...JSON.parse(result.raw.payload.toString()),job_id:'job-legacy000001',origin_processed_event_id:owner.processed_event.processed_event_id};

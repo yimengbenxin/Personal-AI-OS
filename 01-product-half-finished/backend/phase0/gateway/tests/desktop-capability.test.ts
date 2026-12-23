@@ -50,9 +50,7 @@ test('the shared catalog switches the family; off returns the exact legacy objec
   assert.strictEqual(adapter.result(item.tool, args, item.raw), item.raw);
   assert.strictEqual(adapter.tools(wireTools), wireTools);
   catalog.add('mcp__desktop__list_allowed_directories');
-  const schemas = adapter.tools(wireTools);
-  assert.equal(wireTools[0].inputSchema.properties.owner_requested, undefined);
-  assert.equal((schemas[0]!.inputSchema.properties as any).owner_requested.type, 'boolean');
+  assert.equal((adapter.tools(wireTools)[0]!.inputSchema.properties as any).owner_requested, undefined);
   assert.deepEqual(adapter.arguments(args), item.args);
   const result = adapter.result(item.tool, adapter.arguments(args), item.raw);
   assert.equal(result.content.length, 1);assert.equal(result.content[0]!.type, 'text');

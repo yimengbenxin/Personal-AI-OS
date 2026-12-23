@@ -846,3 +846,24 @@ test("canonical identity accepts UUIDv7 and rejects an internal UUIDv4 wire ref"
     /canonical UUIDv7/,
   );
 });
+
+test("readCurrentBindingReadOnly runs a single lock-free REPEATABLE READ READ ONLY snapshot", async () => {
+  const client = new FakeClient();
+  client.currentBindingRows = [currentBindingRow()];
+  const repository = createRealtimeAuthorityRepository(poolFor(client));
+  const projection = await repository.readCurrentBindingReadOnly({ realtimeSessionRef: t11bSessionRef });
+  assert.ok(projection);
+  assert.deepEqual(projection.session.realtimeSessionRef, t11bSessionRef);
+  assert.deepEqual(projection.lease.deviceLeaseRef, t11bLeaseRef);
+  assert.ok(client.statements.includes("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"));
+  assert.equal(client.statements.some((sql) => sql.includes("FOR UPDATE")), false);
+  const selectStatements = client.statements.filter((sql) => sql.startsWith("SELECT "));
+  assert.equal(selectStatements.length, 1);
+  assert.match(selectStatements[0]!, /WHERE s\.session_ref_id = \$1$/u);
+
+  client.currentBindingRows = [currentBindingRow(), currentBindingRow({ s_session_ref_id: "11111111-1111-7111-8111-111111111112" })];
+  await assert.rejects(
+    () => repository.readCurrentBindingReadOnly({ continuityId: CONTINUITY_ID }),
+    RealtimeAuthorityConflictError,
+  );
+});

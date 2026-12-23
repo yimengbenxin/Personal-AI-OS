@@ -75,7 +75,7 @@ def crash_switch(tmp_path, pointer, after_rename):
         if pointer:
             fail_pointer(monkeypatch, pointer, after_rename, crash=True)
         else:
-            monkeypatch.setattr(release, 'start', lambda *args: os._exit(88))
+            monkeypatch.setattr(release, 'start', lambda *args, **kwargs: os._exit(88))
         with stack.host.locked() as lock:
             release.switch(stack.host, stack.root / 'releases/cand', lock)
     os._exit(89)
@@ -203,7 +203,7 @@ def test_recovery_service_failure_stops_with_a_typed_reason_and_keeps_its_intent
         fail_pointer(scoped, 'previous', False, persistent=True)
         with (tmp_path / 'lock').open('a') as lock, pytest.raises(RuntimeError, match='RELEASE_POINTER_PAIR_UNRESOLVED'):
             release.switch(stack.host, stack.root / 'releases/cand', lock)
-    def reject(host, target, run, receipt):
+    def reject(host, target, run, receipt, before_services=None, migrate=False):
         assert target.name == 'cand'
         raise RuntimeError('fixture candidate unavailable')
     monkeypatch.setattr(release, 'start', reject)

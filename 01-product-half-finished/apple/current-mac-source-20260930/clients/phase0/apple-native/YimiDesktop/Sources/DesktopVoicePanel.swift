@@ -9,11 +9,28 @@ extension KeyboardShortcuts.Name { static let voiceCancel = Self("voiceCancel") 
 @MainActor final class DesktopVoicePanel {
     private let model: DesktopAppModel
     private var panel: VoicePanel?
+    var activePanel: NSPanel? { panel }
+    private var resignKeyObserver: NSObjectProtocol?
     private var delay: Task<Void, Never>?
     private var dismiss: Task<Void, Never>?
     private var held = false
     private var recording = false
-    init(model: DesktopAppModel) { self.model = model }
+
+    init(model: DesktopAppModel,
+         registerVoiceCancel: (@MainActor (@escaping () -> Void) -> Void)? = nil) {
+        self.model = model
+        KeyboardShortcuts.disable(.voiceCancel)
+        if let registerVoiceCancel {
+            registerVoiceCancel { [weak self] in self?.cancel() }
+        } else {
+            KeyboardShortcuts.onKeyDown(for: .voiceCancel) { [weak self] in self?.cancel() }
+        }
+    }
+
+    deinit {
+        if let resignKeyObserver { NotificationCenter.default.removeObserver(resignKeyObserver) }
+    }
+
     func keyDown() {
         guard !held, model.connected else { return }
         held = true; recording = false
@@ -23,7 +40,6 @@ extension KeyboardShortcuts.Name { static let voiceCancel = Self("voiceCancel") 
             show(DesktopVoiceHUD(model: model), typing: false, height: 86)
             KeyboardShortcuts.setShortcut(.init(.escape), for: .voiceCancel)
             KeyboardShortcuts.enable(.voiceCancel)
-            KeyboardShortcuts.onKeyDown(for: .voiceCancel) { [weak self] in self?.cancel() }
             await model.holdStart()
         }
     }
@@ -60,9 +76,24 @@ extension KeyboardShortcuts.Name { static let voiceCancel = Self("voiceCancel") 
             panel.setFrameOrigin(NSPoint(x: screen.visibleFrame.midX - 210, y: screen.visibleFrame.maxY - height - 8))
         }
         self.panel = panel
-        if typing { panel.makeKeyAndOrderFront(nil) } else { panel.orderFrontRegardless() }
+        if typing {
+            resignKeyObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didResignKeyNotification, object: panel, queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in self?.close() }
+            }
+            panel.makeKeyAndOrderFront(nil)
+        } else {
+            panel.orderFrontRegardless()
+        }
     }
-    private func close() { dismiss?.cancel(); dismiss = nil; panel?.orderOut(nil); panel = nil }
+    func close() {
+        if let resignKeyObserver {
+            NotificationCenter.default.removeObserver(resignKeyObserver)
+            self.resignKeyObserver = nil
+        }
+        dismiss?.cancel(); dismiss = nil; panel?.orderOut(nil); panel = nil
+    }
 }
 
 private final class VoicePanel: NSPanel {
@@ -96,11 +127,14 @@ private struct DesktopQuickInput: View {
     @FocusState private var focused: Bool
     init(model: DesktopAppModel, close: @escaping () -> Void) { self.model = model; composer = model.composer; self.close = close }
     var body: some View {
-        HStack {
+        HStack(spacing: 10) {
             TextField("跟依米说…", text: $composer.text).textFieldStyle(.plain).focused($focused)
                 .onSubmit { Task { await model.send(); if composer.text.isEmpty { close() } } }
             Button { Task { await model.send(); if composer.text.isEmpty { close() } } } label: { Image(systemName: "arrow.up.circle.fill") }
                 .buttonStyle(.plain).foregroundStyle(Yimi.klein)
+            Button(action: close) { Image(systemName: "xmark.circle.fill") }
+                .buttonStyle(.plain).foregroundStyle(Yimi.ink2)
+                .accessibilityLabel("关闭快捷输入")
         }.padding(18).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
             .onAppear { focused = true }.onExitCommand(perform: close)
     }

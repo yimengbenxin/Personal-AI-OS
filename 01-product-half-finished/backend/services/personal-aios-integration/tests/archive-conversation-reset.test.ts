@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {promises as fs} from 'node:fs';
@@ -15,13 +16,13 @@ import {webdav} from './stream-materialized-fixture.ts';
 const old='2026-10-18T10:00:00.000Z',trusted:TrustedContext={principal_id:'owner',device_id:'mac',device_type:'mac',channel:'test',consent_ref:'consent',submission:'observation'};
 const raw=(id:string,media_type:RawEvent['media_type'],payload:Buffer,captured_at=old):RawEvent=>({schema_version:EVENT_SCHEMA,event_id:id,device_id:'mac',device_type:'mac',captured_at,source:{channel:'test'},media_type,mime:media_type==='text'?'text/plain':'application/json',representation:'uploaded_original',payload});
 const budget={max_chunk_bytes:4000,max_total_bytes:20000,max_chunks:100,max_revisions:100,max_seq:100};
-async function fixture(t:test.TestContext,cold=false){const root=await fs.mkdtemp(join(tmpdir(),'conversation-reset-')),dav=cold?await webdav(t,root):null;
+async function fixture(t:test.TestContext,cold=false){const root=await fs.mkdtemp(join(tmpdir(),'conversation-reset-'));scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));const dav=cold?await webdav(t,root):null;
   const storage=new PosixStorage(join(root,'hot'),dav?{cold:dav.config}:{}),archive=new RawArchive(storage,20000,()=>old,budget);
-  t.after(async()=>{await archive.close();await storage.close();await fs.rm(root,{recursive:true,force:true});});return {root,storage,archive,dav};}
+  scope(t).defer(async()=>{await archive.close();await storage.close();});return {root,storage,archive,dav};}
 test('mixed shared cold pack resets only old conversations, preserves source readers and repeats safely',async t=>{
   const {storage,archive,dav}=await fixture(t,true),shared=Buffer.from('shared');
   const deleted=await archive.archive(raw('old','text',shared),trusted);
-  const newer=new RawArchive(storage,20000,()=>CONVERSATION_RESET_CUTOFF);t.after(()=>newer.close());
+  const newer=new RawArchive(storage,20000,()=>CONVERSATION_RESET_CUTOFF);scope(t).defer(()=>newer.close());
   const kept=await newer.archive(raw('new','text',shared,CONVERSATION_RESET_CUTOFF),trusted);
   const file=await archive.archive(raw('file','file',Buffer.from('document')),trusted);
   const voice=await archive.archive(raw('voice','app_event',Buffer.from(JSON.stringify({kind:'voice_turn',user:'hello',assistant:'hi'}))),trusted);
@@ -61,14 +62,14 @@ test('cutoff crossing source blocks execute and keeps immutable journal intact',
 });
 
 test('read-only empty inventory creates no directories or indexes',async t=>{
-  const root=await fs.mkdtemp(join(tmpdir(),'reset-preview-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const root=await fs.mkdtemp(join(tmpdir(),'reset-preview-'));scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));
   const storage=new PosixStorage(join(root,'absent'),{read_only:true,cold:{url:'http://127.0.0.1:1',username:'unused',password_file:join(root,'absent-secret')}});
   try{assert.equal((await planArchiveConversationReset(storage)).targets.length,0);assert.deepEqual(await fs.readdir(root),[]);}finally{await storage.close();}
 });
 
 test('e248d09a production storage reader resolves retained folded and original records after reset',async t=>{
   const {root,storage,archive}=await fixture(t),readerRoot=join(root,'reader');await fs.mkdir(readerRoot);
-  const newer=new RawArchive(storage,20000,()=>CONVERSATION_RESET_CUTOFF,budget);t.after(()=>newer.close());
+  const newer=new RawArchive(storage,20000,()=>CONVERSATION_RESET_CUTOFF,budget);scope(t).defer(()=>newer.close());
   const original=await newer.archive(raw('original-kept','text',Buffer.from('new retained text'),CONVERSATION_RESET_CUTOFF),trusted);
   await archive.archive(raw('remove-me','text',Buffer.from('old text')),trusted);
   let event;for(let seq=0;seq<2;seq++)event=(await newer.streams.append({...raw('fold-kept','audio',Buffer.alloc(200,seq+1),CONVERSATION_RESET_CUTOFF),mime:'audio/pcm'},trusted,CONVERSATION_RESET_CUTOFF,
@@ -88,7 +89,7 @@ test('e248d09a production storage reader resolves retained folded and original r
 });
 
 test('unknown device capture clocks use durable admission time and preserve cutoff admissions',async t=>{
-  const {storage,archive}=await fixture(t),newer=new RawArchive(storage,20000,()=>CONVERSATION_RESET_CUTOFF,budget);t.after(()=>newer.close());
+  const {storage,archive}=await fixture(t),newer=new RawArchive(storage,20000,()=>CONVERSATION_RESET_CUTOFF,budget);scope(t).defer(()=>newer.close());
   const chunk={track_id:'mic',stream_epoch:'epoch',seq:0,modality:'audio' as const,format:'pcm_s16le:1000:1',source_range:{kind:'interval' as const,timebase_id:'local',stream_epoch:'epoch',start_ms:0,end_ms:100}};
   const unknown=(id:string)=>({...raw(id,'audio',Buffer.alloc(200,1)),captured_at:null,capture_clock_status:'unknown' as const,mime:'audio/pcm'});
   const prior=await archive.archiveUnknownClock(unknown('unknown-old'),trusted,chunk,{}),kept=await newer.archiveUnknownClock(unknown('unknown-new'),trusted,chunk,{});
@@ -149,7 +150,7 @@ test('legacy chunk-only deletion intent durably acquires folded container before
 });
 
 test('cold kept self-container never inherits a recursive folded alias from deleted slices',async t=>{
-  const {storage,archive}=await fixture(t,true),newer=new RawArchive(storage,20000,()=>CONVERSATION_RESET_CUTOFF,budget);t.after(()=>newer.close());
+  const {storage,archive}=await fixture(t,true),newer=new RawArchive(storage,20000,()=>CONVERSATION_RESET_CUTOFF,budget);scope(t).defer(()=>newer.close());
   const audio=Buffer.alloc(200,1),other=Buffer.alloc(200,2);
   const append=async(writer:RawArchive,id:string,seq:number,payload:Buffer,at:string)=>(await writer.streams.append({...raw(id,'audio',payload,at),mime:'audio/pcm'},trusted,at,
     {track_id:'mic',stream_epoch:'epoch',seq,modality:'audio',format:'pcm_s16le:1000:1',source_range:{kind:'interval',timebase_id:'clock',stream_epoch:'epoch',start_ms:seq*100,end_ms:(seq+1)*100}})).event;

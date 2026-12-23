@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily encrypted cloud backup schedule
+
+[Timer]
+OnCalendar=*-*-* 04:35:00 @PAIOS_TIME_ZONE@
+RandomizedDelaySec=600
+Persistent=true
+Unit=paios-cloud-backup.service
+
+[Install]
+WantedBy=timers.target

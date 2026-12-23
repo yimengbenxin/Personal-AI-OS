@@ -28,6 +28,7 @@ public actor Desktop: DesktopControl {
     let contract: ToolContract
     let writes = WriteGate()
     let windowSharing: WindowSharing
+    let skyHarness: SkyHarnessAgent?
     nonisolated let events = DesktopEvents()
     var host: ToolHost?
     var transport: DesktopTransport?
@@ -45,7 +46,9 @@ public actor Desktop: DesktopControl {
     var fileCheckpoint: @Sendable (String) -> Void = { _ in }
     func setFileCheckpoint(_ hook: @escaping @Sendable (String) -> Void) { fileCheckpoint = hook }
     public init(store: URL, resources: URL, home: URL = FileManager.default.homeDirectoryForCurrentUser,
-                trash: (@Sendable (URL) throws -> URL)? = nil, windowSharing: WindowSharing = WindowSharing()) throws {
+                trash: (@Sendable (URL) throws -> URL)? = nil, windowSharing: WindowSharing = WindowSharing(),
+                skyHarness: SkyHarnessAgent? = nil) throws {
+        self.skyHarness = skyHarness
         let audit = try AuditStore(store: store)
         let canonicalStore = URL(fileURLWithPath: try GuardPath.canonical(store.path))
         var guardPolicy = try GuardPolicy(store: canonicalStore, audit: audit)
@@ -84,9 +87,11 @@ public actor Desktop: DesktopControl {
     private func relayReset(_ server: ToolHost) async {
         guard host === server else { return }
         generation &+= 1
+        await skyHarness?.halt()
         await abortIncoming()
     }
     private func relayReadiness(_ ready: Bool) async {
+        if !ready { await skyHarness?.halt() }
         if ready {
             guard let host else { return }
             do { try await host.state(policy.pause.paused) }
@@ -96,7 +101,9 @@ public actor Desktop: DesktopControl {
     }
     public func stop() async {
         generation &+= 1; acceptingIncoming = false; downloadLoop?.cancel(); downloadLoop = nil
-        await abortIncoming(); let previous = host; host = nil; transport = nil; await previous?.stop()
+        await host?.stop()
+        await skyHarness?.halt()
+        await abortIncoming(); host = nil; transport = nil
     }
     public func toolLockReason() async -> String? { policy.poisoned ? "电脑工具已锁定：权限写入需修复。聊天照常；请保留权限数据并联系支持恢复。" : nil }
     public func folders() async -> [AuthorizedFolder] { policy.config.folders }
@@ -182,7 +189,7 @@ public actor Desktop: DesktopControl {
     }
     private func pauseChanged() async {
         events.emit(.pause(policy.pause))
-        if policy.pause.paused { generation &+= 1; await host?.cancelCalls(); await abortIncoming() }
+        if policy.pause.paused { generation &+= 1; await host?.cancelCalls(); await skyHarness?.halt(paused: true); await abortIncoming() }
         do { try await host?.state(policy.pause.paused) } catch { events.emit(.ready(false)) }
     }
     public func pauseState() async -> PauseState { policy.pause }
@@ -220,9 +227,11 @@ public actor Desktop: DesktopControl {
         let definition = try contract.tool(name)
         do { try contract.validate(name, arguments) } catch { await cancelTransfer(name: name, arguments: arguments); throw error }
         record.toolClass = definition["x-paios"]!.objectValue!["class"]!.stringValue!
-        record.paths = ["path", "source", "destination", "folder"].compactMap { arguments[$0]?.stringValue } + (arguments["paths"]?.arrayValue?.compactMap(\.stringValue) ?? [])
-        record.names = record.paths.map { ($0 as NSString).lastPathComponent }; record.count = record.paths.count
-        record.bytesIn = try JSONEncoder().encode(arguments).count
+        if name != "sky_harness_start" {
+            record.paths = ["path", "source", "destination", "folder"].compactMap { arguments[$0]?.stringValue } + (arguments["paths"]?.arrayValue?.compactMap(\.stringValue) ?? [])
+            record.names = record.paths.map { ($0 as NSString).lastPathComponent }; record.count = record.paths.count
+            record.bytesIn = try JSONEncoder().encode(arguments).count
+        }
         inFlight += 1; events.emit(.activity(inFlight: inFlight)); defer { inFlight -= 1; events.emit(.activity(inFlight: inFlight)) }
         let ticket = UUID(); var locked = false
         do {
@@ -235,6 +244,7 @@ public actor Desktop: DesktopControl {
             record.durationMS = Int(Date().timeIntervalSince(started) * 1000); try recordAudit(record)
             if locked { await writes.release(ticket) }; return result
         } catch {
+            if name == "sky_harness_start", record.result == "ok" { await skyHarness?.halt() }
             await cancelTransfer(name: name, arguments: arguments)
             let failure = mapped(error, path: record.paths.first ?? "文件夹")
             record.decision = record.undo == nil ? "denied" : "allowed"; record.result = error is CancellationError || Task.isCancelled || failure.code == "DESKTOP_PAUSED" ? "cancelled" : "error"

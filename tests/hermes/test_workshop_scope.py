@@ -33,6 +33,28 @@ def publication_broker(tmp_path, monkeypatch):
         module.signal.signal(module.signal.SIGCHLD, original_sigchld)
 
 
+def test_capability_actions_require_builder_and_assign_distinct_identities(publication_broker, monkeypatch):
+    calls = []
+    monkeypatch.setattr(subprocess, 'call', lambda argv: calls.append(argv) or 7)
+    for action, mode in [('capability-check', '--files'), ('capability-invoke', '--invoke-files')]:
+        command = 'workshop-scope ' + action
+        monkeypatch.setenv('SSH_ORIGINAL_COMMAND', command)
+        for flags in ([], ['--owner-files'], ['--offline'], ['--offline', '--capability-sandbox']):
+            monkeypatch.setattr(sys, 'argv', [str(SCOPE), *flags])
+            with pytest.raises(ValueError, match='requires builder authorization'):
+                publication_broker.dispatch()
+        monkeypatch.setattr(sys, 'argv', [str(SCOPE), '--capability-sandbox'])
+        assert publication_broker.dispatch() == 7
+        uid = calls[-1][4]
+        assert int(uid) > 0
+        assert calls[-1] == ['/usr/bin/python3', '/opt/yimi/registration/runner.py', mode,
+                             '--drop-uid', uid, '--drop-gid', '10001']
+        monkeypatch.setenv('SSH_ORIGINAL_COMMAND', command + ' ' + 'a' * 32)
+        with pytest.raises(ValueError):
+            publication_broker.dispatch()
+    assert len(calls) == 2 and calls[0][4] != calls[1][4]
+
+
 def test_control_path_is_published_only_after_the_real_socket_listens(publication_broker, tmp_path, monkeypatch):
     broker = publication_broker
     token = 'd' * 32
@@ -330,14 +352,15 @@ def broker(tmp_path, monkeypatch):
     return module
 
 
-def test_I16_scope_mode_is_recorded_propagated_and_mismatched_exec_refused(broker, monkeypatch):
+@pytest.mark.parametrize('flag', ['--offline', '--owner-files'])
+def test_I16_scope_mode_is_recorded_propagated_and_mismatched_exec_refused(broker, monkeypatch, flag):
     token = 'a' * 32
-    monkeypatch.setattr(sys, 'argv', ['workshop-scope', '--offline'])
+    monkeypatch.setattr(sys, 'argv', ['workshop-scope', flag])
     monkeypatch.setenv('SSH_ORIGINAL_COMMAND', f'workshop-scope start {token}')
     def run(command, **kwargs):
-        assert '--ipc' in command and len(kwargs['pass_fds']) == 1
-        assert '--net' in command and '--offline' in command
-        assert (broker.ROOT / token / 'mode').read_text() == 'offline'
+        assert '--ipc' in command and flag in command
+        assert ('--net' in command) == (flag == '--offline')
+        assert bool(kwargs['pass_fds']) == (flag == '--offline')
         assert (broker.OWNER / 'out' / token).stat().st_mode & 0o777 == 0o755
         monkeypatch.setattr(sys, 'argv', ['workshop-scope'])
         monkeypatch.setenv('SSH_ORIGINAL_COMMAND', f'workshop-scope exec {token} true')
@@ -348,6 +371,20 @@ def test_I16_scope_mode_is_recorded_propagated_and_mismatched_exec_refused(broke
     assert broker.dispatch() == 0
     assert not (broker.ROOT / token).exists()
     assert (broker.OWNER / 'out' / token).is_dir()  # Survives lease for gateway download.
+
+
+def test_owner_files_rejects_invalid_scope_before_launch(broker, monkeypatch):
+    monkeypatch.setattr(sys, 'argv', ['workshop-scope', '--owner-files', '--offline'])
+    with pytest.raises(ValueError, match='conflicts'):
+        broker.dispatch()
+    sys.argv.pop()
+    monkeypatch.setenv('SSH_ORIGINAL_COMMAND', 'workshop-scope start ../invalid')
+    with pytest.raises(ValueError, match='invalid scope identity'):
+        broker.dispatch()
+    broker.OWNER = broker.ROOT / 'missing'
+    monkeypatch.setenv('SSH_ORIGINAL_COMMAND', 'workshop-scope start ' + 'a' * 32)
+    with pytest.raises(ValueError, match='missing /srv/owner'):
+        broker.dispatch()
 
 
 def test_I16_online_start_has_no_owner_output_or_network_namespace(broker, monkeypatch):
@@ -454,7 +491,8 @@ broker.owner_outputs('f' * 32, 20001)
                 process.wait()
 
 
-def test_I16_offline_mounts_hide_other_outputs_and_make_inputs_read_only(broker, monkeypatch):
+@pytest.mark.parametrize('offline', [True, False])
+def test_owner_mounts_hide_other_outputs_and_make_inputs_read_only(broker, monkeypatch, offline):
     commands = []
     monkeypatch.setattr(broker.subprocess, 'run', lambda command, **kwargs: commands.append(command))
     # Redirect only the mountpoint mkdir; mount destinations retain their Linux paths.
@@ -462,14 +500,16 @@ def test_I16_offline_mounts_hide_other_outputs_and_make_inputs_read_only(broker,
     monkeypatch.setattr(Path, 'mkdir', lambda self, **kwargs: None if str(self).startswith('/owner/out/')
                         else original_mkdir(self, **kwargs))
     snapshot = broker.SNAPSHOTS / 'fixture/tree'
-    broker.offline_mounts('a' * 32, snapshot)
-    assert ['/usr/bin/mount', '--bind', str(snapshot), '/workshop'] in commands
-    assert ['/usr/bin/mount', '--bind', '/workshop', '/workshop'] not in commands
+    broker.owner_mounts('a' * 32, snapshot if offline else None)
+    if offline:
+        assert ['/usr/bin/mount', '--bind', str(snapshot), '/workshop'] in commands
+    else:
+        assert not any(command[-1] == '/workshop' for command in commands)
     assert commands[0] == ['/usr/bin/mount', '--make-rprivate', '/']
     assert ['/usr/bin/mount', '-t', 'mqueue', '-o', 'nosuid,nodev,noexec', 'mqueue', '/dev/mqueue'] in commands
     for temporary in ('/tmp', '/dev/shm'):
         assert ['/usr/bin/mount', '-t', 'tmpfs', '-o', 'mode=1777,nosuid,nodev', 'tmpfs', temporary] in commands
-    assert ['/usr/bin/mount', '-o', 'remount,bind,ro', '/workshop'] in commands
+    assert (['/usr/bin/mount', '-o', 'remount,bind,ro', '/workshop'] in commands) == offline
     assert ['/usr/bin/mount', '-o', 'remount,bind,ro', '/owner/in'] in commands
     assert ['/usr/bin/mount', '-t', 'tmpfs', '-o', 'mode=0755,nosuid,nodev', 'tmpfs', '/owner/out'] in commands
     assert commands[-1] == ['/usr/bin/mount', '--bind', str(broker.OWNER / 'out' / ('a' * 32)),

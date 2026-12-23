@@ -159,7 +159,12 @@ struct YimiRootView: View {
             .accessibilityHidden(vm.payment.appLock.covered || vm.payment.appLock.obscured)
         }
         .background(Yimi.ground)
-        .background { YimiLockWindow(payment: vm.payment, lock: vm.payment.appLock).frame(width: 0, height: 0) }
+        .background {
+            YimiLockWindow(payment: vm.payment, lock: vm.payment.appLock) {
+                if !vm.sessionState.isActive { await vm.start() }
+                else if case .active(true) = vm.sessionState { await vm.payment.refresh() }
+            }.frame(width: 0, height: 0)
+        }
         .task { await autoStart() }
         .onReceive(NotificationCenter.default.publisher(for: VoiceCallInputHealth.notice).receive(on: DispatchQueue.main)) { note in
             if let text = note.object as? String { ui.show(text) }
@@ -175,6 +180,7 @@ struct YimiRootView: View {
         .onChange(of: scenePhase, initial: true) { old, phase in
             vm.payment.appLock.scene(phase)
             Task { await vm.sceneActivityChanged(phase == .active) }
+            if phase != .active, ui.voicePress != nil { actions.endVoice(true) }
             guard old != phase else { return }
             if phase == .active { Task { await autoStart() } }
             if phase == .background { Task { await conversation.saveNow() } }
@@ -242,7 +248,11 @@ struct YimiRootView: View {
         }
 #endif
         await vm.refreshNotificationPermissions(retryDirty: true)
-        guard !Task.isCancelled, !vm.sessionState.isActive else { return }
+        guard !Task.isCancelled else { return }
+        if vm.sessionState.isActive {
+            if case .active(true) = vm.sessionState { await vm.payment.refreshIfNeeded() }
+            return
+        }
         await vm.start()
     }
 
@@ -255,7 +265,13 @@ struct YimiRootView: View {
                 ui.callMode = mode
                 ui.callStartedAt = Date()
                 withAnimation(Yimi.Motion.cover) { ui.callOpen = true; ui.callMinimized = false }
-                Task { await vm.startCall(video: mode == .video) }
+                Task {
+                    let opened = await vm.startCall(video: mode == .video)
+                    if opened && mode == .video && !vm.cameraEnabled {
+                        withAnimation(Yimi.Motion.page) { ui.callMode = .voice }
+                        ui.show("摄像头未开启，已转为语音通话")
+                    }
+                }
             },
             minimizeCall: { minimize() },
             openChat: {
@@ -371,20 +387,43 @@ struct YimiActions {
 struct HoldToTalk: ViewModifier {
     @ObservedObject var ui: YimiUIState
     let actions: YimiActions
-    @State private var pressing = false
+    @GestureState private var pressing = false
+
+    static func shouldCancelOnEnd(translationHeight: CGFloat) -> Bool {
+        translationHeight < -90
+    }
+
+    static func handlePressChange(
+        was: Bool,
+        now: Bool,
+        hasActivePress: Bool,
+        begin: () -> Void,
+        cancel: () -> Void
+    ) {
+        if !was && now { begin() }
+        else if was && !now, hasActivePress { cancel() }
+    }
 
     func body(content: Content) -> some View {
         content
             .gesture(DragGesture(minimumDistance: 0)
+                .updating($pressing) { _, state, _ in state = true }
                 .onChanged { value in
-                    if !pressing { pressing = true; actions.beginVoice() }
-                    let cancels = value.translation.height < -90
+                    let cancels = Self.shouldCancelOnEnd(translationHeight: value.translation.height)
                     if cancels != ui.listeningCancels { withAnimation(Yimi.Motion.micro) { ui.listeningCancels = cancels } }
                 }
-                .onEnded { _ in
-                    pressing = false
-                    actions.endVoice(ui.listeningCancels)
+                .onEnded { value in
+                    actions.endVoice(Self.shouldCancelOnEnd(translationHeight: value.translation.height))
                 })
+            .onChange(of: pressing) { was, now in
+                Self.handlePressChange(
+                    was: was,
+                    now: now,
+                    hasActivePress: ui.voicePress != nil,
+                    begin: actions.beginVoice,
+                    cancel: { actions.endVoice(true) }
+                )
+            }
             .sensoryFeedback(.impact(weight: .medium), trigger: pressing)
     }
 }

@@ -28,7 +28,7 @@ def native_board(home, monkeypatch):
     kb.init_db()
     profiles = list_profiles()
     assert any(profile.name == 'default' for profile in profiles)
-    tools = get_tool_definitions(enabled_toolsets=['kanban'], quiet_mode=True)
+    tools = get_tool_definitions(enabled_toolsets=['kanban'], quiet_mode=True, skip_tool_search_assembly=True)
     gateway = Path(__file__).parents[2] / '01-product-half-finished/backend/services/personal-aios-integration/src/capability/gateway.ts'
     selected = subprocess.run(['node', '--input-type=module', '-e', '''
       import {readFileSync} from 'node:fs';
@@ -91,7 +91,7 @@ def test_delegated_child_still_cannot_mutate_native_board(native_board, product_
     assert 'kanban' not in enabled and 'kanban' in disabled
     with delegated_child_context():
         assert not is_dispatcher_owned_worker_context()
-        assert not get_tool_definitions(enabled_toolsets=['kanban'], quiet_mode=True)
+        assert not get_tool_definitions(enabled_toolsets=['kanban'], quiet_mode=True, skip_tool_search_assembly=True)
         rejected = json.loads(registry.dispatch('kanban_create', {
             'title': 'must not land', 'assignee': 'default', 'initial_status': 'blocked'}))
         assert rejected.get('error')

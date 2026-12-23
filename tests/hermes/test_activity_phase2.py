@@ -237,3 +237,71 @@ def test_native_dispatch_binds_same_name_intent_to_exact_call_ids():
             assert dispatch() == 'completed'
     assert [(kw['tool_call_id'], kw['public_intent']) for _, kw in observed] == [
         ('call-a', '检查第一份资料'), ('call-b', '检查第二份资料')]
+
+
+@pytest.mark.asyncio
+async def test_stopped_loop_journal_lazy_stream_sweep_and_session_state_errors(native_run):
+    import ast
+    import time
+    from pathlib import Path
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from gateway.platforms.api_server_runs import _model_usage_journal
+
+    # 1. _model_usage_journal returns immediately without blocking when loop is not running.
+    stopped_loop = asyncio.new_event_loop()
+    try:
+        journal_fn = _model_usage_journal(SimpleNamespace(), SimpleNamespace(run_id='r', put_event=lambda e: None), stopped_loop)
+        assert journal_fn({'attempt_id': 'stopped-1'}) is None
+    finally:
+        stopped_loop.close()
+
+    # 2. Lazy _RunStream creation records _run_streams_created, and _sweep_orphaned_runs_once sweeps interrupted/expired.
+    adapter = native_run()
+    reserve(adapter, 'interrupted')
+    restarted = native_run()
+    for rid, st in (('run_expired', 'expired'), ('run_interrupted', 'interrupted')):
+        restarted._set_run_status(rid, st)
+        restarted._run_statuses[rid]['updated_at'] = time.time() - restarted._RUN_STATUS_TTL - 10
+    app = web.Application()
+    app.router.add_get('/v1/runs/{run_id}/events', restarted._handle_run_events)
+    async with TestClient(TestServer(app)) as client:
+        resp = await client.get('/v1/runs/run/events?after_seq=0')
+        await frame(resp)
+        resp.close()
+    assert 'run' in restarted._run_streams and 'run' in restarted._run_streams_created
+    restarted._run_statuses['run']['updated_at'] = time.time() - restarted._RUN_STATUS_TTL - 10
+    restarted._run_streams_created['run'] = time.time() - restarted._RUN_STATUS_TTL - 10
+    restarted._sweep_orphaned_runs_once(time.time())
+    assert 'run' not in restarted._run_streams
+    assert not ({'run', 'run_expired', 'run_interrupted'} & restarted._run_statuses.keys())
+
+    # 3. run_api.activity_session_state returns 503 when db is None and 404 when session is missing.
+    root = Path(__file__).resolve().parents[2]
+    src = (root / 'integrations/hermes/personal_aios/run_api.py').read_text()
+    tree = ast.parse(src)
+    top_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'activity_session_state')
+    cls_node = next(n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == 'PersonalAIOSAPIServer')
+    route_fn = next(n for n in cls_node.body if isinstance(n, ast.AsyncFunctionDef) and n.name == 'activity_session_state')
+    route_fn.name = '_route_activity_session_state'
+    ns = {'asyncio': asyncio, 'web': web}
+    exec(compile(ast.Module(body=[top_fn, route_fn], type_ignores=[]), '<session_state>', 'exec'), ns)
+
+    state_holder = {'db': None}
+    srv = SimpleNamespace(
+        _check_auth=lambda req: None,
+        _ensure_session_db_async=lambda: asyncio.sleep(0, result=state_holder['db']),
+    )
+    app2 = web.Application()
+    async def handle(req):
+        return await ns['_route_activity_session_state'](srv, req)
+    app2.router.add_get('/v1/paios/sessions/{session_id}/state', handle)
+    async with TestClient(TestServer(app2)) as client:
+        assert (await client.get('/v1/paios/sessions/s1/state')).status == 503
+        state_holder['db'] = SimpleNamespace(
+            resolve_resume_session_id=lambda sid: sid,
+            get_session=lambda sid: None if sid == 'missing' else {'id': sid, 'ended_at': None, 'end_reason': None},
+        )
+        assert (await client.get('/v1/paios/sessions/missing/state')).status == 404
+        ok = await client.get('/v1/paios/sessions/s1/state')
+        assert ok.status == 200 and (await ok.json()) == {'session': {'id': 's1', 'ended_at': None, 'end_reason': None}}

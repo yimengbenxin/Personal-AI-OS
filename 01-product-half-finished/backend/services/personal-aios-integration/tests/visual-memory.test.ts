@@ -1,3 +1,4 @@
+import {scope} from './support/harness.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import fsPromises,{mkdtemp,readFile,readdir,rm,writeFile} from 'node:fs/promises';
@@ -44,7 +45,7 @@ test('persisted visual recall isolates owners; off skips faces; naming and range
   const models={embedImage:async()=>vector,embedQuery:async()=>vector,describe:async()=>({caption:'钥匙放在桌上的白色碗里',ocr:'会议记录：10点开会'})};
   const directory=join(root,'visual-memory'),faces={prepare:async(bytes:Buffer)=>{faceCalls++;return {...await prepareVisualImage(bytes,python),faces:[{embedding:observedFace,bbox:[0,0,1,1],confidence:1}]};}};
   let store=await openMemory(directory,models,{},people,faces);
-  t.after(async()=>{await store.close();await people.close();await rm(root,{recursive:true,force:true});});
+  scope(t).defer(()=>rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{await store.close();await people.close();});
   const now=Date.now()-3*86400000-500000;
   const frame=(n:number):CameraFrame=>({frame_id:`frame:${n}`,captured_at:new Date(now+n*120000).toISOString(),
     image,trigger:'head_dwell',worn:true,private_paused:false});
@@ -112,14 +113,14 @@ test('visual links migrate once from face samples, keep only retained frames and
   const models={embedImage:async()=>vector,embedQuery:async()=>vector,describe:async()=>({caption:'',ocr:''})};
   const faces={prepare:async()=>({...prepared,faces:[{embedding:face,bbox:[0,0,1,1],confidence:1}]})};
   let store=await openMemory(directory,models,{},people,faces);
-  t.after(async()=>{await store.close();await people.close();await rm(root,{recursive:true,force:true});});
+  scope(t).defer(()=>rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{await store.close();await people.close();});
   await people.faceRecognition(true);const at=Date.now()-5000000;
   for(let n=0;n<23;n++)await store.ingest('owner','glasses',{frame_id:`frame-${n}`,captured_at:new Date(at+n*120000).toISOString(),image:prepared.thumbnail,trigger:'user_request',worn:true,private_paused:false});
   const keys=(await store.recall('owner',{limit:50})).frames.map(f=>f.frame_id);
   await people.renameCluster('1',{display_name:'小林'});await store.close();await people.close();
   const db=new DatabaseSync(join(directory,'visual.sqlite'),{allowExtension:true});db.loadExtension(getLoadablePath());
   db.exec("PRAGMA foreign_keys=ON;DROP TABLE frame_people;DELETE FROM meta WHERE key='face_links_migrated'");
-  t.after(()=>db.close());people=new VoiceprintRegistry(storage,model);
+  scope(t).defer(()=>db.close());people=new VoiceprintRegistry(storage,model);
   store=await openMemory(directory,models,{},people,faces);
   const expected=20;
   assert.equal((await store.recall('owner',{query:'小林',limit:50})).frames.length,expected);
@@ -136,7 +137,7 @@ test('failed indexing retracts derived evidence but keeps exact input in L5',asy
   const root=await mkdtemp(join(temporary,'recovery-test-')),directory=join(root,'visual-memory');
   const image=(await prepareVisualImage(await readFile(new URL('fixtures/continuous-coverage-rgba2x1.png',import.meta.url)),python)).thumbnail;
   const models={embedImage:async():Promise<number[]>=>{throw new Error('provider rejected');},embedQuery:async()=>Array(1024).fill(1),describe:async()=>({caption:'',ocr:''})};
-  const store=await openMemory(directory,models,{},undefined,undefined);t.after(async()=>{await store.close();await rm(root,{recursive:true,force:true});});
+  const store=await openMemory(directory,models,{},undefined,undefined);scope(t).defer(()=>rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{await store.close();});
   await assert.rejects(store.ingest('owner','glasses',{frame_id:'bad',captured_at:new Date().toISOString(),image,
     trigger:'user_request',worn:true,private_paused:false}),/provider rejected/);
   assert.deepEqual(await readdir(join(directory,'frames')),[]);assert.deepEqual((await store.recall('owner',{})).frames,[]);
@@ -148,7 +149,7 @@ test('recall and local deletion remain responsive during slow models and cancel 
   const ready=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();let slow=false;
   const store=await openMemory(join(root,'visual'),{embedImage:async(_bytes,signal)=>{if(slow){ready.resolve();await release.promise;signal!.throwIfAborted();}return Array(1024).fill(1);},
     embedQuery:async()=>Array(1024).fill(1),describe:async()=>({caption:'',ocr:''})},{},undefined,undefined);
-  t.after(async()=>{release.resolve();await store.close();await rm(root,{recursive:true,force:true});});
+  scope(t).defer(()=>rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{release.resolve();await store.close();});
   const at=new Date().toISOString();await store.ingest('owner','glasses',{frame_id:'seed',captured_at:new Date(Date.parse(at)-180000).toISOString(),image,trigger:'user_request',worn:true,private_paused:false});slow=true;
   const active=store.ingest('owner','glasses',{frame_id:'race',captured_at:at,image,trigger:'user_request',worn:true,private_paused:false});
   await ready.promise;const pending=store.ingest('owner','glasses',{frame_id:'queued',captured_at:at,image,trigger:'user_request',worn:true,private_paused:false});
@@ -166,7 +167,7 @@ test('L5 retains every frame across duplicate filtering, small visual budgets, r
   const image=Buffer.concat([small,Buffer.alloc(2900000),small.subarray(-2)]);
   const models={embedImage:async()=>Array(1024).fill(1),embedQuery:async()=>Array(1024).fill(1),describe:async()=>({caption:'retained',ocr:''})};
   let store=await openMemory(directory,models,{retention_days:1,max_bytes:8*1024*1024},undefined,undefined,undefined,archive);
-  t.after(async()=>{await store.close();await rm(root,{recursive:true,force:true});});
+  scope(t).defer(()=>rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{await store.close();});
   const at=Date.now()-7*86400000;
   for(let n=0;n<4;n++)await store.ingest('owner','glasses',{frame_id:`frame-${n}`,captured_at:new Date(at+n*120000).toISOString(),image,trigger:'user_request',worn:true,private_paused:false});
   assert.equal((await store.ingest('owner','glasses',{frame_id:'near',captured_at:new Date(at+360001).toISOString(),image,trigger:'interval',worn:true,private_paused:false})).status,'near_duplicate');
@@ -185,7 +186,7 @@ test('opening and staging legacy originals preserve bytes without invented prove
   const image=(await prepareVisualImage(await readFile(new URL('fixtures/continuous-coverage-rgba2x1.png',import.meta.url)),python)).thumbnail;
   const models={embedImage:async()=>Array(1024).fill(1),embedQuery:async()=>Array(1024).fill(1),describe:async()=>({caption:'legacy',ocr:''})};
   let store=await openMemory(directory,models,{},undefined,undefined,undefined,archive);
-  t.after(async()=>{await store.close();await rm(root,{recursive:true,force:true});});
+  scope(t).defer(()=>rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{await store.close();});
   const captured_at=new Date().toISOString();await store.ingest('owner','glasses',{frame_id:'legacy',captured_at,image,trigger:'user_request',worn:true,private_paused:false});
   const key=(await store.recall('owner',{})).frames[0]!.frame_id;await store.close();
   const original=`frames/${key}.jpg`;await writeFile(join(directory,original),image);
@@ -206,7 +207,7 @@ test('explicit owner range deletion revokes indexed, duplicate-filtered and fail
   const image=(await prepareVisualImage(await readFile(new URL('fixtures/continuous-coverage-rgba2x1.png',import.meta.url)),python)).thumbnail;
   let fail=false;const models={embedImage:async()=>{if(fail)throw new Error('index failure');return Array(1024).fill(1);},embedQuery:async()=>Array(1024).fill(1),describe:async()=>({caption:'',ocr:''})};
   let store=await openMemory(directory,models,{},undefined,undefined,undefined,archive);
-  t.after(async()=>{await store.close();await rm(root,{recursive:true,force:true});});
+  scope(t).defer(()=>rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{await store.close();});
   const at=Date.now(),frame=(id:string,offset:number):CameraFrame=>({frame_id:id,captured_at:new Date(at+offset).toISOString(),image,trigger:'user_request',worn:true,private_paused:false});
   await store.ingest('owner','glasses',frame('kept',0));
   assert.equal((await store.ingest('owner','glasses',{...frame('near',1),trigger:'interval'})).status,'near_duplicate');
@@ -235,7 +236,7 @@ test('range deletion fences completed archive admission before indexing, includi
   const models={embedImage:async()=>Array(1024).fill(1),embedQuery:async()=>Array(1024).fill(1),describe:async()=>({caption:'retained',ocr:''})};
   let store=await VisualMemory.open(directory,models,{},undefined,undefined,undefined,archive);
   const gates:{resolve:()=>void}[]=[];
-  t.after(async()=>{for(const gate of gates)gate.resolve();await store.close();await rm(root,{recursive:true,force:true});});
+  scope(t).defer(()=>rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{for(const gate of gates)gate.resolve();await store.close();});
   const at=Date.now(),frame=(id:string,offset:number):CameraFrame=>({frame_id:id,captured_at:new Date(at+offset).toISOString(),image,
     trigger:'user_request',worn:true,private_paused:false});
   const archiveFrame=(principal:string,input:CameraFrame)=>store.captureArchive(principal,input,new AbortController().signal,()=>archive.archive({
@@ -267,7 +268,7 @@ test('range deletion reports the trash receipt or failure for an in-flight captu
   const root=await mkdtemp(join(temporary,'visual-trash-failure-')),storage=new PosixStorage(root),archive=new RawArchive(storage,4096);
   const models={embedImage:async()=>Array(1024).fill(1),embedQuery:async()=>Array(1024).fill(1),describe:async()=>({caption:'',ocr:''})};
   const store=await VisualMemory.open(join(root,'visual'),models,{},undefined,undefined,undefined,archive);
-  t.after(async()=>{await store.close();await rm(root,{recursive:true,force:true});});
+  scope(t).defer(()=>rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{await store.close();});
   const at=new Date().toISOString(),image=Buffer.from('capture');
   const frame:CameraFrame={frame_id:'pending',captured_at:at,image,trigger:'user_request',worn:true,private_paused:false};
   const archived=await archive.archive({schema_version:'paios.event.v1',event_id:'trash-failure',device_id:'glasses',device_type:'glasses',captured_at:at,
@@ -293,7 +294,7 @@ test('visual admission owns one bounded frame through face work, failure and clo
     if(failing)throw new Error('controlled face failure');return {thumbnail:Buffer.from('derived thumbnail'),signature:Buffer.alloc(64),faces:[]};}};
   const models={embedImage:async()=>Array(1024).fill(1),embedQuery:async()=>Array(1024).fill(1),describe:async()=>({caption:'',ocr:''})};
   const store=await openMemory(join(root,'visual'),models,{},people,faces,undefined,archive);
-  t.after(async()=>{release.resolve();await store.close();await people.close();await archive.close();await rm(root,{recursive:true,force:true});});
+  scope(t).defer(()=>rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{release.resolve();await store.close();await people.close();await archive.close();});
   const frame=(n:number):CameraFrame=>({frame_id:`budget-${n}`,captured_at:new Date(Date.now()+n*180000).toISOString(),
     image:Buffer.from('durable original'),trigger:'user_request',worn:true,private_paused:false});
   const first=store.ingest('owner','glasses',frame(0));await entered.promise;
@@ -323,7 +324,7 @@ test('exact raw deletion revokes visual reads before cleanup and survives late i
     embedQuery:async()=>Array(1024).fill(1),describe:async()=>({caption:'secret keys',ocr:'private OCR'})};
   const faces={prepare:async()=>({thumbnail,signature:Buffer.alloc(64),faces:[{embedding:face,bbox:[0,0,1,1],confidence:1}]})};
   let store=await openMemory(directory,models,{},people,faces,undefined,archive);
-  t.after(async()=>{release.resolve();await store.close();await people.close();await archive.close();await rm(root,{recursive:true,force:true});});
+  scope(t).defer(()=>rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{release.resolve();await store.close();await people.close();await archive.close();});
   await archive.setRemoval((principal,_processed,refs)=>store.forgetRawRefs(principal,refs));
   const at=Date.now(),frame=(id:string,n:number):CameraFrame=>({frame_id:id,captured_at:new Date(at+n*180000).toISOString(),image,trigger:'user_request',worn:true,private_paused:false});
   await store.ingest('owner','glasses',frame('deleted',0));await store.ingest('owner','glasses',frame('retained',1));
@@ -361,14 +362,14 @@ test('exact raw deletion revokes visual reads before cleanup and survives late i
 });
 
 
-async function deletionRaceFixture(t:{after:(cleanup:()=>Promise<void>)=>void}) {
+async function deletionRaceFixture(t:test.TestContext) {
   const root=await mkdtemp(join(temporary,'visual-cleanup-race-')),directory=join(root,'visual'),storage=new PosixStorage(root);
   const archive=new RawArchive(storage,4*1024*1024),people=new VoiceprintRegistry(storage,{id:'fixture',sha256:'a'.repeat(64),dim:16});
   await people.faceRecognition(true);
   const models={embedImage:async()=>Array(1024).fill(1),embedQuery:async()=>Array(1024).fill(1),describe:async()=>({caption:'retained',ocr:''})};
   const thumbnail=Buffer.from('thumbnail'),faces={prepare:async()=>({thumbnail,signature:Buffer.alloc(64),faces:[]})};
   const store=await openMemory(directory,models,{},people,faces,undefined,archive);
-  t.after(async()=>{await store.close();await people.close();await archive.close();await rm(root,{recursive:true,force:true});});
+  scope(t).defer(()=>rm(root,{recursive:true,force:true}));scope(t).defer(async()=>{await store.close();await people.close();await archive.close();});
   const frame=(id:string):CameraFrame=>({frame_id:id,captured_at:new Date().toISOString(),image:Buffer.from('original'),trigger:'user_request',worn:true,private_paused:false});
   return {directory,archive,people,store,frame,thumbnail};
 }
@@ -381,7 +382,7 @@ test('raw callback waits for the thumbnail publication before removing its catal
     if(String(args[0]).startsWith(join(directory,'frames'))){writing.resolve();await release.promise;}
     return originalWrite(...args);
   });syncBuiltinESMExports();
-  t.after(async()=>{release.resolve();writer.mock.restore();syncBuiltinESMExports();});
+  scope(t).defer(async()=>{release.resolve();writer.mock.restore();syncBuiltinESMExports();});
   const cleanup=t.mock.method(people,'deleteFrameEvidence',async()=>{});
   await archive.setRemoval((principal,_processed,refs)=>{const pending=store.forgetRawRefs(principal,refs);notified.resolve();return pending;});
   const input=frame('publication'),ingesting=assert.rejects(store.ingest('owner','glasses',input),/VISUAL_DELETED/);await writing.promise;
@@ -408,7 +409,7 @@ test('raw callback and maintenance cannot remove a new frame that reuses a delet
   const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>(),late=Promise.withResolvers<void>(),notified=Promise.withResolvers<void>();
   let calls=0;const originalCleanup=people.deleteFrameEvidence.bind(people);
   t.mock.method(people,'deleteFrameEvidence',async(keys:string[])=>{if(++calls===1){entered.resolve();await release.promise;}else await late.promise;return originalCleanup(keys);});
-  t.after(async()=>{release.resolve();late.resolve();});
+  scope(t).defer(async()=>{release.resolve();late.resolve();});
   await archive.setRemoval((principal,_processed,refs)=>{const pending=store.forgetRawRefs(principal,refs);notified.resolve();return pending;});
   const maintenance=store.stageCold();await entered.promise;
   const deleting=archive.deleteMany([target.raw_ref!],'owner');await notified.promise;
@@ -427,7 +428,7 @@ for(const operation of ['range','maintenance'])test(`close waits for ${operation
     await archive.setRemoval((principal,_processed,refs)=>store.forgetRawRefs(principal,refs));
     const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>(),originalDelete=archive.deleteMany.bind(archive);
     t.mock.method(archive,'deleteMany',async(refs:string[],principal:string,trash=false)=>{entered.resolve();await release.promise;return originalDelete(refs,principal,trash);});
-    t.after(async()=>{release.resolve();});
+    scope(t).defer(async()=>{release.resolve();});
     if(operation==='maintenance'){
       const db=new DatabaseSync(join(directory,'visual.sqlite'),{allowExtension:true});db.loadExtension(getLoadablePath());
       db.exec("UPDATE capture_refs SET owner_delete=1;UPDATE frames SET state='deleting',owner_delete=1");db.close();

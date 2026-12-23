@@ -12,10 +12,12 @@ import {join} from 'node:path';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {loadHostConfiguration} from '%s/host-configuration.ts';
 import {PosixStorage} from '%s/storage.ts';
+import {WorkRecords,readRunBinding,readRunTerminal} from '%s/activity-journal-entry.ts';
 import {digest,runScope} from '%s/contracts.ts';
 const [kind,input]=process.argv.slice(1),r=JSON.parse(input),config=await loadHostConfiguration('/etc/paios/cloud.json');
 if(process.env.PAIOS_STAGE!=='staging')throw Error('STAGING_REQUIRED');
 const db=new DatabaseSync(join(config.storage_root,'timeline','timeline.sqlite'),{readOnly:true});
+let work;
 const disk=new PosixStorage(config.storage_root),decode=b=>JSON.parse(Buffer.from(b).toString());
 const read=(ns,key)=>disk.read(ns,key).then(decode);
 const assert=(v)=>{if(!v)throw Error('CANONICAL_TURN_NOT_SETTLED');};
@@ -25,6 +27,9 @@ try{
    db.prepare('SELECT * FROM items WHERE principal_id=? AND source_device_id=? AND session_id=?').all(r.principal_id,r.device_id,r.session_id);
  if(rows.some(x=>x.kind===(r.errand?'owner':'yimi')&&x.text.trim()))break;await sleep(500);
  }while(Date.now()<deadline);
+ work=WorkRecords.openReadOnlyForStorage(config.storage_root);
+ const readBinding=(principal,id)=>{const session=work?.work.requestSession(principal,id);return session!==undefined?{session_id:session}:read('d-session-bindings',digest({principal_id:principal,processed_event_id:id}));};
+ const readHandoff=(principal,eventId)=>work?.work.handoff(principal,eventId)??read('call-handoff-completions',digest({principal_id:principal,event_id:eventId}));
  const ids=[...new Set(rows.map(x=>x.processed_event_id).filter(Boolean))],verified=[],documents=[];
  for(const id of ids){
   const principal=rows.find(x=>x.processed_event_id===id).principal_id;
@@ -49,10 +54,10 @@ try{
     early.device_id===d.device_id&&initial.call_id===turn.call_id&&initial.turn===turn.turn&&
     (initial.speaker??'unknown')===(turn.speaker??'unknown'));
   const completionKey=digest({principal_id:principal,event_id:early.event_id});
-  const completion=await read('call-handoff-completions',completionKey);
+  const completion=await readHandoff(principal,early.event_id);
   assert(completion.processed_event_id===d.processed_event_id&&!covered.has(early.processed_event_id));
-  const binding=await read('d-session-bindings',digest({principal_id:principal,processed_event_id:early.processed_event_id}));
-  const end=await read('run-terminals',digest({principal_id:principal,session_id:binding.session_id,processed_event_id:early.processed_event_id}));
+  const binding=await readBinding(principal,early.processed_event_id);
+  const end=readRunTerminal(config.storage_root,principal,binding.session_id,early.processed_event_id,work?.work);
   assert(end.status==='completed'&&end.run_id);
   lineage.set(d.processed_event_id,{initial_processed_event_id:early.processed_event_id,
     final_processed_event_id:d.processed_event_id,handoff_event_id:early.event_id,completion_key:completionKey,
@@ -67,9 +72,9 @@ try{
   assert(own.some(x=>x.text.trim()&&(kind!=='chat'||x.text===d.content.text))&&(r.errand||reply.some(x=>x.text.trim())));
   if(kind==='call')assert(d.device_id===r.device_id&&turn.user.trim()&&turn.assistant.trim()&&own.some(x=>x.text===turn.user)&&reply.some(x=>x.text===turn.assistant));
   const binding=proof?proof.binding:kind==='call'&&turn.route==='front_only'?{session_id:r.session_id}:
-    await read('d-session-bindings',digest({principal_id:principal,processed_event_id:id}));
+    await readBinding(principal,id);
   if(kind==='chat'||turn.route!=='front_only'){
-   const end=proof?proof.terminal:await read('run-terminals',digest({principal_id:principal,session_id:binding.session_id,processed_event_id:id}));
+   const end=proof?proof.terminal:readRunTerminal(config.storage_root,principal,binding.session_id,id,work?.work);
    assert(end.status==='completed'&&end.run_id&&(kind!=='chat'||end.run_id===r.run_id));
   }
   verified.push({processed_event_id:id,principal_id:principal,session_id:binding.session_id,route:turn?.route??'chat',
@@ -82,9 +87,9 @@ try{
   const d=await read('processed-events',digest({principal_id:principal,processed_event_id:e.processed_event_id})),job=d.content.app_event;
   assert(d.principal_id===principal&&d.device_id===original.device_id&&d.event_id===e.event_id&&e.event_id==='errand:'+e.job_id&&
     job.kind==='errand_result'&&job.job_id===e.job_id&&job.task.includes(e.token)&&job.success===true&&job.terminal_reason==='completed');
-  const binding=await read('d-session-bindings',digest({principal_id:principal,processed_event_id:e.processed_event_id}));
+  const binding=await readBinding(principal,e.processed_event_id);
   assert(binding.session_id===verified[0].session_id);
-  const end=await read('run-terminals',digest({principal_id:principal,session_id:binding.session_id,processed_event_id:e.processed_event_id}));
+  const end=readRunTerminal(config.storage_root,principal,binding.session_id,e.processed_event_id,work?.work);
   assert(end.status==='completed'&&end.run_id===e.run_id&&e.target_device_id===original.device_id&&e.status==='rendered');
   const journal=async(run)=>{const entries=[],scope=digest({principal_id:principal,run_id:run});
    for(let seq=0;;seq++){try{entries.push(await read('output-journal',digest({scope,seq})));}catch(error){if(error.code==='ENOENT')break;throw error;}}return entries;};
@@ -105,7 +110,7 @@ try{
   else{
    const continuation=await read('processed-events',digest({principal_id:approval.principal_id,processed_event_id:approval.processed_event_id}));
    const app=continuation.content.app_event;
-   const binding=await read('run-bindings',digest({principal_id:approval.principal_id,session_id:approval.session_id,processed_event_id:approval.processed_event_id}));
+   const binding=readRunBinding(config.storage_root,approval.principal_id,approval.session_id,approval.processed_event_id,work?.work);
    assert(continuation.source.channel==='background_scheduled'&&app.kind==='capability_result'&&
     app.origin_processed_event_id===r.processed_event_id&&approval.session_id===verified[0].session_id&&binding.run_id===approval.native_run_id);
    if(app.native_completion){
@@ -115,8 +120,7 @@ try{
      app.native_completion.key===digest([completion.profile,completion.native_session_id,completion.unit])&&
      continuation.event_id===`native-completion:${app.native_completion.key}`);
    }else{
-    const ready=app.delegate_ready,original=await read('run-bindings',digest({principal_id:approval.principal_id,
-     session_id:approval.session_id,processed_event_id:r.processed_event_id}));
+    const ready=app.delegate_ready,original=readRunBinding(config.storage_root,approval.principal_id,approval.session_id,r.processed_event_id,work?.work);
     assert(ready&&continuation.event_id===`delegate-ready:${ready.queue_id}:${ready.offer_revision}`&&
      original.run_id===r.run_id&&original.session_id===approval.session_id&&binding.session_id===approval.session_id&&
      digest(binding.native_binding)===digest(original.native_binding));
@@ -130,8 +134,8 @@ try{
   approvals.push({confirmation_id:step.confirmation_id,request_id:approval.approval_request_id,run_id:approval.native_run_id,choice:'approve'});
  }
  assert(verified.length>0);console.log(JSON.stringify({verified,approvals}));
-}finally{db.close();await disk.close();}
-""" % (I, I, I)
+}finally{db.close();work?.close();await disk.close();}
+""" % (I, I, I, I)
 NATIVE = r"""
 import json,os,pathlib,sqlite3,sys,time
 assert os.environ.get('PAIOS_STAGE')=='staging'

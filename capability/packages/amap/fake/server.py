@@ -15,7 +15,7 @@ def query(operation, arguments):
         "provenance": "observed"}])
 
 
-def personal_map(arguments, owner_requested=False):
+def personal_map(arguments):
     if not arguments:
         return receipt("failed", status={"reason_code": "AMAP_ARGUMENTS_INVALID"})
     return receipt("succeeded", content=[{

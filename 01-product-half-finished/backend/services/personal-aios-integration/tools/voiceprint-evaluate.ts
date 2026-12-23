@@ -168,7 +168,7 @@ export async function main(argv:string[]){
   if(args.has('--call-directory')){
     check(args.size===2&&args.has('--config'),'EVALUATION_ARGUMENTS_INVALID');
     const config=JSON.parse(await readFile(args.get('--config')!,'utf8'));
-    const {kws:_k,tagging:_t,...speech}=parseLocalSpeechConfig(config.pcm.media.audio.config);
+    const {kws:_k,tagging:_t,denoiser:_d,...speech}=parseLocalSpeechConfig(config.pcm.media.audio.config);
     const engine=await LocalSpeechEngine.open({...speech,num_threads:1});
     try{process.stdout.write(JSON.stringify(await evaluateCallDirectory(args.get('--call-directory')!,{engine,model:engine.speaker_model}),null,2)+'\n');}
     finally{await engine.close();}
@@ -181,7 +181,7 @@ export async function main(argv:string[]){
     // Native cost of the configured speaker model on this manifest: one model per run, same PCM and labels across runs.
     const cpu=process.cpuUsage(),started=performance.now(),rss=process.memoryUsage.rss(),latencies:number[]=[];let audio_ms=0,timed:EmbeddingEngine|undefined;
     if(args.has('--config')){const config=JSON.parse(await readFile(args.get('--config')!,'utf8'));
-      const {kws:_k,tagging:_t,...speech}=parseLocalSpeechConfig(config.pcm.media.audio.config);
+      const {kws:_k,tagging:_t,denoiser:_d,...speech}=parseLocalSpeechConfig(config.pcm.media.audio.config);
       const opened=await LocalSpeechEngine.open({...speech,num_threads:1});engine=opened;
       resources={num_threads:1,load_ms:performance.now()-started,load_rss_delta_bytes:process.memoryUsage.rss()-rss};
       timed={embed:async pcm=>{const at=performance.now(),e=await opened.embed(pcm);latencies.push(performance.now()-at);audio_ms+=pcm.length/16;return e;}};}

@@ -202,7 +202,7 @@ function responseCapture(): { response: ServerResponse; readonly status: number 
   };
 }
 
-function controller(enabled: boolean, bearerDeviceId = String(requestFixture.device_id), includeDeviceCredential = true, glassesEnrollment?: ConstructorParameters<typeof RealtimePublicControlController>[0]['glassesEnrollment'],capabilityUpgrade?:ConstructorParameters<typeof RealtimePublicControlController>[0]['capabilityUpgrade']): { instance: RealtimePublicControlController; runtime: RealtimePublicControlRuntime; participant: { connects: number }; calls: { bearer: number; readonly owner: number } } {
+function controller(enabled: boolean, bearerDeviceId = String(requestFixture.device_id), includeDeviceCredential = true, glassesEnrollment?: ConstructorParameters<typeof RealtimePublicControlController>[0]['glassesEnrollment'],capabilityUpgrade?:ConstructorParameters<typeof RealtimePublicControlController>[0]['capabilityUpgrade'],clientBuilds?:ConstructorParameters<typeof RealtimePublicControlController>[0]['clientBuilds']): { instance: RealtimePublicControlController; runtime: RealtimePublicControlRuntime; participant: { connects: number }; calls: { bearer: number; readonly owner: number } } {
   const { runtime, participant, owner } = makeRuntime(includeDeviceCredential);
   const calls = { bearer: 0, get owner() { return owner.bootstrapCalls; } };
   const schemas = createRealtimeSchemaRegistry();
@@ -221,6 +221,7 @@ function controller(enabled: boolean, bearerDeviceId = String(requestFixture.dev
     schemaRegistry: schemas,
     ...(glassesEnrollment ? {glassesEnrollment} : {}),
     ...(capabilityUpgrade ? {capabilityUpgrade} : {}),
+    ...(clientBuilds ? {clientBuilds} : {}),
   });
   return { instance, runtime, participant, calls };
 }
@@ -288,6 +289,24 @@ test('enabled bootstrap validates T01 request and response through injected port
   assert.equal(body.canonical_api_origin, 'https://bj.example.invalid:9443');
   assert.equal((body.livekit as Record<string, unknown>).server_url, 'wss://media.example.invalid');
   await instance.close();
+});
+
+test('bootstrap forwards build metadata after authentication and logs only a valid commit prefix',async t=>{
+  const records:unknown[][]=[],logs:string[]=[];
+  t.mock.method(process.stderr,'write',(line:string)=>{logs.push(line);return true;});
+  const builds={recordClientBuild:async(...args:[string,'app'|'watch',string|undefined])=>{records.push(args);}};
+  for(const commit of ['a'.repeat(40),'invalid',undefined]){
+    const {instance}=controller(true,undefined,true,undefined,undefined,builds);t.after(()=>instance.close());
+    const request=requestFor(requestFixture,'/v1/realtime/bootstrap'),reply=responseCapture();
+    if(commit!==undefined)request.rawHeaders.push('X-Client-Commit',commit);
+    await instance.handle(request,reply.response);assert.equal(reply.status,200);
+    assert.deepEqual(records.at(-1),[requestFixture.device_id,'app',commit]);
+    assert.deepEqual(JSON.parse(logs.at(-1)!),{route:'/v1/realtime/bootstrap',status:200,
+      ...(commit==='a'.repeat(40)?{client_commit:'a'.repeat(12)}:{})});
+  }
+  const rejected=controller(true,'different-device',true,undefined,undefined,builds);t.after(()=>rejected.instance.close());
+  const reply=responseCapture();await rejected.instance.handle(requestFor(requestFixture,'/v1/realtime/bootstrap'),reply.response);
+  assert.equal(reply.status,403);assert.equal(records.length,3,'a mismatched bearer cannot record a build');
 });
 
 test('canonical announcement preserves the legacy closed reconcile response', async () => {
@@ -417,4 +436,18 @@ test('passive WeChat upload uses paired bearer and edge authentication independe
   assert.equal(edges,1);assert.equal(bearers,1);
   const noAuth=requestFor(value,path);noAuth.rawHeaders.splice(-2);const denied=responseCapture();
   await instance.handle(noAuth,denied.response);assert.equal(denied.status,401);assert.equal(uploads,1);
+});
+
+test('Sky event and media uploads require both edge and paired bearer authentication',async t=>{
+  const accepted:string[]=[];
+  const instance=new RealtimePublicControlController({enabled:true,controlHost:'example.invalid',runtime:makeRuntime().runtime,
+    edge:{async authorize(){accepted.push('edge');}},bearer:{async authorize(){accepted.push('paired');return {principal:'owner',deviceId:'mac'};}},
+    skyUpload:{maxBytes:1<<20,async accept(bearer,path){accepted.push(bearer.deviceId+path);return {accepted:true};}}});
+  t.after(()=>instance.close());
+  for(const path of ['/v1/sky-harness/events','/v1/media/chunks']){
+    const denied=requestFor({},path);denied.rawHeaders.splice(-2);
+    const out=responseCapture();await instance.handle(denied,out.response);assert.equal(out.status,401);
+    const ok=responseCapture();await instance.handle(requestFor({},path),ok.response);assert.equal(ok.status,202);
+    assert.deepEqual(accepted.splice(0),['edge','edge','paired','mac'+path]);
+  }
 });

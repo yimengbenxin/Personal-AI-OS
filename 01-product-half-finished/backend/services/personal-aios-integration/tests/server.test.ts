@@ -1,3 +1,4 @@
+import {scope, TEST_HANG_TIMEOUT_MS} from './support/harness.ts';
 import {waitForCondition} from './native-run-stream-fixture.ts';
 import {fakeQwenConfiguration,fakeTtsConfiguration} from './speech-fixture.ts';
 import assert from 'node:assert/strict';
@@ -30,7 +31,7 @@ const INTERNAL = 'test-internal-service-token-source';
 const SECOND = 'second-principal-device-test-token';
 const CAPTURED = '2026-10-01T01:00:00.000Z';
 
-test('legacy care run tools retain native isolation across provider HTTP',{timeout:60000},async t=>{
+test('legacy care run tools retain native isolation across provider HTTP',{timeout:2 * TEST_HANG_TIMEOUT_MS},async t=>{
   const root=fileURLToPath(new URL('../../../../..',import.meta.url)).replace(/\/$/u,''),folder=await fs.mkdtemp(join(tmpdir(),'care-http-'));
   const sourceRoot=process.env.PAIOS_NATIVE_SOURCE_TEST_ROOT??'/opt/personal-aios-runtime/hermes-agent';
   const python=process.env.PAIOS_HERMES_PYTHON??join(sourceRoot,'.venv','bin','python'),ownerHome=join(folder,'native'),home=join(ownerHome,'profiles','yimi-care');
@@ -48,8 +49,8 @@ test('legacy care run tools retain native isolation across provider HTTP',{timeo
     care,health,ambient_journal:journal,notify:async message=>{notices.push(message.body);},
     http:{internal_token:INTERNAL,max_request_bytes:32768,request_timeout_ms:5000}});
   let probeChild:ReturnType<typeof spawn>|undefined,probeClosed:Promise<void>|undefined;
-  t.after(async()=>{if(probeChild&&probeChild.exitCode===null&&probeChild.signalCode===null)probeChild.kill('SIGTERM');
-    await probeClosed;await assembly.close();care.close();health.close();journal.close();await fs.rm(folder,{recursive:true,force:true});});
+  scope(t).defer(()=>fs.rm(folder,{recursive:true,force:true}));scope(t).defer(async()=>{if(probeChild&&probeChild.exitCode===null&&probeChild.signalCode===null)probeChild.kill('SIGTERM');
+    await probeClosed;await assembly.close();care.close();health.close();journal.close();});
   await new Promise<void>(resolve=>assembly.server.listen(0,'127.0.0.1',resolve));
   const address=assembly.server.address();assert.ok(address&&typeof address!=='string');
   const url=`http://127.0.0.1:${address.port}`,source=await assembly.runtime.authenticate(TOKEN),now=Date.now();
@@ -151,8 +152,7 @@ async function setup(t: test.TestContext, voice = false, phone = false,extra:Par
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const address = server.address(); assert.ok(address && typeof address !== 'string');
   const url = `http://127.0.0.1:${address.port}`;
-  t.after(async () => {await Promise.all([server.closeAndDrain(), runtime.close()]);
-    await fs.rm(folder, {recursive: true, force: true});});
+  scope(t).defer(()=>fs.rm(folder, {recursive: true, force: true}));scope(t).defer(async()=>{await Promise.all([server.closeAndDrain(), runtime.close()]);});
   async function request(path: string, body?: unknown, token = TOKEN) {
     const response = await fetch(`${url}${path}`, {method: body === undefined ? 'GET' : 'POST',
       headers: {Authorization: `Bearer ${token}`, 'Content-Type': 'application/json'},
@@ -221,7 +221,7 @@ test('avatar tool remains discoverable without configuration and reports unavail
 test('place history persists, pairs visits, pages, and expires at the exact 90-day sensor boundary',async t=>{
   t.mock.timers.enable({apis:['setInterval']});
   const root=await fs.mkdtemp(join(tmpdir(),'places-')),phone='11111111-1111-4111-8111-111111111111';let now=Date.parse('2026-10-14T00:00:00.000Z');
-  let locations=DeviceLocations.open(root,()=>now);t.after(async()=>{locations.close();await fs.rm(root,{recursive:true,force:true});});
+  let locations=DeviceLocations.open(root,()=>now);scope(t).defer(()=>fs.rm(root,{recursive:true,force:true}));scope(t).defer(()=>{locations.close();});
   const event=(id:string,at:number,kind:PlaceEvent['kind']='visit_arrival'):PlaceEvent=>({id,kind,sensor_at:new Date(at).toISOString(),
     location:{latitude:25,longitude:121,accuracy_m:15,observed_at:new Date(at).toISOString(),datum:'wgs84'},arrival_at:new Date(at).toISOString()});
   const cutoff=now-PLACE_RETENTION_MS,arrival=event('arrived',now-3600_000),departure={...event('departed',now-1800_000,'visit_departure'),arrival_at:arrival.arrival_at!,departure_at:new Date(now-1800_000).toISOString()};
@@ -498,7 +498,7 @@ test('unauthenticated/malformed/oversized producers cannot create a processed ev
 
 test('private archive snapshot API binds backup dependencies and reserve alerts to internal authority',async t=>{
   const {request,url,runtime,archive,storage}=await setup(t,false,true),source=await runtime.authenticate(TOKEN),messages:string[]=[];
-  const stop=await runtime.watchCare(source,async(_id,text)=>{messages.push(text);return true;});t.after(async()=>{stop();await archive.close();});
+  const stop=await runtime.watchCare(source,async(_id,text)=>{messages.push(text);return true;});scope(t).defer(async()=>{stop();await archive.close();});
   assert.equal((await request('/v1/archive/snapshots',{},TOKEN)).status,401);
   assert.equal((await request('/v1/archive/alerts',{},TOKEN)).status,401);
   const snapshot=await request('/v1/archive/snapshots',{},INTERNAL);assert.equal(snapshot.status,201);assert.equal(snapshot.body.dependency_mode,'remote-versioned');
@@ -651,7 +651,9 @@ test('phone task lineage endpoint pins its calling D and reports typed consent r
   const observation=await h.request('/v1/observations',{session_id:'observation',event_id:'passive',captured_at:new Date().toISOString(),app_event_json:JSON.stringify({kind:'device_status'})});
   assert.equal(observation.status,202);
   const observedRun=await waitForCondition(async()=>(await h.admission.getAsync('owner','observation',observation.body.processed_event.processed_event_id))?.run_id,Boolean);
-  const refused=await h.request('/internal/hermes/effect-consent',{context:{run_id:observedRun,session_id:'observation',tool_call_id:'read'},effect:{kind:'read',task_type:'food',requested:true}},INTERNAL);
+  const invalidAction=await h.request('/internal/hermes/effect-consent',{context:{run_id:observedRun,session_id:'observation',tool_call_id:'read'},effect:{kind:'send',recipient:'wechat:li',task_type:'message.text',requested:true}},INTERNAL);
+  assert.equal(invalidAction.status,400);assert.equal(invalidAction.body.error_code,'EFFECT_ACTION_INVALID');
+  const refused=await h.request('/internal/hermes/effect-consent',{context:{run_id:observedRun,session_id:'observation',tool_call_id:'read'},action:'revoke',effect:{kind:'send',recipient:'wechat:li',task_type:'message.text',requested:true}},INTERNAL);
   assert.equal(refused.status,403);assert.equal(refused.body.error_code,'OWNER_REQUEST_REQUIRED');
 });
 

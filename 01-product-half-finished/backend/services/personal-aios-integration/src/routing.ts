@@ -1,6 +1,7 @@
 import { canonical, check, digest, id, validateProcessed, type DeviceType, type ProcessedEvent } from './contracts.ts';
 import type { StoragePort } from './memory/storage-entry.ts';
 import type { OutputContext } from './output.ts';
+import { requestWorkId, type WorkRecords } from './work-record.ts';
 export type OutputTarget = OutputContext['target'];
 export interface RouteSource {
   principal_id: string; device_id: string; device_type: DeviceType; channel: string;
@@ -13,8 +14,14 @@ export interface OutputTargetSnapshot {
 // Source route owner: a finalized D retains the trusted route that first admitted it.
 export class OutputTargetAuthority {
   private readonly storage: StoragePort;
-  constructor(storage: StoragePort) {this.storage = storage;}
+  private readonly work: (() => Promise<WorkRecords | undefined>) | undefined;
+  constructor(storage: StoragePort, work?: () => Promise<WorkRecords | undefined>) {this.storage = storage; this.work = work;}
   private key(d: ProcessedEvent): string {return digest({principal_id:d.principal_id,processed_event_id:d.processed_event_id});}
+  private putRecord(work: WorkRecords, saved: OutputTargetSnapshot): void {
+    work.put({principal_id:saved.principal_id,job_id:requestWorkId(saved.principal_id,saved.processed_event_id),kind:'request',
+      origin_processed_event_id:saved.processed_event_id,event_id:saved.event_id,raw_ref:saved.raw_ref,
+      output_target:saved.target,output_target_meta:{d_sha256:saved.d_sha256,source:saved.source}});
+  }
   private validate(d: ProcessedEvent, saved: OutputTargetSnapshot): void {
     validateProcessed(d);
     check(saved.schema_version === 'paios.output-target.v1' && saved.principal_id === d.principal_id &&
@@ -27,13 +34,29 @@ export class OutputTargetAuthority {
     check(Array.isArray(saved.target.output_modes) && saved.target.output_modes.length <= 3 && saved.target.output_modes.every(mode => ['text','voice','text_and_voice'].includes(mode)) &&
       new Set(saved.target.output_modes).size === saved.target.output_modes.length, 'OUTPUT_TARGET_INVALID_MODES');
   }
+  private fromRecord(d: ProcessedEvent, work: WorkRecords): OutputTargetSnapshot | undefined {
+    const record = work.get(d.principal_id, requestWorkId(d.principal_id, d.processed_event_id));
+    if (!record?.output_target || !record.output_target_meta) return undefined;
+    const saved: OutputTargetSnapshot = {schema_version:'paios.output-target.v1',principal_id:record.principal_id,
+      processed_event_id:record.origin_processed_event_id ?? '',event_id:record.event_id ?? '',
+      d_sha256:record.output_target_meta.d_sha256,raw_ref:record.raw_ref ?? '',
+      source:record.output_target_meta.source,target:record.output_target as OutputTarget};
+    this.validate(d,saved); return saved;
+  }
   async find(d: ProcessedEvent): Promise<OutputTargetSnapshot | undefined> {
     validateProcessed(d);
+    const work = this.work ? await this.work() : undefined;
+    if (work) {
+      const saved = this.fromRecord(d, work);
+      if (saved) return saved;
+    }
     let bytes: Uint8Array;
     try {bytes = await this.storage.read('output-targets',this.key(d));}
     catch (error) {if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error;}
     const saved = JSON.parse(Buffer.from(bytes).toString('utf8')) as OutputTargetSnapshot;
-    this.validate(d,saved); return saved;
+    this.validate(d,saved);
+    if (work && !work.readOnly) this.putRecord(work,saved);
+    return saved;
   }
   async read(d: ProcessedEvent): Promise<OutputTarget> {
     const saved = await this.find(d);
@@ -48,7 +71,15 @@ export class OutputTargetAuthority {
       processed_event_id:d.processed_event_id,event_id:d.event_id,d_sha256:digest(d),raw_ref:d.raw_ref,source:d.source,
       target:{device_id:source.output_target?.device_id ?? source.device_id,device_type:source.output_target?.device_type ?? source.device_type,route_version:source.route_version,output_modes:[...source.output_modes]}};
     this.validate(d,snapshot);
+    const work = this.work ? await this.work() : undefined;
+    if (work) {
+      const recorded = this.fromRecord(d, work);
+      if (recorded) return recorded;
+      this.putRecord(work, snapshot);
+      return snapshot;
+    }
     const saved = JSON.parse(Buffer.from(await this.storage.publish('output-targets',this.key(d),Buffer.from(canonical(snapshot)))).toString('utf8')) as OutputTargetSnapshot;
-    this.validate(d,saved); return saved;
+    this.validate(d,saved);
+    return saved;
   }
 }

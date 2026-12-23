@@ -5,7 +5,7 @@ import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DataPacketKind, RoomEvent } from '@livekit/rtc-node';
-import { REALTIME_ASSISTANT_MAX_PACKET_BYTES } from '../src/realtime-public-control-assistant-bridge.ts';
+import { REALTIME_ASSISTANT_MAX_PACKET_BYTES } from '../src/persistent-public-execution-owner.ts';
 import { canonical, type ProcessedEvent } from '../../../services/personal-aios-integration/src/contracts.ts';
 import { PosixStorage } from '../../../services/personal-aios-integration/src/storage.ts';
 import { RawArchive } from '../../../services/personal-aios-integration/src/archive.ts';
@@ -56,7 +56,7 @@ test('formal controls invoke original runtime authorities with real POSIX admiss
  const runtime=new PersonalAIOSRuntime({storage,archive,admission,native,output:new OutputAuthority(storage,{listRunReceipts:async()=>({sources:[]})}),sourceAuthority:f.authority,skill:'fixed',max_read_bytes:8192});t.after(()=>runtime.close());
  const source=await runtime.authenticate(f.authority.credentialForBootstrap(f.input));
  const {processed_event:d}=await runtime.submit({schema_version:'paios.event.v1',event_id:'control-source',captured_at:now,device_id:'mac',device_type:'mac',source:{channel:source.channel},media_type:'text',mime:'text/plain;charset=utf-8',representation:'uploaded_original',payload:Buffer.from('synthetic original')},source,'continuity',true);
- await eventually(async()=>Boolean((await runtime.event(source,'continuity',d.processed_event_id)).admission.run_id));
+ await eventually(async()=>{const a=(await runtime.event(source,'continuity',d.processed_event_id)).admission;return Boolean(a.run_id)&&a.state==='running';});
  const room=testRoom(),errors:unknown[]=[];const bridge=createFormalTextIngress({participant:{roomPort:room} as unknown as LiveKitCloudParticipantPort,runtime,authority:f.authority,max_packet_bytes:12288,onError:e=>errors.push(e)});t.after(()=>bridge.close());await bridge.onBootstrapConnected(f.input);
  const send=async(body:unknown)=>{const before=room.published.length;room.emit(RoomEvent.DataReceived,Buffer.from(JSON.stringify(body)),{identity:'terminal'},DataPacketKind.KIND_RELIABLE,FORMAL_TEXT_INPUT_TOPIC);await eventually(()=>room.published.length>before);return room.published.at(-1) as any;};
  const request={operation:'cancel_run',control_id:'cancel-1',processed_event_id:d.processed_event_id};
